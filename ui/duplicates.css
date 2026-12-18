@@ -1,0 +1,122 @@
+.duplicates {
+  container-type: inline-size;
+  overflow: auto;
+  padding: 12px;
+  font-size: 12px;
+  scrollbar-gutter: stable;
+}
+.duplicates > p {
+  margin: 0 0 12px;
+  color: var(--muted);
+}
+.duplicate-group {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  margin-bottom: 14px;
+}
+.duplicate-heading,
+.duplicate-row,
+.duplicate-name,
+.duplicate-signals {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.duplicate-heading {
+  padding: 10px 12px;
+  background: var(--raised);
+  border-radius: 9px 9px 0 0;
+}
+.duplicate-heading svg,
+.duplicate-heading button {
+  color: var(--accent);
+  flex: none;
+}
+.duplicate-heading button {
+  margin-left: auto;
+  border-color: var(--line);
+}
+.duplicate-heading small {
+  color: var(--muted);
+}
+.duplicate-row {
+  padding: 4px 5px 4px 12px;
+  border-top: 1px solid var(--border);
+}
+.duplicate-row input {
+  flex: none;
+  margin: 0;
+  cursor: pointer;
+  width: 15px;
+  height: 15px;
+}
+.duplicate-copy {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  flex: 1;
+  text-align: left;
+  padding: 9px;
+  background: transparent;
+  border-color: transparent;
+}
+.duplicate-copy[aria-pressed="true"] {
+  background: var(--soft);
+  border-color: var(--accent);
+}
+.duplicate-name {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.duplicate-name span {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  color: var(--accent);
+  font-size: 11px;
+}
+.duplicate-copy code {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.duplicate-dates {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.duplicate-dates strong {
+  display: block;
+  font-weight: 500;
+  color: var(--fg);
+}
+.duplicate-signals {
+  gap: 3px 12px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 11px;
+}
+.duplicate-signals .attention {
+  color: #f0b24a;
+}
+@container (min-width: 550px) {
+  .duplicate-copy {
+    grid-template-columns: minmax(0, 1fr) 225px;
+    column-gap: 16px;
+  }
+  .duplicate-copy code {
+    grid-column: 1;
+  }
+  .duplicate-dates {
+    grid-column: 2;
+    grid-row: 1/3;
+    align-self: start;
+  }
+  .duplicate-signals {
+    grid-column: 1/-1;
+  }
+}

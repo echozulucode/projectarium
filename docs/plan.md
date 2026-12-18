@@ -1,0 +1,191 @@
+---
+type: plan
+---
+# Projectarium: find, reclaim, and archive development projects
+
+**Status:** M1–M5 implemented for Windows with a local installer rehearsal. Archiving preserves the original. Checkout quarantine requires a separate review. See [contract](contract.md) and [verification](status.md).
+**Recommendation:** Keep the CLI read-only. Keep PA-5.1 limited to individually confirmed Windows quarantine. Review PA-I15 before distribution. Keep permanent deletion disabled.
+
+## 1. What the user can do
+
+| Intent | First useful UI | Evidence shown |
+| --- | --- | --- |
+| Find a project I remember | Library sidebar, search cards, Markdown detail, Open Folder | Folder/README title, README match snippet, source root, dates with source labels, license evidence |
+| Free disk space | Filter inactive projects; select suggested artifact roots; review one batch | What will go, why it is rebuildable, what stays, estimated size and confidence |
+| Archive old work | Queue Dormant or Low activity candidates; preview retained and excluded paths | Local activity evidence, Git state, ZIP contents/verification and original-folder status |
+| Drop a clone I used for a bug fix | Separate “possible redundant checkout” filter and evidence view | Local-only content, reachability, remote proof age and blockers; no automatic deletion |
+
+Borrow Assetarium/Iconarium’s browsing interaction, not asset-rendering machinery: narrow sidebar (roots and saved filters), compact results with snippets, README detail, an activity window and coverage counts, and an Operations review panel. Use React/TypeScript/Vite with Tauri 2, a portable Rust core and CLI, and bundled SQLite/FTS5. Exact toolchain and frontend libraries are implementation decisions. The CLI is useful for fixture tests and read-only automation, not unattended deletion. Use the local read-only MCP interface alongside the CLI. Defer services, global cache cleanup and cloud sync.
+
+## 2. Discovery and indexing
+
+**Explicit roots.** Persist opt-in base directories; reject drive/filesystem roots by default. Normalize paths, deduplicate overlaps without assuming every filesystem is case insensitive, and use physical identity where supported. Tag which roots include a checkout. Never follow directory symlinks or Windows junctions/reparse points during discovery. Handle unreadable/offline roots as unavailable, not empty; successful scans can reconcile stale entries, canceled or partial scans cannot. Preserve the last good catalog as stale. Always exclude Projectarium's cache, configured archive destination and scratch/quarantine staging.
+
+**Project boundaries.** A validated root with a .git directory or .git pointer file is the primary anchor. Verify top-level/worktree identity, record submodules, linked worktrees and bare repos separately, and group shared Git metadata without conflating distinct checkouts. Avoid walking whole artifact trees. After a Git boundary, prune ignored subtrees before checking for child candidates; use repository ignore semantics and a bounded child-repository pass, not a full content scan. Default to one card for a repo, not one for each subproject README; non-ignored independent nested repos can be separate cards (explicit opt-in in MVP); registered submodules are relationship entries, not ordinary removable clones. If the same nested folder is selected as a second base, an ignored parent boundary still suppresses it unless the owner separately changes the policy. An ignored reference clone never appears in normal results. If Git/ignore evidence is unavailable, fail closed for nested discovery rather than promoting unknown children.
+
+**Optional README-only mode.** Look for a root README.md (case variants according to filesystem), only outside known Git project boundaries and configured skips. Label it “folder project”; show why it was classified and support per-root opt-in and override. Avoid trying to catalog every README under build, documentation, vendor or fixture trees. No Squeaky Clean or redundant-checkout classification for a non-Git project in MVP. A README alone is not evidence for safe archival removal.
+
+**Small index.** Index bounded, local, root README.md text with a conservative initial cap (256 KiB, record truncation), root name and parsed heading; optionally README.rst/README.txt/plain README as secondary formats with deterministic priority. Use SQLite metadata columns for root, dates, provenance, Git state, license, and freshness; FTS5 for names and README text with safe tokenized queries, title/folder-first ranking, snippets and prefix search. Add trigram or a normalized name substring fallback only if real queries justify it (explicit short-query fallback). Track status per root, provenance per project. Detect common root LICENSE, LICENCE and COPYING variants; show SPDX identifiers only when a known match is supported. Separate missing, unrecognized, conflicting, custom and unreadable evidence. A GitHub label or a filename alone is not a license determination. Do not index source, PDF bodies or dependency contents. Treat README as untrusted text; sanitize display, block HTML/JS and automatic remote images/navigation.
+
+**Incremental refresh.** On first selection, discover via directory entries and bounded metadata rather than opening all files. Persist supported directory and file identities, README/license size + mtime and optionally a content digest of these few documents. On warm start query saved catalog immediately and queue bounded refresh; stat known metadata paths and check Git HEAD/index/ref state via Git, not assumptions about loose refs. Use debounced filesystem notifications as dirty hints for parents/README/license; flush on rename/deletion and reconcile after overflow, down time, unavailable root, or explicit rescan. Directory mtime does not detect every edit in descendants. A same-size/same-mtime rewrite can defeat the shortcut: forced refresh re-reads bounded docs. Never require full-tree hashing to search or update the library. A targeted metadata walk of selected projects is unavoidable when exact source activity or action safety is requested; keep it out of ordinary search. Consider NTFS USN later only if real measurements justify the complexity and supported permissions. Store cache under %LOCALAPPDATA%/com.echozed.projectarium, not inside scanned projects; store durable user preferences separately from rebuildable SQLite; offer Forget Root and remove its indexed content.
+
+## 3. Activity is a ranking signal, never permission
+
+Record distinct timestamps: last Git commit (committer time, scope shown), last observed meaningful source-file write (mtime), last scan, first discovered, and optionally watched event since indexing began. Label remote/history coverage, fresh vs stale, and unknown. A recent clone or rebuild can mislead; a dirty working tree can be old. Don’t infer “last opened.” Use an explicit date range and, for Git, clearly scoped locally available history to provide an optional “active around” filter. Add expensive time-window enrichment only on request or in selected idle batches.
+
+During background activity checks, use metadata on tracked paths plus relevant nonignored untracked source paths (exclude generated folders, .git and recognized artifact trees). Count distinct changed paths with mtime in the N-month window and expose Git activity separately, with scope such as HEAD plus local branches. If showing commit-path activity, use NUL-safe parsing, handle renames/merges deterministically and deduplicate paths; never add overlapping filesystem and Git counts without deduplication. Initial configurable defaults: 6 calendar months, 0 recent source paths and no recent reachable local commit = Dormant; 1–3 recently touched paths = Low activity, with recent Git work surfaced separately and capable of moving the item to Review. Unknown, shallow/incomplete history, unreadable paths or unsupported checkout features lower confidence rather than implying zero. Staged, unstaged, untracked and ignored local-only data show their own badges and independently block certain actions. README-only folder activity uses opt-in bounded metadata walking; no Git claims.
+
+## 4. Four separate operations
+
+All write actions use the same sequence: **plan → review → fresh revalidate → explicit apply → receipt**. Use one versioned, read-only-to-the-UI batch manifest across selected roots, with stable operation ID and expiry, file/group decisions, exclusions, evidence, Git/index identity where relevant, and per-project progress. Unknown paths block execution, don’t silently grow the plan. Destructive selections start unchecked. Aggregate sizes lazily, distinguish apparent bytes from disk actually reclaimable (hard links, sparse files, allocation); show unknown until measured. Revalidation uses current metadata and selection rather than cached catalog. For opaque directories, either inspect actual selected contents for ownership/protection/changes or refuse; root identity alone is not proof. Block or report races Windows APIs cannot safely close; no claim of atomic file-tree deletion. Run operations serially per physical project and report partial results honestly. Prefer quarantine/Recycle Bin where valid; do not silently fall back to permanent deletion.
+
+1. **Artifact cleanup.** Detect .venv/venv via pyvenv.cfg, node_modules via package/workspace context, Cargo target via Cargo workspace context. Show actual resolved paths and permit only in-root owned artifacts verified safe. Do not run package managers or follow configurable target/cache destinations outside the project; never touch shared CARGO_HOME, registry/git caches, vendored source or a dependency store shared by other projects. Handle npm/pnpm links as links or block in v1. Tracked descendants, nested repositories, unique files, open handles, inaccessible branches, junctions and unsupported links block or become explicit review items. Preserve tracked files even when ignored by a rule.
+2. **Squeaky Clean.** Preview artifact cleanup plus **untracked** files ignored by the repo's root and nested .gitignore rules. Respect ordinary precedence/negation and tracked-file immunity; global excludes, .git/info/exclude and protection rules are not delete authority. Expose rule/path provenance. Use NUL-safe Git-backed classification plus conformance fixtures or an equivalent implementation proven against Git; standard excludes are useful for discovery but not sufficient for attribution. Do not equate the result to blindly running git clean -X or -x. Ignored local data (dotenv, keys, IDE configs, recordings, local DBs, ad-hoc output) is preserved or requires explicit path-level disposition; never classify it disposable from ignore alone. For reference clones under a confirmed repo-local ignored reference path: suppress discovery, list in the preview as a separate group, and allow removal after review only when each clone passes local/remote recoverability checks or gets a verified recovery archive in a later phase. Unknown, dirty or local-only reference clones block that action or stay in place. Track the preserve exceptions so “Squeaky Clean” never claims it removed everything when it did not.
+3. **Archive.** Build an archive of the post-clean *view*, excluding only approved disposable paths. Do not destroy files first. Include retained working-tree content (including intended local-only data) and self-contained .git metadata if applicable, with a manifest and content digests. Stage ZIP/ZIP64 on the selected destination filesystem, do not overwrite, test path portability, verify by extracting into an empty isolated directory with secure entry rules and comparing digests, and check Git HEAD/refs and relevant status for supported ordinary repos. Validate source before and after packing and at removal time; changed trees take another review. Reject external Git dirs, alternates, incomplete/shallow/promisor/LFS dependencies, linked worktrees, submodules, special files, links and unsupported NTFS metadata in v1 unless a first-class preservation test proves support. Block unsafe filename collisions, traversal and accidental archive self-inclusion. Protect potentially sensitive metadata in archive and receipt; no upload. Handle locks, size limits, disk full, cancel and interrupted recovery. Publish atomically within destination volume where supported; a complete, verified archive is not permission to remove the original. First release stops there. Later offer separately confirmed quarantine/removal after successful verification and source revalidation. Archive retention and restore are visible operations, not implicit expiry.
+4. **Remove redundant checkout.** Suggest, never auto-delete. Distinguish “local refs suggest redundant” from “remote verified at [time]” and “unknown.” Assess all local branches, tags, stashes, reflog-only or dangling work, detached HEAD, registered worktrees, staged and unstaged edits, ignored and untracked local data, submodules/LFS and repository config/dependencies. Default to blockers when evidence is incomplete. A dry read of locally cached remote-tracking refs is advisory. Optional explicit verification uses approved remotes/transports and a separate sandbox checkout or temporary object store: advertised IDs alone do not prove ancestry or restorability. Compare graph/content, account for remote ref movement, and never mutate the source repo for verification. Squash-merged commits may show as unique; accept conservative false negatives rather than treating code similarity as proof. Use same review/revalidation, default to quarantine and prove restore; do not ship actual folder removal until release gates pass.
+
+## 5. Work packages and exit gates
+
+| Milestone | WBS ID | Owner / package | Release gate |
+| --- | --- | --- | --- |
+| M1 Catalog | PA-1.1 | Discovery: root rules, Git identities, ignored reference, README fallback | Fixture parity, overlapping roots, Windows path checks, no project writes |
+| | PA-1.2 | Index: bounded read scope, FTS5, incremental refresh and status | Old-vs-new query correctness, create/rename/delete/overflow, no source-content reads |
+| | PA-1.3 | Desktop/CLI: search, preview, date/license filters; lead wires contracts | Real desktop + CLI on synthetic fixture, search usable during refresh |
+| M2 Evidence | PA-2.1 | Git/activity: configured windows, confidence and dirty-state separation | Old dirty repo, recent copy, a few recent paths, shallow/detached cases classified correctly |
+| | PA-2.2 | Safety: immutable plan, protect exclusions, artifact/ignore preview | Same real-Git ignore fixtures, blocked tracked/unknown/no-access cases, no writes |
+| M3 Reclaim | PA-3.1 | Actions: supported artifact apply, confirm/revalidate/receipt | Windows targeted apply only on fixtures; drift leaves new file intact, safe item succeeds |
+| | PA-3.2 | Actions/Git: Squeaky Clean, reference handling | Global-only exclusions protected, tracked descendants retained, reference unique work blocks |
+| M4 Preserve | PA-4.1 | Archive: filtered ZIP/ZIP64, verify, restore, catalog receipts | Restored local-only files byte-identical; corruption, disk-full, path collisions, canceled write leave original intact |
+| M5 Remove | PA-5.1 | Git/actions: redundant evidence and optional quarantine/removal | Proof from a throwaway remote, stale refs and squash false negative, failed recovery never removes source |
+| | PA-5.2 | Lead/QA: Windows packaging, installer/config persistence, recovery docs | Tested native Windows installer around preview, restore and app upgrade; Linux core tests separate |
+
+M1 is the earliest useful release; M2 can ship as a preview with all destructive controls absent. Scope a feature file per major behavior; keep medium-specific tests (locks, Windows path comparison, Git filenames, physical identity, cross-volume staging) in separate fixtures. Benchmark three passes (cold, warm, one changed README) on deterministic synthetic trees and optionally a separately authorized read-only fixture of real size. Suggested budgets to validate: local search p95 below 150 ms on 1,000 indexed projects, UI shows scan/cancel within 250 ms, unchanged normal refresh reads zero unchanged README bodies, incremental README edit visible within 2 s while watching. Capture directories visited, bytes opened, Git subprocess count and hardware. Prior Python cleanup's roughly 37 s/126k directory scan is a diagnostic reference, not a baseline to claim speedup against; measure comparable jobs. Initial success includes zero accidental source writes, not merely a fast scan.
+
+## Research and local references
+
+- Existing Assetarium quick start and OKFarium README are local references for React/Tauri, local cache and browse/refresh interaction. The October 2026 Python cleanup tool is prior art for progress, manifests, and the tracked-descendant regression, not code to copy wholesale.
+- [Git ignore scope and precedence](https://git-scm.com/docs/gitignore), [ignore rule provenance](https://git-scm.com/docs/git-check-ignore), [Git clean and nested-repo protections](https://git-scm.com/docs/git-clean), [NUL-safe porcelain status](https://git-scm.com/docs/git-status), [index vs untracked listings](https://git-scm.com/docs/git-ls-files).
+- [Git worktrees](https://git-scm.com/docs/git-worktree), [remote ref advertisements](https://git-scm.com/docs/git-ls-remote), [ancestry](https://git-scm.com/docs/git-merge-base), [limits of Git bundles](https://git-scm.com/docs/git-bundle). Bundles do not substitute for working-tree recovery.
+- [SQLite FTS5](https://www.sqlite.org/fts5.html), [Windows change notifications](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw), [Windows change journals](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journals), [SPDX list](https://spdx.org/licenses/), [Cargo build cache vs Cargo home](https://doc.rust-lang.org/cargo/reference/build-cache.html), [Cargo Home](https://doc.rust-lang.org/cargo/guide/cargo-home.html), [Tauri capabilities](https://v2.tauri.app/security/capabilities/).
+
+
+## M1 implementation decisions
+
+PA-1.1 uses Git plumbing and NUL-delimited ignore queries. Nested discovery covers at most six levels and 1,024 directories per checkout. Results describe that scope.
+PA-1.2 schema v1 integrated from index/schema.sql. Partial scans can add confirmed siblings as stale. Only complete passes prune and advance generations.
+PA-1.3 uses a shared local service, a typed native directory picker and validated ID-based Explorer navigation. Native verification requires an interactive Windows desktop.
+
+The Windows M1 walkthrough and benchmark passed. See status.md for scope and limits. Installer verification remains in PA-5.2. M2 read-only work was authorized separately.
+
+## M2 implementation decisions
+
+PA-2.1 uses an on-demand UTC calendar window (default six months, range 1–120). Distinct source mtimes and reachable HEAD plus local branch commit times remain separate. Activity assessment is session-only and invalidates on refresh or window change. The source walk and history each cap at 100,000 entries. Missing evidence reduces confidence. Unstaged means possible drift based on index size and mtime. It cannot verify content equality.
+
+PA-2.2 exposes separate Artifacts and Squeaky Clean reports. Every review item remains unapproved. Inspection uses untracked status, rule provenance, tracked immunity, local context markers and descendant metadata. The engine protects shared caches, secrets, local data, unknowns and references. Versioned snapshots contain per-checkout HEAD and staged-index fingerprints, a content-derived ID and 15-minute expiry. They exist only in memory and JSON output. No execution API accepts them.
+
+M2 verification passed on the disposable Windows fixtures described in [status](status.md). The subsequent M3 authorization covers explicit selections and disposable mutation tests only.
+
+## M3 implementation decisions
+
+PA-3.1 authorized separately after M2. Rust retains one expiring draft per app session. A new draft invalidates the previous operation. The final review binds opaque file IDs and an exact phrase. Windows NTFS moves only selected verified files to a new same-volume quarantine, with a write-ahead JSONL ledger. Directory trees, arbitrary libraries and unrecognized content are preserved. Windows service and desktop fixture gates passed. The read-only CLI has no apply route.
+
+PA-3.2 adds a separate Squeaky Clean review after the PA-3.1 gate. Only four scratch filenames qualify beyond the artifact policy. Rule provenance must survive a second check with the file handle pinned. The current index and HEAD both protect tracked paths. Reference checkouts remain blocked. No purge, archive or removal capability is included.
+
+Desktop browsing uses the shared Iconarium and Assetarium graphite palette, adjustable project tiles, optional filters and details, plus a persistent status strip. Folder initials and colors are visual aids only. Checkout IDs remain authoritative.
+
+Windows M3 integrated verification passed on disposable fixtures. See [status](status.md) for results and remaining limits. PA-4.1 was authorized separately after that gate.
+
+## M4 implementation decisions
+
+PA-4.1 uses one reviewed checkout at a time. A five-minute, one-use draft offers omission only for individually approved ignored M3 artifacts. Retained bytes include local-only work and ordinary self-contained Git metadata. Compare an entire second source snapshot before packing and another after extraction. Check the ZIP layout, manifest, SHA-256 digests, HEAD, refs, index, tracked worktree state, nonignored untracked names and object connectivity. The ZIP, manifest and receipt are staged together and published by a non-replacing Windows rename. Restores use their own new directory. No automatic retention expiry or removal action.
+
+The private catalog home is the archive and restore destination. Archive history remains available after forgetting the root. Interrupted staging entries are reported separately. No archive or restore command accepts a destination path from the frontend. The catalog CLI remains read-only against projects.
+
+Add opens the native folder picker directly. New roots default to Git boundaries with both opt-ins off. Existing settings are preserved. Advanced discovery settings are available after selecting a root.
+
+The PA-4.1 Windows fixture gate passed. See [status](status.md) for actual verification and remaining recovery limits. PA-5.1 below adds a separate review for redundant copies.
+
+## Follow-up work after M4
+
+### PA-4.2 · Finding old projects and related checkouts
+
+The desktop checks fresh projects automatically in the background over a shared calendar window. It shows progress, coverage, quiet counts and a separate possible-local-changes filter. Dormant and Low results sort by oldest known signal with missing dates last. Unavailable, unchecked, partial and unknown results must stay distinguishable. A copy can change timestamps. Neither age nor the absence of a badge proves safety. The CLI retains the HEAD range for precise queries.
+
+The [detection register](detections.md) distinguishes delivered signals from future targets. Acceptance scenarios cover [observations](../features/observations.feature), [protected locations](../features/protected-locations.feature), [review](../features/deliberate-review.feature) and [automation](../features/read-only-automation.feature).
+
+| Question | Evidence and presentation |
+| --- | --- |
+| Where is my only copy? | Identify no remotes, remotes without origin, unreadable remote configuration and a local-only destination separately. Highlight staged, possible unstaged and untracked changes already assessed. Add stash, local branch, unpushed-work hints and missing upstream badges. Never treat stale tracking refs as remote proof. |
+| Which folders are related? | Keep current worktree, nested repository, submodule and bare distinctions. Add possible same-origin groups using a local keyed fingerprint of sanitized host, port and case-preserved path. Drop credentials, tokens, query and fragment. Treat aliases, rewrites and ambiguous endpoints as unknown. Keep every checkout ID. |
+| Which projects lack Git? | Keep opt-in standalone README projects. Consider manifest-only roots such as Cargo.toml, pyproject.toml, package.json, solutions and game-engine markers. Suppress dependency, vendor, fixture, workspace-child and generated trees. Recognize copied or extracted snapshots without assuming duplication. |
+| Which ones need special care? | Surface keep protection, broken Git pointers, partial or shallow clones, LFS, incomplete scans, cloud placeholders and shared stores. Show archive history and whether the source has changed since verification. Add approximate recoverable artifact size as a separate sort, with uncertainty visible. |
+
+### CLI and MCP roadmap
+
+No additional write interface is authorized. Use the same Rust policy and typed IDs across interfaces. Use a local stdio MCP server with an explicit read-only tool allowlist scoped to roots the user has enabled for it. Treat project text as untrusted data. Return bounded fields and opaque IDs by default. Exclude raw remotes, absolute paths, README bodies, environment data, ignore patterns and Git config unless separately authorized and necessary. Never expose process execution, arbitrary paths or generic filesystem tools. No network operation is required.
+
+| Capability | CLI | MCP first release |
+| --- | --- | --- |
+| Inventory | Existing root configuration, scan, search, detail, assess and preview. Bulk observations include activity and related-checkout fingerprints. | Search indexed projects and return bounded summaries, activity evidence and coverage. No root changes or rescan. |
+| Archive | Read-only counts, receipt list and checksum checks are available. Later consider interactive create and restore with reviewed source, omissions, destination and explicit confirmation. Use a new output path and verify before publication. | Return read-only inclusion counts only. No staging, extraction, creation or restore. |
+| Cleanup or removal | Keep previews only. Any future execution should require fresh in-person desktop approval, an expiring exact selection and revalidation. No unattended flags. | No move, apply, delete, purge, marker changes or approval tokens. A later handoff may open desktop review only after a separate safeguard decision. |
+
+Acceptance requires negative tests for unknown commands, unapproved roots, path substitution, fabricated approvals and instructions embedded in README text. Compare source hashes and ensure read-only operations publish no plans executable by a different interface.
+
+### Keep protection and Windows boundaries
+
+Implemented in the quarantine engine, `.projectarium-keep` is a presence-only veto. Check the target directory and ancestors at review and immediately before each move. A link or unreadable marker blocks the action. Never create or remove the marker automatically. Any future folder removal must also reject markers anywhere in the proposed subtree, including ignored paths. A missing marker is never permission. All destructive operations require the user's explicit confirmation.
+
+Windows scan policy and ongoing regression targets
+
+- Hard block actual OS, install and managed data trees including Windows, Program Files (both architectures), ProgramData, WindowsApps, System Volume Information, $Recycle.Bin, Recovery, boot and EFI directories, other profiles and Projectarium storage. Match actual protected locations and volume-relative system paths, never arbitrary matching project names. Use [Windows Known Folders](https://learn.microsoft.com/en-us/windows/win32/shell/knownfolderid) and physical ancestry, including directly selected and overlapping roots.
+- Exclude profile-wide scans, AppData, system and user temporary trees, credential stores and tool caches. Skip dependency, build, vendor and package-store descendants. Do not follow junctions, reparse points or cloud placeholders. Block nested explicit selections under protected locations. A legitimate workspace named Windows elsewhere should still work.
+- Allow deliberate selection of ordinary local workspaces in Documents, Desktop, Downloads and fully local sync folders. Do not hydrate remote-only content. Treat sync-managed storage as inventory-only until separately reviewed.
+- Apply the same policy to root registration, watcher registration, discovery, enrichment, old index results, CLI, MCP and action revalidation. Test using injected synthetic known folders, case variants, direct registration, aliases, overlaps and late changes. Never scan actual system paths to test it.
+
+## PA-4.3 · Large catalogs and deliberate selection
+
+See [large catalog scenarios](../features/large-catalog.feature). Automatically check current rows after background scans. Rank local work and uncertain backups before housekeeping. Select all applies to the current filtered list once. Review cleanup in groups up to the existing limit. Archive selected projects sequentially with explicit approval for each. No new execution API. Benchmark discovery and enrichment separately on disposable Git fixtures. Permanent deletion stays disabled.
+
+The accuracy fixture and confirmed desktop queue passed. Profile warm discovery costs next. Preserve the current quarantine, archive and read-only automation boundaries.
+
+Ranked observations occupy a collapsible, independently scrolling area above details in the right pane. Selection and reviewed batch actions stay with the matching results.
+
+## PA-4.4 · Faster scans and project settings
+
+Measure warm Git invocations, full Git signals and UI latency against PA-4.3. Preserve live ancestry, marker checks, history quality and read-only inventory. Default to all projects. Move age and automatic evidence preferences into settings. Keep verified bundles in a dedicated catalog archive directory with legacy receipt support. Same-origin checkout removal remains a separately gated proposal.
+
+The [settings scenarios](../features/project-settings.feature) cover older projects, recent work and archive history. The managed Archives location keeps new bundles together and avoids directing files into a scan root. Later relocation would need independent destination validation and durable receipt lookup.
+
+Origin equality and age can suggest a review. Neither proves redundancy.
+
+PA-4.4 passed the Windows fixture and accuracy gates. New processes still resolve uncached commit times. Next performance work should measure cold discovery and large histories independently. Keep the removal gate separate.
+
+## PA-5.1 · Recoverable removal of one redundant checkout
+
+[Contract](contract.md) · [Scenarios](../features/removal.feature) · [Recovery instructions](../README.md#retire-one-redundant-checkout)
+
+Require two independent local checkouts with matching origin, clean raw content, matching attached HEAD and branch/tag tips, and survivor history containing every source object. Test against disposable clones of a local bare repository, including tracking-only evidence and equivalent trees with different histories. Never assume an advertised remote can restore anything. Online verification remains outside this package.
+
+Require a complete current archive and a fresh test extraction during review and apply. Bind a single five-minute typed approval to both identities, paths, contents and the ZIP. Recheck root policy, keep markers and membership before an identity-bound Windows rename. Preserve an authenticated journal, recover only to the vacant original location and keep separate ZIP recovery available. No purge, unattended removal or batch approval.
+
+PA-5.1 passed the Windows disposable fixture gate. PA-5.2 remains a separate Windows installer, upgrade and recovery gate. See [verification status](status.md).
+
+## PA-5.2 · Windows package and upgrade recovery
+
+[Installer scenarios](../features/windows_upgrade.feature) · [Install and recover](../README.md#install-or-upgrade-on-windows-x64)
+
+Package the desktop and CLI together using offline, per-user NSIS. Keep program files separate from all user state. Reject unrecognized directories, busy files, replaced executables and downgrades. Uninstall only known program files. No project purge, network operation, automatic update or release publication.
+
+The local gate uses two same-source versions with different product resources, disposable install paths, isolated WebView2 data and independent Git clones. Exercise preview, archive and quarantine under the baseline. Upgrade with the app closed. Check persisted settings, root configuration, key, receipts, archive, survivor and quarantined tree. Confirm a separate ZIP restore and recovery to the original folder in the installed candidate. Check the CLI for identity continuity. Keep the gate separate from ordinary development tests via just installer-check.
+
+PA-5.3 covers signing, interruption testing and compatibility with a retained build. See PA-I15. Permanent deletion remains disabled.
+
+## PA-5.3 · Release hardening
+
+[Acceptance scenarios](../features/release_hardening.feature) · [Release checks](../README.md#qualify-a-windows-candidate)
+
+- Keep the retained 0.2.0 setup, verify its recorded hash and test the 0.2.1 candidate with the actual installed desktop and CLI.
+- Stop a fixture installer after moving one old file, publishing one new file and publishing the complete set before cleanup. Preserve every partial directory and require a new program directory. Restore from ZIP and recover a quarantined checkout across the interruption.
+- Separate unsigned development output from explicitly requested signing. Reject missing, untrusted, mismatched or untimestamped signatures. Verify the signed package and the installed payloads.
+- Require a clean disposable Windows machine and a successful trusted signing run before distribution. A host rehearsal cannot satisfy these external checks. No remote sync, publication or permanent deletion.

@@ -1,0 +1,153 @@
+version: 1
+project: Projectarium
+issues:
+  - id: PA-I01
+    title: Limits of checkout recovery
+    observed: Targeted recovery passed on disposable fixtures. Arbitrary checkout removal and remote recoverability remain unproven.
+    expected: Review survivor and recovery evidence independently before allowing one checkout to move.
+    trace_link: docs/plan.md
+    status: open
+    next_action: Keep permanent deletion and remote-based removal disabled. Require a new decision for remote proof or any broader removal. Repeat the installed recovery test for every release.
+    history:
+      - {timestamp: 2026-12-18T02:00:00Z, note: Carried from design handoff}
+      - {timestamp: 2026-12-18T03:05:00Z, note: PA-2.2 verified local provenance and exclusion collisions for preview. Removal safety remains open.}
+      - {timestamp: 2026-12-18T03:55:00Z, note: PA-4.1 preserves originals and checks retained paths and Git evidence. No removal authorized.}
+      - {timestamp: 2026-12-18T13:09:00Z, note: PA-5.1 independent review identified last-minute membership and archive replacement risks. Rechecked both trees and pinned the recovery files through the rename.}
+      - {timestamp: 2026-12-18T13:20:00Z, note: Installed upgrade retained the key and quarantine journal. Recovery preserved original IDs and file hashes.}
+  - id: PA-I02
+    title: Desktop dependency compatibility
+    observed: Generated menu code failed to compile.
+    expected: Reproducible desktop build.
+    trace_link: docs/research.md
+    status: resolved
+    next_action: Keep the lockfile and rerun the native walkthrough on upgrades.
+    history:
+      - {timestamp: 2026-12-18T02:05:00Z, note: Selected compatible macro version}
+      - {timestamp: 2026-12-18T02:13:00Z, note: Matching codegen and macros built and launched on Windows}
+  - id: PA-I03
+    title: Bounded Git responsiveness
+    observed: M1 originally waited indefinitely for an in-flight Git command.
+    expected: Cancel even if an external process hangs.
+    trace_link: discovery/src/lib.rs
+    status: open
+    next_action: Test subprocess timeout handling before wider distribution.
+    history:
+      - {timestamp: 2026-12-18T02:06:00Z, note: PA-1.1 fixture cancellation works between commands}
+      - {timestamp: 2026-12-18T02:46:00Z, note: Desktop cancellation and retry passed. Hung child behavior remains untested.}
+      - {timestamp: 2026-12-18T03:06:00Z, note: M2 bounds Git output and polls the direct child for cancellation and a 30-second timeout. Hung descendants remain untested.}
+  - id: PA-I04
+    title: Valid siblings during partial scans
+    observed: Invalid markers could hide unrelated projects on first indexing.
+    expected: Show confirmed projects as stale.
+    trace_link: index/tests/library.rs
+    status: resolved
+    next_action: Keep partial scan regression coverage.
+    history:
+      - {timestamp: 2026-12-18T02:07:00Z, note: Staged membership test passed on Windows}
+
+  - id: PA-I05
+    title: Unstaged evidence is metadata only
+    observed: Same-size edits with preserved timestamps can match the index.
+    expected: No claim of content equality or clean working tree.
+    trace_link: activity/src/lib.rs
+    status: resolved
+    next_action: Keep the drift label and forbid reuse as destructive authorization.
+    history:
+      - {timestamp: 2026-12-18T03:02:00Z, note: Read-only evidence labels scope and uncertainty. Six fixtures passed.}
+  - id: PA-I06
+    title: Preview scope does not establish ownership
+    observed: Local markers and metadata cannot rule out every shared location or change during inspection.
+    expected: Never promote a report to write authority.
+    trace_link: catalog/src/evidence.rs
+    status: open
+    next_action: Keep previews observational and quarantine limited to reviewed files. Reassess races and ownership before any expansion.
+    history:
+      - {timestamp: 2026-12-18T03:08:00Z, note: M2 Windows integrated gate passed. No execution interface exists.}
+      - {timestamp: 2026-12-18T03:41:00Z, note: M3 independently validates live state and file identity. Whole-tree changes cannot be excluded atomically.}
+  - id: PA-I07
+    title: Preview dismissed during Windows artifact enumeration
+    observed: Directory-only modify hints triggered a new catalog generation mid-preview.
+    expected: Inspection should leave the review open.
+    trace_link: catalog/src/watch.rs
+    status: resolved
+    next_action: Keep native action-check coverage.
+    history:
+      - {timestamp: 2026-12-18T03:32:00Z, note: Filtered generated directory-only modify hints. Successful native retest.}
+      - {timestamp: 2026-12-18T03:41:00Z, note: Reference traversal reproduced the race. Ignore ordinary directory-only modify hints while retaining file and structural events. Both native actions passed.}
+      - {timestamp: 2026-12-18T03:43:00Z, note: Full Windows verification passed including the new watcher regression test.}
+  - id: PA-I08
+    title: Archive verification scope
+    observed: Historical Git object path hints can miss reused names and reflog-only LFS dependencies. Catalog integrity assumes trusted local storage.
+    expected: Never infer that a verified ZIP authorizes removal.
+    trace_link: catalog/src/source.rs
+    status: open
+    next_action: Evaluate exhaustive historical dependency checks and independent recovery evidence before expanding support.
+    history:
+      - {timestamp: 2026-12-18T03:55:00Z, note: Supported snapshots require Git object checks and independent extraction. Known external dependencies block the operation.}
+  - id: PA-I09
+    title: Inspector disappears between project selections
+    observed: A temporary empty panel changed the available grid width while loading the next detail.
+    expected: Keep the panel mounted and never show the previous README for a new selection.
+    trace_link: ui/main.tsx
+    status: resolved
+    next_action: Keep native rapid selection tests.
+    history:
+      - {timestamp: 2026-12-18T11:41:00Z, note: Five WebView2 switches retained the same panel and grid width.}
+  - id: PA-I10
+    title: Windows protected location policy
+    observed: Existing discovery skips do not cover every protected Windows base or explicit nested root.
+    expected: Centralized physical path policy across scans and actions.
+    trace_link: docs/plan.md
+    status: resolved
+    next_action: Maintain the policy matrix when adding new catalog entry points.
+    history:
+      - {timestamp: 2026-12-18T11:42:00Z, note: Proposed exclusions and test gates documented.}
+      - {timestamp: 2026-12-18T12:15:00Z, note: Windows injected map and alias tests passed alongside service tests for blocked entries in existing catalogs.}
+  - id: PA-I11
+    title: Unregistered sync providers
+    observed: Custom sync paths without registration or recognizable provider metadata can look like ordinary local folders.
+    expected: Known sync paths remain inventory-only and offline content stays unopened.
+    trace_link: docs/detections.md
+    status: open
+    next_action: Evaluate a user-managed inventory-only root flag using simulated provider fixtures before extending operations.
+    history:
+      - {timestamp: 2026-12-18T12:15:00Z, note: Documented detection limits without touching a live sync folder.}
+  - id: PA-I12
+    title: Warm Git discovery still checks each checkout
+    observed: The 105-project warm scan avoided README reads but issued 210 Git calls. Compiling in parallel also increased timings.
+    expected: Measure Git discovery, evidence and concurrent search separately. Preserve live identity and ancestry checks in future performance work.
+    trace_link: docs/status.md
+    status: resolved
+    next_action: Keep the warm call budget in the real Git benchmark. Profile cold startup separately.
+    history:
+      - {timestamp: 2026-12-18T12:31:00Z, note: Added real Git accuracy and timing fixture to complement folder benchmark.}
+      - {timestamp: 2026-12-18T12:35:00Z, note: Repeated after compilation. Warm scan took 11.76 seconds with zero README reads and 210 Git calls.}
+      - {timestamp: 2026-12-18T12:48:00Z, note: Reverified HEAD and repository identity while halving warm discovery calls. Concurrent three-worker evidence covered all known fixtures.}
+  - id: PA-I13
+    title: Background refresh can interrupt recovery
+    observed: A native quarantine triggered a scan and immediate recovery hit the writer lock.
+    expected: Allow a short scan to finish before revalidating the move.
+    trace_link: catalog/src/removal.rs
+    status: resolved
+    next_action: Keep the immediate recovery walkthrough in just verify.
+    history:
+      - {timestamp: 2026-12-18T13:08:00Z, note: Wait up to five seconds for the catalog lock only. Immediate recovery and complete hash comparison passed in WebView2.}
+  - id: PA-I14
+    title: Missing catalog key during partial recovery
+    observed: Opening a catalog with a checkout journal and a missing key could silently create a different key that could not authenticate earlier moves.
+    expected: Preserve the missing-key state and allow separate ZIP restoration until the matching key is restored.
+    trace_link: catalog/tests/removal.rs
+    status: resolved
+    next_action: Retain the partial catalog recovery regression when changing storage or migrations.
+    history:
+      - {timestamp: 2026-12-18T13:17:00Z, note: The disposable catalog reopened without minting a new key. Separate ZIP restore and later recovery with the original key passed.}
+  - id: PA-I15
+    title: Windows distribution readiness
+    observed: The local unsigned packages exercise two versions built from one source revision. Staged program replacement can be interrupted between files.
+    expected: Validate a signed candidate against an archived prior release on a clean Windows profile before wider distribution.
+    trace_link: packaging/windows.nsi
+    status: open
+    next_action: Use an approved signing identity and timestamp service. Run the exact signed candidate on a fresh Windows VM and retain the image details, hashes and verification output before deciding on publication.
+    history:
+      - {timestamp: 2026-12-18T13:21:00Z, note: Local native installer and same-schema upgrade rehearsed with synthetic data under isolated paths.}
+      - {timestamp: 2026-12-18T13:41:00Z, note: Retained PA-5.2 upgrade and three interruption tests passed. No usable code signing certificate or local Windows Sandbox was available. Isolated host startup passed.}

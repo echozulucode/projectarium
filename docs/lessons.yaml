@@ -1,0 +1,39 @@
+version: 1
+lessons:
+  - Discovery pruning cannot substitute for descendant safety checks.
+  - Keep commit time, filesystem observation and catalog freshness distinct.
+  - Check Git ancestry even when a skipped clone is itself a selected root.
+  - Preserve membership until a complete pass, even if an invalid marker has valid siblings.
+  - Verify actual app launch after dependency resolution. A library build missed a generated icon incompatibility (PA-I02).
+  - Time the visible Cancel control separately from scan termination. Validate concurrent search through the real desktop.
+  - Index metadata avoids worktree clean filters. Matching metadata cannot prove content equality.
+  - A directory marker is context only. Check the root and every descendant. A negation can match verbose check-ignore output with exit status zero.
+  - Revalidate the live ancestor chain as well as checkout identity. An unchanged directory can become ignored after a scan.
+  - Pinning a directory prevents replacement but cannot freeze its contents. Reinspect each target immediately before pinning and moving the selected file.
+  - Recheck the winning ignore rule after pinning. A change in source or line can leave a file ignored but invalidate its review.
+  - Test both preview modes against the same watcher. Directory timestamp hints occur outside build trees too.
+  - Exercise panel visibility and tile density with actual checkout IDs. Validate the grid with more than a single row of synthetic projects.
+  - Exercise ZIP64 member counts separately from forced ZIP64 file headers. They use different records.
+  - Stage the receipt alongside the archive and isolate interrupted bundles so one bad entry cannot hide unrelated recovery options.
+  - Keep optional discovery policy in per-root settings. The picker needs only the root path.
+  - Keep the inspector mounted during detail requests. Check panel identity and grid width as well as eventual content.
+  - Show coverage alongside activity filters. Missing assessments must never look like inactivity.
+  - A keep marker can appear after review. Check for it again at the last possible point before a move.
+  - Test Windows exclusions with an injected path map and disposable workspaces outside Temp. A blocked fixture can hide the behavior under test.
+  - Keep origin grouping independent of checkout identity. An edited copy and a clean copy can share an origin.
+  - Verify automation with a scoped subprocess and inspect the response for private data and approval material.
+  - Zero warm README reads do not imply a cheap Git scan. Record subprocess counts and separate scan time from background assessment.
+  - Snapshot checked projects before reviewing. New background matches must never enlarge a selection or inherit approval.
+  - A live unchecked filter shrinks as checks finish. Intersect action scope with currently visible fresh rows and test selection during enrichment.
+  - Cache commit times only by verified physical repository identity and full object ID. Recheck the current boundary and object before reuse.
+  - Measure subprocess counts separately from elapsed time. Repeat timings without a concurrent build.
+  - Archive location changes must preserve receipt paths and reject duplicate IDs across storage locations.
+  - A pinned directory can still gain children. Hash both checkouts and re-enumerate entries under the move handle before renaming.
+  - A successful move wakes the background scanner. Bound the wait for the writer lock before revalidation and never retry the move automatically.
+  - Exercise setup with two different versioned desktop binaries. Compare durable data before launching the upgraded app and confirm recovery through the installed UI.
+  - A missing receipt key is different from first launch. Leave it absent if checkout journals exist and keep independent ZIP restoration usable.
+  - Check the native wizard destination before invoking Install. Scope automation to the launched window because accessibility roles can be generic.
+  - Keep a prior installer and independently recorded hashes. Rebuilding two versions from the same source can mask upgrade bugs.
+  - Interrupt the actual replacement sequence and verify continued access through a new installation. Preserve partial program files as evidence.
+  - Pass the isolated profile to Tauri before WebView2 startup. Test the empty library via both the desktop and CLI.
+  - Signing refusal tests and isolated host runs cannot substitute for a trusted signature and a clean-machine run.

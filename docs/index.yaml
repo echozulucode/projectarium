@@ -1,0 +1,11 @@
+project: Projectarium
+created: 2026-12-17
+docs:
+  - {file: docs/plan.md, type: plan, status: active}
+  - {file: docs/status.md, type: status, status: active}
+  - {file: docs/research.md, type: research, status: active}
+  - {file: docs/contract.md, type: contract, status: active}
+  - {file: docs/handoff.md, type: handoff, status: active}
+  - {file: docs/issues.yaml, type: issues, status: active}
+  - {file: docs/lessons.yaml, type: lessons, status: active}
+  - {file: docs/detections.md, type: requirements, status: active}

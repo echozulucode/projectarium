@@ -1,0 +1,213 @@
+use model::*;
+use std::{
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+const CAP: u64 = 256 * 1024;
+
+pub fn safe(item: &Candidate) -> bool {
+    if locations::blocked(&item.path)
+        || !item.path.is_absolute()
+        || item
+            .path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let mut ancestors = item.path.ancestors().collect::<Vec<_>>();
+    ancestors.reverse();
+    ancestors
+        .into_iter()
+        .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !linked(&m)))
+        && identity(&item.path).is_ok_and(|id| id == item.id)
+}
+
+pub struct Documents {
+    readme: Option<PathBuf>,
+    licenses: Vec<PathBuf>,
+    incomplete: bool,
+}
+
+pub fn documents(path: &Path) -> Documents {
+    let readme = path.join("README.md");
+    let mut docs = Documents {
+        readme: match fs::symlink_metadata(&readme) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => Some(readme),
+        },
+        licenses: vec![],
+        incomplete: false,
+    };
+    let Ok(entries) = fs::read_dir(path) else {
+        docs.incomplete = true;
+        return docs;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            docs.incomplete = true;
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
+        // Restrict payload reads to known text-document names. LICENSE.rs,
+        // COPYING.pdf and similarly named source/assets are out of scope.
+        let stem = [".TXT", ".MD", ".RST"]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+            .unwrap_or(&name);
+        if matches!(stem, "LICENSE" | "LICENCE" | "COPYING")
+            || ["LICENSE-", "LICENCE-", "COPYING-"].iter().any(|prefix| {
+                stem.strip_prefix(prefix).is_some_and(|s| {
+                    matches!(
+                        s,
+                        "MIT" | "APACHE" | "APACHE-2.0" | "BSD" | "ISC" | "GPL" | "MPL"
+                    )
+                })
+            })
+        {
+            if docs.licenses.len() >= 8 {
+                docs.incomplete = true;
+                break;
+            }
+            docs.licenses.push(entry.path());
+        }
+    }
+    docs.licenses.sort();
+    docs
+}
+
+fn stamp(paths: &[PathBuf]) -> String {
+    let mut parts = Vec::new();
+    for path in paths {
+        let Ok(m) = fs::symlink_metadata(path) else {
+            return String::new();
+        };
+        if !m.is_file() || linked(&m) {
+            return String::new();
+        }
+        let Some(time) = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        else {
+            return String::new();
+        };
+        let Ok(id) = identity(path) else {
+            return String::new();
+        };
+        parts.push((
+            path.file_name().and_then(|n| n.to_str()),
+            id,
+            m.len(),
+            time.as_nanos().to_string(),
+        ));
+    }
+    serde_json::to_string(&parts).unwrap_or_default()
+}
+
+fn bounded(path: &Path, counters: &mut Counters) -> Option<(String, bool)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || linked(&meta) {
+        return None;
+    }
+    let mut opts = File::options();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || linked(&meta) {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(CAP).read_to_end(&mut data).ok()?;
+    counters.bytes += data.len() as u64;
+    let body = String::from_utf8_lossy(&data)
+        .trim_start_matches('\u{feff}')
+        .replace('\0', "�");
+    Some((body, meta.len() > CAP))
+}
+
+impl Documents {
+    pub fn stamps(&self) -> (String, String) {
+        (
+            stamp(self.readme.as_slice()),
+            if self.incomplete {
+                String::new()
+            } else {
+                stamp(&self.licenses)
+            },
+        )
+    }
+    pub fn readme(&self, counters: &mut Counters) -> Res<(String, bool)> {
+        let Some(path) = &self.readme else {
+            return Ok(Default::default());
+        };
+        if fs::symlink_metadata(path).is_ok_and(|m| linked(&m) || !m.is_file()) {
+            return Ok(Default::default());
+        }
+        let data = bounded(path, counters).ok_or("README unavailable during refresh")?;
+        counters.readmes += 1;
+        Ok(data)
+    }
+    pub fn license(&self, counters: &mut Counters) -> (String, String) {
+        if self.incomplete {
+            return (
+                "unknown".into(),
+                "Incomplete root listing or too many license documents".into(),
+            );
+        }
+        if self.licenses.is_empty() {
+            return ("absent".into(), "No root license file".into());
+        }
+        let mut labels = std::collections::BTreeSet::new();
+        let mut evidence = Vec::new();
+        for path in &self.licenses {
+            let name = path.file_name().unwrap().to_string_lossy();
+            let Some((body, truncated)) = bounded(path, counters) else {
+                return ("unknown".into(), format!("{name} unreadable or linked"));
+            };
+            if truncated || body.contains('�') {
+                return (
+                    "unknown".into(),
+                    format!("{name} exceeds limit or invalid text"),
+                );
+            }
+            let mut found = false;
+            for id in body
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("SPDX-License-Identifier:"))
+                .map(str::trim)
+            {
+                let label = match id {
+                    "MIT" | "Apache-2.0" | "BSD-2-Clause" | "BSD-3-Clause" | "ISC"
+                    | "GPL-2.0-only" | "GPL-3.0-only" | "MPL-2.0" => id,
+                    v if v.starts_with("LicenseRef-") => "custom",
+                    _ => "unrecognized",
+                };
+                labels.insert(label.to_owned());
+                found = true;
+            }
+            if !found {
+                labels.insert("unrecognized".to_string());
+            }
+            evidence.push(if found {
+                format!("{name} (SPDX declaration)")
+            } else {
+                name.to_string()
+            });
+        }
+        let label = if labels.len() > 1 {
+            "conflicting".into()
+        } else {
+            labels.pop_first().unwrap()
+        };
+        (label, evidence.join(", "))
+    }
+}

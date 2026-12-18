@@ -1,0 +1,168 @@
+//! Ephemeral evidence only. No manifest import, approval, or execution path.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const SNAPSHOT_SECONDS: i64 = 900;
+const MAX_BATCH: usize = 32;
+
+pub(super) fn now() -> Res<i64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(err)?
+        .as_secs() as i64)
+}
+
+#[derive(PartialEq)]
+pub(super) struct Revision {
+    pub(super) head: Option<String>,
+    pub(super) index: String,
+}
+
+pub(super) fn revision(path: &Path) -> Res<Revision> {
+    let marker = path.join(".git");
+    let m = fs::symlink_metadata(&marker).map_err(err)?;
+    if linked(&m) || !m.is_dir() {
+        return Err("External or linked Git directory".into());
+    }
+    for name in [
+        "index.lock",
+        "commondir",
+        "objects/info/alternates",
+        "sharedindex.lock",
+    ] {
+        match fs::symlink_metadata(marker.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => {
+                return Err(format!(
+                    "Shared, locked or inaccessible Git metadata ({name})"
+                ))
+            }
+        }
+    }
+    let head = discovery::plumbing(path, &["rev-parse", "--verify", "--quiet", "HEAD"], None)?;
+    let head = match head.status.code() {
+        Some(0) if head.stderr.is_empty() => Some(
+            String::from_utf8(head.stdout)
+                .map_err(err)?
+                .trim()
+                .to_owned(),
+        ),
+        Some(1) if head.stderr.is_empty() => None,
+        _ => return Err("Could not establish HEAD".into()),
+    };
+    let index = discovery::plumbing(path, &["ls-files", "--stage", "-z"], None)?;
+    if !index.status.success() || !index.stderr.is_empty() {
+        return Err("Could not verify the tracked index".into());
+    }
+    Ok(Revision {
+        head,
+        index: format!("{:x}", Sha256::digest(index.stdout)),
+    })
+}
+
+impl Catalog {
+    pub(super) fn live(&self, c: &Candidate) -> Res<()> {
+        if self.folder(&c.id)? != c.path {
+            return Err("Catalog path changed. Refresh first.".into());
+        }
+        if SharedPaths::configured().contains(&c.path) {
+            return Err("Checkout lies inside configured cache storage".into());
+        }
+        discovery::revalidate(c)
+    }
+    pub fn assess(&self, id: &str, months: u32) -> Res<Activity> {
+        if !(1..=120).contains(&months) {
+            return Err("Choose 1 to 120 calendar months".into());
+        }
+        let c = self.detail(id)?.project.candidate;
+        self.live(&c)?;
+        let report = activity::assess(&c, months, now()?)?;
+        self.live(&c)?;
+        Ok(report)
+    }
+
+    pub fn preview(&self, ids: Vec<String>, mode: PreviewMode) -> Res<PreviewPlan> {
+        self.preview_with_progress(ids, mode, |_, _, _| {})
+    }
+
+    pub fn preview_with_progress(
+        &self,
+        ids: Vec<String>,
+        mode: PreviewMode,
+        progress: impl Fn(usize, usize, &str),
+    ) -> Res<PreviewPlan> {
+        if ids.is_empty() || ids.len() > MAX_BATCH {
+            return Err(format!("Select 1 to {MAX_BATCH} checkouts"));
+        }
+        let mut seen = HashSet::new();
+        let candidates = ids
+            .into_iter()
+            .filter(|id| seen.insert(id.clone()))
+            .map(|id| self.detail(&id).map(|d| d.project.candidate))
+            .collect::<Res<Vec<_>>>()?;
+        let checked = now()?;
+        let mut projects = Vec::new();
+        for (n, c) in candidates.iter().enumerate() {
+            progress(n + 1, candidates.len(), &c.id);
+            let mut project = ProjectPreview {
+                id: c.id.clone(),
+                path: c.path.clone(),
+                head: None,
+                index_stamp: None,
+                inspection: Inspection::default(),
+            };
+            match self.inspect_live(c, mode) {
+                Ok((stamp, inspection)) => {
+                    project.head = stamp.head;
+                    project.index_stamp = Some(stamp.index);
+                    project.inspection = inspection;
+                }
+                Err(reason) => project.inspection.blockers.push(reason),
+            }
+            projects.push(project);
+        }
+        let mut plan = PreviewPlan {
+            version: 1,
+            operation_id: String::new(),
+            checked,
+            expires: checked + SNAPSHOT_SECONDS,
+            mode,
+            projects,
+        };
+        if now()? >= plan.expires {
+            return Err("Preview expired while inspecting. Select fewer checkouts.".into());
+        }
+        // Content-addressed copy. Callers can only request a new snapshot by ID.
+        plan.operation_id = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&plan).map_err(err)?)
+        );
+        Ok(plan)
+    }
+    fn inspect_live(&self, c: &Candidate, mode: PreviewMode) -> Res<(Revision, Inspection)> {
+        if !matches!(c.kind, DiscoveryKind::Git | DiscoveryKind::Nested) {
+            return Err("Preview requires an independent Git checkout. Folder projects, bare repositories, linked worktrees and submodules are protected.".into());
+        }
+        self.live(c)?;
+        let before = revision(&c.path)?;
+        let mut report = preview::inspect(c, mode)?;
+        self.live(c)?;
+        if revision(&c.path)? != before {
+            return Err("HEAD or tracked index changed during inspection. Retry.".into());
+        }
+        if before.head.is_none() {
+            report.blockers.push("No verified HEAD commit".into())
+        }
+        match fs::symlink_metadata(c.path.join(".git/worktrees")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => report
+                .blockers
+                .push("Shared or inaccessible worktree metadata. Preserve checkout.".into()),
+        }
+        Ok((before, report))
+    }
+}

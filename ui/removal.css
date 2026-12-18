@@ -1,0 +1,45 @@
+.removal dl {
+  grid-template-columns: 110px minmax(0, 1fr);
+}
+.removal code,
+.removal strong {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.removal-state {
+  text-transform: capitalize;
+  color: var(--accent);
+}
+.removal label {
+  display: block;
+  margin: 18px 0;
+}
+.removal input,
+.removal select {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+  padding: 8px;
+}
+.removal [role="alert"] {
+  max-height: none;
+  white-space: pre-wrap;
+}
+.removal .move-checkout {
+  background: #943c25;
+  color: white;
+  padding: 8px 14px;
+}
+.removal .move-checkout:hover:enabled {
+  background: #af482e;
+}
+.removal .job {
+  margin-top: 16px;
+  flex-wrap: wrap;
+}
+.review-removal {
+  width: 100%;
+  font-size: 12px;
+  margin: 8px 0;
+  color: var(--muted);
+}

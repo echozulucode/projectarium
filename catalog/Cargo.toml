@@ -1,0 +1,20 @@
+[package]
+name="catalog"
+version="0.1.0"
+edition="2021"
+[dependencies]
+serde={version="1", features=["derive"]}
+serde_json="1"
+model={path="../model"}
+discovery={path="../discovery"}
+index={path="../index"}
+notify="8"
+tempfile="3"
+activity={path="../activity"}
+preview={path="../preview"}
+zip={version="=4.6.1",default-features=false,features=["deflate-flate2"]}
+flate2="1"
+sha2="0.10"
+uuid={version="1",features=["v4"]}
+[target.'cfg(windows)'.dependencies]
+windows-sys={version="0.61",features=["Win32_Storage_FileSystem","Win32_Foundation","Win32_Security","Win32_System_IO","Win32_System_WindowsProgramming","Wdk_Storage_FileSystem","Wdk_Foundation"]}

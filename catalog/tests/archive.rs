@@ -1,0 +1,395 @@
+#![cfg(windows)]
+
+use catalog::{ArchivePlan, Catalog};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const LOCK: &str = "target/debug/.cargo-lock";
+
+fn git(root: &Path, args: &[&str]) -> Vec<u8> {
+    let mut cmd = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().to_uppercase().starts_with("GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+    let out = cmd
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join(".fixture-empty"))
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}");
+    out.stdout
+}
+
+// Include empty directories, ignored data, index, objects and reflogs. None
+// denotes a directory and is distinct from a zero-length file.
+type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
+fn tree(root: &Path) -> Tree {
+    let mut pending = vec![root.to_owned()];
+    let mut result = Tree::new();
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = path.symlink_metadata().unwrap();
+            assert!(!model::linked(&meta));
+            let bytes = if meta.is_dir() {
+                pending.push(path.clone());
+                None
+            } else {
+                Some(fs::read(&path).unwrap())
+            };
+            result.insert(path.strip_prefix(root).unwrap().to_owned(), bytes);
+        }
+    }
+    result
+}
+
+struct Fixture {
+    cat: Catalog,
+    root: PathBuf,
+    home: PathBuf,
+    id: String,
+    before: Tree,
+    _temp: tempfile::TempDir,
+}
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+        let base = model::plain_path(temp.path()).unwrap();
+        let root = base.join("Delta & café");
+        let home = base.join("state");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(root.join(".gitignore"), "target/\nlocal.bin\n").unwrap();
+        fs::write(root.join("tracked.txt"), "committed").unwrap();
+        git(
+            &root,
+            &["add", "--", "Cargo.toml", ".gitignore", "tracked.txt"],
+        );
+        git(&root, &["commit", "-qm", "fixture"]);
+        fs::write(root.join("tracked.txt"), "staged").unwrap();
+        git(&root, &["add", "--", "tracked.txt"]);
+        fs::write(root.join("tracked.txt"), "unstaged").unwrap();
+        fs::write(root.join("local.bin"), [0, 255, 19]).unwrap();
+        fs::write(root.join("notes λ.txt"), "untracked").unwrap();
+        fs::create_dir(root.join("empty")).unwrap();
+        fs::create_dir_all(root.join("target/debug")).unwrap();
+        fs::write(root.join(LOCK), []).unwrap();
+        let before = tree(&root);
+        let cat = Catalog::at(home.clone()).unwrap();
+        let id = cat.add(root.clone(), false, false).unwrap().id;
+        cat.scan(None, false, &|_| {}).unwrap();
+        Self {
+            cat,
+            root,
+            home,
+            id,
+            before,
+            _temp: temp,
+        }
+    }
+    fn plan(&self) -> ArchivePlan {
+        let plan = self.cat.archive_plan(&self.id, &|_| {}).unwrap();
+        assert_eq!(plan.source, self.root);
+        assert!(plan.destination.starts_with(&self.home));
+        assert!(!plan.destination.exists());
+        assert!(plan.git.is_some());
+        assert_eq!(plan.optional, [LOCK]);
+        plan
+    }
+    fn unpublished(&self, plan: &ArchivePlan) {
+        assert!(!plan.destination.exists());
+        assert!(self.cat.archives().unwrap().is_empty());
+        assert_eq!(tree(&self.root), self.before);
+    }
+}
+
+#[test]
+fn restore_exact_git_state_after_reopening_without_catalog_roots() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let archive = f
+        .cat
+        .archive_apply(&plan.id, vec![LOCK.into()], &|_| {})
+        .unwrap();
+    assert_eq!(archive.destination, plan.destination);
+    assert_eq!(archive.excluded, [LOCK]);
+    let bytes = fs::read(&archive.destination).unwrap();
+    assert_eq!(archive.bytes, bytes.len() as u64);
+    assert_eq!(archive.sha256, format!("{:x}", Sha256::digest(bytes)));
+    assert_eq!(tree(&f.root), f.before);
+    f.cat.forget(&f.id).unwrap();
+    drop(f.cat);
+    let cat = Catalog::at(f.home.clone()).unwrap();
+    let history = cat.archives().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, archive.id);
+    let restored = cat.restore_archive(&archive.id, &|_| {}).unwrap();
+    assert_eq!(restored.restored.len(), 1);
+    let path = &restored.restored[0];
+    assert!(path.starts_with(&f.home));
+    let mut expected = f.before.clone();
+    assert_eq!(expected.remove(Path::new(LOCK)), Some(Some(vec![])));
+    assert_eq!(tree(path), expected);
+    assert_eq!(git(path, &["show", ":tracked.txt"]), b"staged");
+    assert_eq!(git(path, &["show", "HEAD:tracked.txt"]), b"committed");
+    assert_eq!(tree(&f.root), f.before);
+    let again = cat.restore_archive(&archive.id, &|_| {}).unwrap();
+    assert_eq!(again.restored.len(), 2);
+    assert_ne!(again.restored[0], again.restored[1]);
+    for copy in &again.restored {
+        assert_eq!(tree(copy), expected);
+    }
+    let mut reopened = Catalog::at(f.home)
+        .unwrap()
+        .archives()
+        .unwrap()
+        .remove(0)
+        .restored;
+    let mut previous = again.restored;
+    reopened.sort();
+    previous.sort();
+    assert_eq!(reopened, previous);
+}
+
+#[test]
+fn rejects_forged_omission_and_changed_source() {
+    let mut f = Fixture::new();
+    let plan = f.plan();
+    assert!(f
+        .cat
+        .archive_apply(&plan.id, vec!["local.bin".into()], &|_| {})
+        .is_err());
+    f.unpublished(&plan);
+    let plan = f.plan();
+    fs::write(f.root.join("local.bin"), [1, 255, 19]).unwrap();
+    f.before = tree(&f.root);
+    assert!(f.cat.archive_apply(&plan.id, vec![], &|_| {}).is_err());
+    f.unpublished(&plan);
+}
+
+#[test]
+fn cancel_packing_does_not_publish() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let canceled = AtomicBool::new(false);
+    let outcome = f.cat.archive_apply(&plan.id, vec![], &|stage| {
+        if stage == "Packing ZIP" {
+            canceled.store(true, Ordering::Release);
+            f.cat.cancel_archive();
+        }
+    });
+    assert!(canceled.load(Ordering::Acquire));
+    assert!(outcome.is_err());
+    f.unpublished(&plan);
+}
+
+#[test]
+fn occupied_destination_survives() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let folder = plan.destination.parent().unwrap();
+    fs::create_dir_all(folder).unwrap();
+    fs::write(&plan.destination, b"already here").unwrap();
+    let original = tree(folder);
+    assert!(f.cat.archive_apply(&plan.id, vec![], &|_| {}).is_err());
+    assert_eq!(tree(folder), original);
+    assert_eq!(tree(&f.root), f.before);
+}
+
+#[test]
+fn work_arriving_after_packing_survives_without_publication() {
+    let mut f = Fixture::new();
+    let plan = f.plan();
+    let outcome = f.cat.archive_apply(&plan.id, vec![], &|stage| {
+        if stage == "Checking source after packing" {
+            fs::write(f.root.join("late.txt"), b"work in progress").unwrap();
+        }
+    });
+    assert!(outcome.is_err());
+    f.before
+        .insert("late.txt".into(), Some(b"work in progress".to_vec()));
+    f.unpublished(&plan);
+}
+
+#[test]
+fn default_includes_artifacts_and_corrupt_zip_cannot_restore() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let archive = f.cat.archive_apply(&plan.id, vec![], &|_| {}).unwrap();
+    assert!(archive.excluded.is_empty());
+    let ok = f.cat.restore_archive(&archive.id, &|_| {}).unwrap();
+    assert_eq!(tree(&ok.restored[0]), f.before);
+    assert!(archive.destination.starts_with(&f.home));
+    let mut bytes = fs::read(&archive.destination).unwrap();
+    let midpoint = bytes.len() / 2;
+    bytes[midpoint] ^= 1;
+    fs::write(archive.destination, bytes).unwrap();
+    assert!(f.cat.restore_archive(&archive.id, &|_| {}).is_err());
+    assert_eq!(tree(&ok.restored[0]), f.before);
+    assert_eq!(tree(&f.root), f.before);
+}
+
+#[test]
+fn folder_history_survives_an_unrelated_incomplete_bundle() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let home = temp.path().join("state");
+    let root = temp.path().join("Notes");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("README.md"), "# Folder").unwrap();
+    fs::write(root.join("local.bin"), [0, 1, 255]).unwrap();
+    let before = tree(&root);
+    let cat = Catalog::at(home.clone()).unwrap();
+    let id = cat.add(root.clone(), true, false).unwrap().id;
+    cat.scan(None, false, &|_| {}).unwrap();
+    let plan = cat.archive_plan(&id, &|_| {}).unwrap();
+    assert!(plan.git.is_none() && plan.optional.is_empty());
+    let receipt = cat.archive_apply(&plan.id, vec![], &|_| {}).unwrap();
+    fs::create_dir(home.join(format!("archive-{}", uuid::Uuid::new_v4()))).unwrap();
+    assert_eq!(cat.archives().unwrap().len(), 1);
+    fs::create_dir(home.join("packing-interrupted")).unwrap();
+    fs::create_dir(
+        receipt
+            .destination
+            .parent()
+            .unwrap()
+            .join("restoring-interrupted"),
+    )
+    .unwrap();
+    assert_eq!(cat.archive_history().unwrap().incomplete.len(), 3);
+    assert!(cat.restore_archive("../outside", &|_| {}).is_err());
+    assert!(cat
+        .restore_archive(&receipt.id, &|_| cat.cancel_archive())
+        .is_err());
+    assert!(cat.archives().unwrap()[0].restored.is_empty());
+    let recovered = cat.restore_archive(&receipt.id, &|_| {}).unwrap();
+    assert_eq!(tree(&recovered.restored[0]), before);
+    assert_eq!(tree(&root), before);
+}
+
+#[test]
+fn legacy_catalog_remains_readable_without_creating_or_moving_bundles() {
+    let tmp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let root = tmp.path().join("Notes");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("README.md"), "Synthetic folder").unwrap();
+    let before = tree(&root);
+    let seed = Catalog::at(tmp.path().join("seed")).unwrap();
+    let checkout = seed.add(root.clone(), true, false).unwrap().id;
+    seed.scan(None, false, &|_| {}).unwrap();
+    let plan = seed.archive_plan(&checkout, &|_| {}).unwrap();
+    assert!(!seed.archive_location().exists());
+    let mut old = seed.archive_apply(&plan.id, vec![], &|_| {}).unwrap();
+
+    // Construct the pre-upgrade layout from synthetic bytes. No bundle moves.
+    let home = tmp.path().join("state");
+    let cat = Catalog::at(home.clone()).unwrap();
+    let name = format!("archive-{}", old.id);
+    let legacy = home.join(&name);
+    fs::create_dir(&legacy).unwrap();
+    for file in ["manifest.json", "project.zip"] {
+        fs::copy(
+            old.destination.parent().unwrap().join(file),
+            legacy.join(file),
+        )
+        .unwrap();
+    }
+    old.destination = legacy.join("project.zip");
+    fs::write(
+        legacy.join("receipt.json"),
+        serde_json::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+    let original = tree(&legacy);
+    assert_eq!(cat.archive_location(), home.join("Archives"));
+    assert_eq!(cat.archives().unwrap()[0].destination, old.destination);
+    assert!(cat.verify_archive(&old.id).unwrap());
+    assert!(cat
+        .verify_archive(&uuid::Uuid::new_v4().to_string())
+        .is_err());
+    assert_eq!(tree(&legacy), original);
+    assert!(!cat.archive_location().exists());
+    let restored = cat.restore_archive(&old.id, &|_| {}).unwrap();
+    assert!(restored.restored[0].starts_with(&legacy));
+    assert_eq!(tree(&restored.restored[0]), before);
+    assert!(!cat.archive_location().exists());
+
+    let id = cat.add(root.clone(), true, false).unwrap().id;
+    cat.scan(None, false, &|_| {}).unwrap();
+    let next = cat.archive_plan(&id, &|_| {}).unwrap();
+    let new = cat.archive_apply(&next.id, vec![], &|_| {}).unwrap();
+    assert_eq!(
+        new.destination,
+        cat.archive_location()
+            .join(format!("archive-{}", new.id))
+            .join("project.zip")
+    );
+    let reopened = Catalog::at(home).unwrap();
+    assert_eq!(reopened.archives().unwrap().len(), 2);
+    assert!(reopened.verify_archive(&old.id).unwrap());
+    assert!(reopened.verify_archive(&new.id).unwrap());
+    let duplicate = cat.archive_location().join(&name);
+    fs::create_dir(&duplicate).unwrap();
+    let history = reopened.archive_history().unwrap();
+    assert_eq!(history.receipts.len(), 1);
+    assert_eq!(history.receipts[0].id, new.id);
+    assert!(history.incomplete.contains(&legacy) && history.incomplete.contains(&duplicate));
+    assert!(cat.restore_archive(&old.id, &|_| {}).is_err());
+    assert!(cat.verify_archive(&old.id).is_err());
+    assert_eq!(tree(&root), before);
+}
+
+#[test]
+fn replacing_managed_folder_invalidates_review() {
+    let f = Fixture::new();
+    let storage = f.cat.archive_location();
+    fs::create_dir(&storage).unwrap();
+    let plan = f.plan();
+    fs::rename(&storage, f.home.join("previous")).unwrap();
+    fs::create_dir(&storage).unwrap();
+    assert!(f.cat.archive_apply(&plan.id, vec![], &|_| {}).is_err());
+    assert!(tree(&storage).is_empty());
+    f.unpublished(&plan);
+}
+
+#[test]
+fn redirected_managed_directory_is_not_followed() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let sink = f.home.join("outside");
+    fs::create_dir(&sink).unwrap();
+    let status=Command::new("powershell.exe").current_dir(&f.home)
+        .args(["-NoProfile","-NonInteractive","-Command","New-Item -ItemType Junction -Path 'Archives' -Target (Resolve-Path 'outside').Path -ErrorAction Stop | Out-Null"])
+        .status().unwrap();
+    assert!(status.success());
+    assert!(f.cat.archive_history().is_err());
+    assert!(f.cat.archive_apply(&plan.id, vec![], &|_| {}).is_err());
+    assert!(f.cat.archive_plan(&f.id, &|_| {}).is_err());
+    assert!(f.cat.verify_archive(&plan.id).is_err());
+    assert!(f.cat.restore_archive(&plan.id, &|_| {}).is_err());
+    assert!(tree(&sink).is_empty());
+    assert_eq!(tree(&f.root), f.before);
+}

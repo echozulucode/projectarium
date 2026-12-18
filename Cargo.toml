@@ -1,0 +1,6 @@
+[workspace]
+members=["model","discovery","index","catalog","cli","desktop","activity","preview"]
+resolver="2"
+[profile.dev]
+debug=0
+

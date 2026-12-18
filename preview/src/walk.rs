@@ -1,0 +1,131 @@
+use model::*;
+use std::{collections::BTreeMap, fs, path::Path};
+
+#[derive(PartialEq, Eq)]
+pub enum Entry {
+    Directory,
+    File(u64),
+    Repository,
+    Shared,
+    Block(&'static str),
+}
+
+#[cfg(windows)]
+fn single(path: &Path, _meta: &fs::Metadata) -> bool {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let Ok(handle) = fs::OpenOptions::new()
+        // Test read permission and sharing without reading payload bytes.
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        return false;
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the open file owns a live handle, info is valid writable storage.
+    let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) };
+    ok != 0 && info.nNumberOfLinks == 1 && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+#[cfg(unix)]
+fn single(_path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() == 1 && meta.mode() & 0o444 != 0
+}
+#[cfg(not(any(unix, windows)))]
+fn single(_path: &Path, _meta: &fs::Metadata) -> bool {
+    false
+}
+
+pub fn walk(dir: &Path) -> Res<BTreeMap<String, Entry>> {
+    let shared = SharedPaths::configured();
+    if shared.contains(dir) {
+        return Err("Checkout lies inside configured cache storage".into());
+    }
+    let mut tree = BTreeMap::new();
+    let mut pending = vec![(String::new(), 0)];
+    let mut total = 0;
+    let mut path_bytes = 0;
+    while let Some((prefix, depth)) = pending.pop() {
+        if depth > 128 {
+            return Err("Directory depth exceeds inspection limit".into());
+        }
+        let parent = dir.join(&prefix);
+        let access = || format!("Cannot inspect directory {prefix}");
+        if !fs::symlink_metadata(&parent).is_ok_and(|m| m.is_dir() && !linked(&m)) {
+            return Err(access());
+        }
+        let mut entries = Vec::new();
+        for result in fs::read_dir(&parent).map_err(|_| access())? {
+            let name = result
+                .map_err(|_| access())?
+                .file_name()
+                .into_string()
+                .map_err(|_| "Unsupported path encoding")?;
+            total += 1;
+            path_bytes += prefix.len() + name.len() + 1;
+            if total > super::LIMIT || path_bytes > 16 * 1024 * 1024 {
+                return Err("Directory entries exceed inspection limit".into());
+            }
+            entries.push(name);
+        }
+        if !prefix.is_empty()
+            && (entries.iter().any(|name| name.eq_ignore_ascii_case(".git"))
+                || ["HEAD", "objects", "refs"]
+                    .iter()
+                    .all(|marker| entries.iter().any(|name| name == marker)))
+        {
+            tree.insert(prefix, Entry::Repository);
+            continue;
+        }
+        for name in entries {
+            if name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            let relative = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let path = dir.join(&relative);
+            if locations::sensitive(&path) || locations::inventory_only(&path) {
+                tree.insert(relative, Entry::Block("Protected location"));
+                continue;
+            }
+            let entry = match fs::symlink_metadata(&path) {
+                Err(_) => Entry::Block("Inaccessible metadata"),
+                Ok(m) if linked(&m) => Entry::Block("Symbolic link, junction or reparse point"),
+                Ok(m)
+                    if m.is_dir()
+                        && (shared.contains(&path)
+                            || matches!(
+                                path.file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .to_ascii_lowercase()
+                                    .as_str(),
+                                "vendor"
+                                    | ".pnpm-store"
+                                    | ".yarn"
+                                    | ".npm"
+                                    | "cargo_home"
+                                    | ".cargo"
+                            )) =>
+                {
+                    Entry::Shared
+                }
+                Ok(m) if m.is_dir() => {
+                    pending.push((relative.clone(), depth + 1));
+                    Entry::Directory
+                }
+                Ok(m) if !m.is_file() => Entry::Block("Special file"),
+                Ok(m) if !single(&path, &m) => {
+                    Entry::Block("Hard link, locked or inaccessible file")
+                }
+                Ok(m) => Entry::File(m.len()),
+            };
+            tree.insert(relative, entry);
+        }
+    }
+    Ok(tree)
+}
