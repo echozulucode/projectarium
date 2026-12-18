@@ -151,3 +151,147 @@ issues:
     history:
       - {timestamp: 2026-12-18T13:21:00Z, note: Local native installer and same-schema upgrade rehearsed with synthetic data under isolated paths.}
       - {timestamp: 2026-12-18T13:41:00Z, note: Retained PA-5.2 upgrade and three interruption tests passed. No usable code signing certificate or local Windows Sandbox was available. Isolated host startup passed.}
+      - {timestamp: 2026-12-18T16:00:00Z, note: Signing and distribution are on hold by request. PA-6.1 changes the development desktop only.}
+  - id: PA-I16
+    title: Reviewing older copies required opening separate origin findings
+    observed: The old-project filter and individual origin observations made it difficult to compare multiple groups and select only their older members.
+    expected: Keep all projects visible by default and offer scoped duplicate comparison with explicit group and member selection.
+    trace_link: features/project_triage.feature
+    status: resolved
+    next_action: Keep the native scope and selection regression tests in just verify.
+    history:
+      - {timestamp: 2026-12-18T16:06:00Z, note: Two groups across two roots verified in WebView2. Older-only selection limited cleanup and archive review to two visible checkouts.}
+  - id: PA-I17
+    title: Older projects skipped checkouts without commits
+    observed: Requiring Dormant hid dated Review candidates. Git history queries with an unborn HEAD also missed other branches.
+    expected: Compare the latest qualifying date against the cutoff and label the limited folder fallback separately.
+    trace_link: features/keeper_review.feature
+    status: resolved
+    next_action: Retain the old uncommitted source and empty repository in native coverage.
+    history:
+      - {timestamp: 2026-12-18T16:25:00Z, note: Both synthetic projects appeared in Older projects across a restart. Unknown evidence remains excluded.}
+  - id: PA-I18
+    title: Standalone folder detection missed projects without README.md
+    observed: The opt-in folder rule skipped recognizable programming projects.
+    expected: Recognize shallow project markers without including unrelated loose files.
+    trace_link: features/keeper_review.feature
+    status: resolved
+    next_action: Consider explicit inclusion for mixed-media folders without changing the Git default.
+    history:
+      - {timestamp: 2026-12-18T16:25:35Z, note: CLI refresh added three synthetic project folders and excluded loose files.}
+  - id: PA-I19
+    title: Markerless creative folders could not be included individually
+    observed: Automatic discovery left out artwork and spreadsheets, while making every directory a project would introduce unrelated entries.
+    expected: Let the owner include one folder and forget that membership without changing its files or other roots.
+    trace_link: features/individual_folder.feature
+    status: resolved
+    next_action: Keep individual-check and overlap tests in the regression suite.
+    history:
+      - {timestamp: 2026-12-18T17:26:06Z, note: Native picker and CLI agreed on the project ID. Verified ZIP restore, restart and forgetting preserved the source hashes.}
+  - id: PA-I20
+    title: A moved individual project could change registration through Add project
+    observed: A new path with the same folder identity could replace the old registration without a review.
+    expected: Require confirmation of both locations and recheck identity and scope before changing the registration.
+    trace_link: features/relink_cleanup.feature
+    status: resolved
+    next_action: Retain the same-volume identity requirement and reject copied folders.
+    history:
+      - {timestamp: 2026-12-18T20:23:07Z, note: Native cancel, confirm, restart, CLI and source hash checks passed.}
+  - id: PA-I21
+    title: Missing Git history obscured actionable cleanup choices
+    observed: The generic missing HEAD warning blocked even verified initial repositories and the review required a second inspection.
+    expected: Explain the missing baseline, distinguish a verified new repository from damaged history and show reviewed groups with optional evidence.
+    trace_link: features/relink_cleanup.feature
+    status: resolved
+    next_action: Keep additional dependency layouts protected until fixture coverage establishes ownership.
+    history:
+      - {timestamp: 2026-12-18T20:23:12Z, note: Native unchecked npm folder selection, first-commit warning, explicit confirmation and collapsed receipt passed.}
+  - id: PA-I22
+    title: Interrupted Cargo builds produced individual exclusion rows
+    observed: The prior policy recognized isolated metadata but left useful build folders unavailable and listed compiler files separately.
+    expected: Present one verified target and one recoverable move even after an earlier lock-only cleanup.
+    trace_link: features/artifact_folders.feature
+    status: resolved
+    next_action: Retain the interrupted build case in the native regression walk.
+    history:
+      - {timestamp: 2026-12-18T20:47:00Z, note: Offline Cargo and interrupted target verification passed on disposable Windows fixtures.}
+      - {timestamp: 2026-12-18T20:50:03Z, note: Desktop moved the interrupted target without its build lock as one confirmed folder. Quarantine hashes matched.}
+  - id: PA-I23
+    title: Unknown manager layouts stay protected
+    observed: Some npm packages rely on globs and custom Cargo scripts can generate arbitrary files. Editable Python installs may refer to external work.
+    expected: Require evidence for every member of a selected folder without executing project code.
+    trace_link: features/artifact_folders.feature
+    status: open
+    next_action: Collect synthetic compatibility cases for additional manager versions before widening any acceptance rules.
+    history:
+      - {timestamp: 2026-12-18T20:47:04Z, note: Expanded scoped and nested npm checks and Python RECORD and cache checks. Unclaimed files block the move.}
+      - {timestamp: 2026-12-18T21:22:00Z, note: PA-6.6 supports additional explicit npm routes and Windows wheel and Cargo test layouts. Unknown contents stay protected.}
+      - {timestamp: 2026-12-18T21:32:50Z, note: Added npm v2, compatible Windows stable ABI wheels and explicit MSVC target coverage. Keep unknown layouts protected.}
+  - id: PA-I24
+    title: Routine output cleanup showed a Git warning before the first commit
+    observed: A healthy new project showed a warning and a staged draft could prevent both cleanup and full archive.
+    expected: Show only relevant risks, keep evidence available and preserve staged work without requiring a commit.
+    trace_link: features/routine_build_cleanup.feature
+    status: resolved
+    next_action: Keep negative coverage for ambiguous history and staging changes after review.
+    history:
+      - {timestamp: 2026-12-18T21:22:24Z, note: Native compact review and staged draft checks passed. Archive round trip preserved the staged blob and later working copy.}
+  - id: PA-I25
+    title: Routine build cleanup required repeated decisions
+    observed: The mode chooser, unchecked verified items and typed code added steps even on a fully verified draft.
+    expected: Offer verified output immediately and accept the exact selection with a single explicit confirmation.
+    trace_link: features/recommended_cleanup.feature
+    status: resolved
+    next_action: Retain mixed-confidence, empty selection, drift and replay tests.
+    history:
+      - {timestamp: 2026-12-18T21:33:02Z, note: A Windows two-folder review moved only the retained selection. Warnings and Squeaky Clean kept typed review.}
+  - id: PA-I26
+    title: Finding the right project from a notice
+    observed: Earlier criteria covered the count but left the route to review and empty-result recovery unclear.
+    expected: Compare five copies directly and reach review without another search.
+    trace_link: features/observations.feature
+    status: resolved
+    next_action: Retain just productivity-check as a Windows regression gate.
+    history:
+      - {timestamp: 2026-12-18T21:43:03Z, note: Acceptance criteria added during the productivity review. Desktop verification pending.}
+      - {timestamp: 2026-12-18T22:04:29Z, note: Verified edited-copy focus and keeper label in one action plus filter recovery, offline and empty roots and blocked removal inspection.}
+  - id: PA-I27
+    title: Disk impact before confirmation
+    observed: Receipt tests alone cannot show whether the user knew the storage cost before approving.
+    expected: Compare measured output sizes and explain storage impact before approval. Offer a fresh review after changes.
+    trace_link: features/keeper_review.feature
+    status: resolved
+    next_action: Retain just output-check and the draft-bound navigation regression test.
+    history:
+      - {timestamp: 2026-12-18T21:43:03Z, note: Acceptance criteria added during the productivity review. Desktop verification pending.}
+      - {timestamp: 2026-12-18T22:37:06Z, note: Verified output ranking and cancellation, quarantine and archive impact, tracked-file inspection and stale draft retry on disposable Windows projects.}
+  - id: PA-I28
+    title: Selection continuity across refresh and batches
+    observed: The desktop clears batch state on invalidation. Existing scenarios omitted the second group.
+    expected: Keep unchanged visible selections and never carry forward approval.
+    trace_link: features/large-catalog.feature
+    status: resolved
+    next_action: Keep just continuity-check as a regression gate for refresh, retry and independent group approvals.
+    history:
+      - {timestamp: 2026-12-18T21:43:03Z, note: Acceptance criteria added during the productivity review. Desktop verification pending.}
+      - {timestamp: 2026-12-18T22:58:14Z, note: Windows fixtures retained 33 matching selections and the reading position. Separate 32 and 3 confirmations produced two matched receipts. Retrying one location left the other generations unchanged.}
+  - id: PA-I29
+    title: Resume a failed archive and locate earlier results
+    observed: Interruption scenarios omitted mixed queue outcomes and finding moved output after restart.
+    expected: Retry only the failed item with fresh review and find earlier results by project.
+    trace_link: features/archive.feature
+    status: resolved
+    next_action: Retain just history-check and include older receipts in the next unsigned upgrade rehearsal.
+    history:
+      - {timestamp: 2026-12-18T21:43:03Z, note: Acceptance criteria added during the productivity review. Desktop verification pending.}
+      - {timestamp: 2026-12-18T23:11:35Z, note: Windows mixed queue retried only the failed ZIP. Restarted history opened both intended Explorer locations and rejected a replaced folder.}
+  - id: PA-I30
+    title: Ordinary cleanup retained all generated output
+    observed: Moving verified build output into same-volume quarantine reclaimed no disk space.
+    expected: Explicitly confirmed deletion removes only revalidated output and distinguishes allocation released from drive changes.
+    trace_link: features/routine_build_cleanup.feature
+    status: resolved
+    next_action: Retain just action-check, continuity-check and the NTFS safety tests as regression gates.
+    history:
+      - {timestamp: 2026-12-18T23:29:15Z, note: Approved a narrow exception for verified generated output. Project deletion stays disabled.}
+      - {timestamp: 2026-12-18T23:34:09Z, note: Windows Cargo and dependency folders were deleted without quarantine copies. Receipts separated NTFS allocation from drive changes. Late changes blocked cleanup and batch approvals remained independent.}

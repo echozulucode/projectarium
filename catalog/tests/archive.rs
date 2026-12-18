@@ -128,6 +128,87 @@ impl Fixture {
 }
 
 #[test]
+fn unborn_empty_and_untracked_checkouts_round_trip_without_omissions() {
+    for (populated, staged) in [(false, false), (true, false), (true, true)] {
+        let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+        let base = model::plain_path(temp.path()).unwrap();
+        let root = base.join("New & local");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "topic/new"]);
+        if populated {
+            fs::write(root.join("draft.rs"), "untracked").unwrap();
+            fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+            fs::write(root.join(".gitignore"), "target/\n").unwrap();
+            fs::create_dir_all(root.join("target/debug")).unwrap();
+            fs::write(root.join(LOCK), []).unwrap();
+        }
+        if staged {
+            git(&root, &["add", "draft.rs"]);
+            fs::write(root.join("draft.rs"), "newer local edit").unwrap();
+        }
+        let before = tree(&root);
+        assert_eq!(root.join(".git/index").exists(), staged);
+        let home = base.join("catalog");
+        let cat = Catalog::at(home.clone()).unwrap();
+        let id = cat.add(root.clone(), false, false).unwrap().id;
+        cat.scan(None, false, &|_| {}).unwrap();
+        let plan = cat.archive_plan(&id, &|_| {}).unwrap();
+        assert!(plan.git.is_some());
+        assert!(plan.optional.is_empty());
+        let receipt = cat.archive_apply(&plan.id, vec![], &|_| {}).unwrap();
+        assert!(receipt.excluded.is_empty());
+        let restored = cat.restore_archive(&receipt.id, &|_| {}).unwrap();
+        let copy = &restored.restored[0];
+        assert!(copy.starts_with(&home));
+        if staged {
+            assert_eq!(git(copy, &["show", ":draft.rs"]), b"untracked");
+        }
+        assert_eq!(tree(copy), before);
+        assert_eq!(tree(&root), before);
+        assert_eq!(
+            git(copy, &["symbolic-ref", "HEAD"]),
+            b"refs/heads/topic/new\n"
+        );
+    }
+}
+
+#[test]
+fn missing_index_cannot_hide_commits_or_orphaned_objects() {
+    let f = Fixture::new();
+    fs::remove_file(f.root.join(".git/index")).unwrap();
+    assert!(f.cat.archive_plan(&f.id, &|_| {}).is_err());
+    git(&f.root, &["symbolic-ref", "HEAD", "refs/heads/new"]);
+    assert!(f.cat.archive_plan(&f.id, &|_| {}).is_err());
+    fs::remove_dir_all(f.root.join(".git/logs")).unwrap();
+    fs::remove_dir_all(f.root.join(".git/refs/heads")).unwrap();
+    assert!(f.cat.archive_plan(&f.id, &|_| {}).is_err());
+    assert!(f.cat.archives().unwrap().is_empty());
+}
+
+#[test]
+fn archive_navigation_checks_bundle_identity_and_zip_bytes() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let r = f.cat.archive_apply(&plan.id, vec![], &|_| {}).unwrap();
+    let folder = r.destination.parent().unwrap();
+    let open = || f.cat.archive_folder(&r.id, &r.sha256);
+    assert_eq!(open().unwrap(), folder);
+    let mut zip = fs::read(&r.destination).unwrap();
+    zip[0] ^= 1;
+    fs::write(&r.destination, &zip).unwrap();
+    assert!(open().is_err());
+    zip[0] ^= 1;
+    fs::write(&r.destination, &zip).unwrap();
+    let saved = folder.with_extension("saved");
+    fs::rename(folder, &saved).unwrap();
+    fs::create_dir(folder).unwrap();
+    for file in ["project.zip", "manifest.json", "receipt.json"] {
+        fs::copy(saved.join(file), folder.join(file)).unwrap();
+    }
+    assert!(open().is_err());
+}
+
+#[test]
 fn restore_exact_git_state_after_reopening_without_catalog_roots() {
     let f = Fixture::new();
     let plan = f.plan();
@@ -318,6 +399,7 @@ fn legacy_catalog_remains_readable_without_creating_or_moving_bundles() {
         .unwrap();
     }
     old.destination = legacy.join("project.zip");
+    old.bundle_id = None;
     fs::write(
         legacy.join("receipt.json"),
         serde_json::to_vec(&old).unwrap(),
@@ -326,6 +408,7 @@ fn legacy_catalog_remains_readable_without_creating_or_moving_bundles() {
     let original = tree(&legacy);
     assert_eq!(cat.archive_location(), home.join("Archives"));
     assert_eq!(cat.archives().unwrap()[0].destination, old.destination);
+    assert_eq!(cat.archive_folder(&old.id, &old.sha256).unwrap(), legacy);
     assert!(cat.verify_archive(&old.id).unwrap());
     assert!(cat
         .verify_archive(&uuid::Uuid::new_v4().to_string())

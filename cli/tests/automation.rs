@@ -154,6 +154,38 @@ fn data(reply: &Value) -> Value {
 }
 
 #[test]
+fn sharing_individual_project_does_not_share_discovered_children() {
+    let tmp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let state = tmp.path().join("state-folder");
+    let library = tmp.path().join("hidden-parent");
+    let design = library.join("Illustrations");
+    let child = design.join("other-secret");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(child.join("README.md"), "untrusted-token").unwrap();
+    fs::write(design.join("cover.xcf"), "untrusted-token").unwrap();
+    let before = tree(&library);
+    let cat = Catalog::at(state.clone()).unwrap();
+    cat.add(library.clone(), true, false).unwrap();
+    let id = cat.add_project(design).unwrap().id;
+    cat.scan(None, false, &|_| {}).unwrap();
+    assert_eq!(query(&state, &["search"]).as_array().unwrap().len(), 2);
+    let replies = invoke(
+        &state,
+        &[&id],
+        vec![
+            call(1, "inventory", json!({})),
+            call(2, "summary", json!({"id":model::identity(&child).unwrap()})),
+            call(3, "add-project", json!({"id":id})),
+        ],
+    );
+    let list = data(&replies[0]);
+    assert_eq!(list["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(list["projects"][0]["name"], "Illustrations");
+    assert!(replies[1..].iter().all(|r| r["error"]["code"] == -32602));
+    assert_eq!(tree(&library), before);
+}
+
+#[test]
 fn shared_inventory_is_scoped_read_only_and_ignores_document_instructions() {
     let tmp = tempfile::tempdir_in(model::fixture_base()).unwrap();
     let state = tmp.path().join("state-folder");

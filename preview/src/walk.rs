@@ -11,7 +11,7 @@ pub enum Entry {
 }
 
 #[cfg(windows)]
-fn single(path: &Path, _meta: &fs::Metadata) -> bool {
+fn links(path: &Path, _meta: &fs::Metadata) -> u32 {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::*;
     let Ok(handle) = fs::OpenOptions::new()
@@ -20,33 +20,45 @@ fn single(path: &Path, _meta: &fs::Metadata) -> bool {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
     else {
-        return false;
+        return 0;
     };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the open file owns a live handle, info is valid writable storage.
     let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) };
-    ok != 0 && info.nNumberOfLinks == 1 && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    if ok != 0 && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        info.nNumberOfLinks
+    } else {
+        0
+    }
 }
 #[cfg(unix)]
-fn single(_path: &Path, meta: &fs::Metadata) -> bool {
+fn links(_path: &Path, meta: &fs::Metadata) -> u32 {
     use std::os::unix::fs::MetadataExt;
-    meta.nlink() == 1 && meta.mode() & 0o444 != 0
+    u32::from(meta.nlink() == 1 && meta.mode() & 0o444 != 0)
 }
 #[cfg(not(any(unix, windows)))]
-fn single(_path: &Path, _meta: &fs::Metadata) -> bool {
-    false
+fn links(_path: &Path, _meta: &fs::Metadata) -> u32 {
+    0
 }
 
 pub fn walk(dir: &Path) -> Res<BTreeMap<String, Entry>> {
+    walk_cancelable(dir, &|| false)
+}
+
+pub fn walk_cancelable(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<BTreeMap<String, Entry>> {
     let shared = SharedPaths::configured();
     if shared.contains(dir) {
         return Err("Checkout lies inside configured cache storage".into());
     }
+    let mut linked_files = BTreeMap::new();
     let mut tree = BTreeMap::new();
     let mut pending = vec![(String::new(), 0)];
     let mut total = 0;
     let mut path_bytes = 0;
     while let Some((prefix, depth)) = pending.pop() {
+        if canceled() {
+            return Err("Size check canceled".into());
+        }
         if depth > 128 {
             return Err("Directory depth exceeds inspection limit".into());
         }
@@ -57,6 +69,9 @@ pub fn walk(dir: &Path) -> Res<BTreeMap<String, Entry>> {
         }
         let mut entries = Vec::new();
         for result in fs::read_dir(&parent).map_err(|_| access())? {
+            if canceled() {
+                return Err("Size check canceled".into());
+            }
             let name = result
                 .map_err(|_| access())?
                 .file_name()
@@ -79,6 +94,9 @@ pub fn walk(dir: &Path) -> Res<BTreeMap<String, Entry>> {
             continue;
         }
         for name in entries {
+            if canceled() {
+                return Err("Size check canceled".into());
+            }
             if name.eq_ignore_ascii_case(".git") {
                 continue;
             }
@@ -119,12 +137,29 @@ pub fn walk(dir: &Path) -> Res<BTreeMap<String, Entry>> {
                     Entry::Directory
                 }
                 Ok(m) if !m.is_file() => Entry::Block("Special file"),
-                Ok(m) if !single(&path, &m) => {
-                    Entry::Block("Hard link, locked or inaccessible file")
-                }
-                Ok(m) => Entry::File(m.len()),
+                Ok(m) => match links(&path, &m) {
+                    1 => Entry::File(m.len()),
+                    count if count > 1 && relative.starts_with("target/") => {
+                        let (total, names) = linked_files
+                            .entry(identity(&path)?)
+                            .or_insert((count, Vec::new()));
+                        if *total != count {
+                            return Err("Link count changed during inspection".into());
+                        }
+                        names.push(relative.clone());
+                        Entry::File(m.len())
+                    }
+                    _ => Entry::Block("Hard link, locked or inaccessible file"),
+                },
             };
             tree.insert(relative, entry);
+        }
+    }
+    for (total, names) in linked_files.into_values() {
+        if names.len() != total as usize {
+            for name in names {
+                tree.insert(name, Entry::Block("Hard link outside target"));
+            }
         }
     }
     Ok(tree)

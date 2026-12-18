@@ -65,6 +65,13 @@ pub(super) fn revision(path: &Path) -> Res<Revision> {
 }
 
 impl Catalog {
+    pub(super) fn individual(&self, c: &Candidate) -> Res<bool> {
+        Ok(c.kind == DiscoveryKind::Folder
+            && self
+                .configured()?
+                .iter()
+                .any(|r| r.single && r.id == c.id && r.path == c.path))
+    }
     pub(super) fn live(&self, c: &Candidate) -> Res<()> {
         if self.folder(&c.id)? != c.path {
             return Err("Catalog path changed. Refresh first.".into());
@@ -72,15 +79,30 @@ impl Catalog {
         if SharedPaths::configured().contains(&c.path) {
             return Err("Checkout lies inside configured cache storage".into());
         }
+        if self.individual(c)? {
+            return discovery::revalidate_single(c);
+        }
         discovery::revalidate(c)
     }
+    pub fn output_bytes(&self, id: &str, canceled: impl Fn() -> bool) -> Res<u64> {
+        let c = self.detail(id)?.project.candidate;
+        self.live(&c)?;
+        let bytes = preview::output_bytes(&c, &canceled)?;
+        self.live(&c)?;
+        Ok(bytes)
+    }
+
     pub fn assess(&self, id: &str, months: u32) -> Res<Activity> {
         if !(1..=120).contains(&months) {
             return Err("Choose 1 to 120 calendar months".into());
         }
         let c = self.detail(id)?.project.candidate;
         self.live(&c)?;
-        let report = activity::assess(&c, months, now()?)?;
+        let report = if self.individual(&c)? {
+            activity::assess_individual(&c, months, now()?)?
+        } else {
+            activity::assess(&c, months, now()?)?
+        };
         self.live(&c)?;
         Ok(report)
     }
@@ -155,7 +177,11 @@ impl Catalog {
             return Err("HEAD or tracked index changed during inspection. Retry.".into());
         }
         if before.head.is_none() {
-            report.blockers.push("No verified HEAD commit".into())
+            if !policy::initial(&c.path) {
+                report.blockers.push("Git history or staged files could not be verified. Check the repository for missing or unexpected objects.".into());
+            } else if mode == PreviewMode::Squeaky {
+                report.blockers.push("No first commit. Squeaky Clean needs a saved Git baseline to protect your work. Try ordinary artifact cleanup instead.".into());
+            }
         }
         match fs::symlink_metadata(c.path.join(".git/worktrees")) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),

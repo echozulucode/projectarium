@@ -14,6 +14,8 @@ pub struct Root {
     pub path: PathBuf,
     pub folders: bool,
     pub nested: bool,
+    #[serde(default)]
+    pub single: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -173,6 +175,8 @@ pub struct Activity {
     pub scope: String,
     pub recent_paths: Option<u64>,
     pub last_write: Option<i64>,
+    #[serde(default)]
+    pub folder_modified: Option<i64>,
     pub last_commit: Option<i64>,
     pub staged: Option<bool>,
     pub unstaged: Option<bool>,
@@ -230,6 +234,8 @@ impl SharedPaths {
             [
                 "CARGO_HOME",
                 "CARGO_TARGET_DIR",
+                "CARGO_BUILD_TARGET_DIR",
+                "CARGO_BUILD_BUILD_DIR",
                 "NPM_CONFIG_CACHE",
                 "npm_config_cache",
                 "PIP_CACHE_DIR",
@@ -263,19 +269,30 @@ impl SharedPaths {
     }
 }
 
+fn empty_path(path: &Path) -> bool {
+    path.as_os_str().is_empty()
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct CleanupEntry {
+    pub object_id: String,
+    /// Session-local comparison hint for display only. Never an approval token.
+    pub revision_hint: String,
+    pub recommended: bool,
+    pub directory: bool,
     pub head: String,
     pub index_stamp: String,
     pub id: String,
     pub checkout_id: String,
     pub source: PathBuf,
+    #[serde(skip_serializing_if = "empty_path")]
     pub destination: PathBuf,
     pub bytes: u64,
     pub reason: String,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct CleanupOptions {
+    pub direct_confirmation: bool,
+    pub warnings: Vec<String>,
     pub version: u32,
     pub operation_id: String,
     pub expires: i64,
@@ -290,12 +307,15 @@ pub struct CleanupReview {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ReceiptItem {
+    pub deleted_bytes: u64,
+    pub reclaimed_bytes: u64,
     pub entry: CleanupEntry,
     pub status: String,
     pub message: String,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ActionReceipt {
+    pub permanent: bool,
     pub version: u32,
     pub operation_id: String,
     pub mode: PreviewMode,

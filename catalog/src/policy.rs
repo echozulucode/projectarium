@@ -244,7 +244,9 @@ fn scratch(root: &Path, item: &PreviewItem, items: &BTreeMap<&str, &PreviewItem>
         }
         parent.push_str(part);
         let dir = root.join(&parent);
-        if items.contains_key(parent.as_str())
+        if items
+            .get(parent.as_str())
+            .is_some_and(|i| i.group != "ignored_folder")
             || !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !linked(&m))
             || !absent(&dir.join(".git"))
         {
@@ -262,6 +264,164 @@ fn scratch(root: &Path, item: &PreviewItem, items: &BTreeMap<&str, &PreviewItem>
     (item.bytes == Some(size)).then_some(())
 }
 
+// A symbolic initial branch can contain staged work. Every object must
+// be a regular blob accounted for by the current index.
+// An empty rev-parse alone can also mean damaged Git metadata.
+pub(super) fn initial(root: &Path) -> bool {
+    let verify = || -> Option<()> {
+        for path in [
+            "index.lock",
+            "logs",
+            "packed-refs",
+            "ORIG_HEAD",
+            "FETCH_HEAD",
+            "shallow",
+            "commondir",
+            "worktrees",
+            "modules",
+            "config.worktree",
+        ] {
+            if !absent(&root.join(".git").join(path)) {
+                return None;
+            }
+        }
+        let mut blobs = BTreeSet::new();
+        if !absent(&root.join(".git/index")) {
+            regular(root, ".git/index")?;
+            let staged = discovery::plumbing(root, &["ls-files", "--stage", "-z"], None).ok()?;
+            if !staged.status.success() || !staged.stderr.is_empty() {
+                return None;
+            }
+            let records = String::from_utf8(staged.stdout).ok()?;
+            for record in records.split_terminator('\0') {
+                let (header, _) = record.split_once('\t')?;
+                let mut parts = header.split(' ');
+                if !matches!(parts.next(), Some("100644" | "100755")) {
+                    return None;
+                }
+                let id = parts.next()?;
+                if parts.next() != Some("0")
+                    || parts.next().is_some()
+                    || !matches!(id.len(), 40 | 64)
+                    || !id.bytes().all(|c| c.is_ascii_hexdigit())
+                {
+                    return None;
+                }
+                blobs.insert(id.to_owned());
+            }
+        }
+        for (dir, allowed) in [("refs", ["heads", "tags"]), ("objects", ["info", "pack"])] {
+            let base = root.join(".git").join(dir);
+            let meta = fs::symlink_metadata(&base).ok()?;
+            if !meta.is_dir() || linked(&meta) {
+                return None;
+            }
+            for entry in fs::read_dir(base).ok()? {
+                let entry = entry.ok()?;
+                let meta = fs::symlink_metadata(entry.path()).ok()?;
+                if !meta.is_dir() || linked(&meta) {
+                    return None;
+                }
+                let name = entry.file_name().into_string().ok()?;
+                if allowed.contains(&name.as_str()) {
+                    if fs::read_dir(entry.path()).ok()?.next().is_some() {
+                        return None;
+                    }
+                } else if dir == "objects"
+                    && name.len() == 2
+                    && name.bytes().all(|c| c.is_ascii_hexdigit())
+                    && !blobs.is_empty()
+                {
+                    for object in fs::read_dir(entry.path()).ok()? {
+                        let suffix = object.ok()?.file_name().into_string().ok()?;
+                        if !blobs.contains(&format!("{name}{suffix}")) {
+                            return None;
+                        }
+                        regular(root, &format!(".git/objects/{name}/{suffix}"))?;
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+        if !blobs.is_empty() {
+            let out = discovery::plumbing(
+                root,
+                &[
+                    "cat-file",
+                    "--batch-all-objects",
+                    "--batch-check=%(objecttype) %(objectname)",
+                ],
+                None,
+            )
+            .ok()?;
+            if !out.status.success() || !out.stderr.is_empty() {
+                return None;
+            }
+            for line in String::from_utf8(out.stdout).ok()?.lines() {
+                if !blobs.remove(line.strip_prefix("blob ")?) {
+                    return None;
+                }
+            }
+            if !blobs.is_empty() {
+                return None;
+            }
+        }
+        let out = discovery::plumbing(root, &["symbolic-ref", "--quiet", "HEAD"], None).ok()?;
+        let branch = String::from_utf8(out.stdout).ok()?;
+        let name = branch.strip_prefix("refs/heads/")?.strip_suffix('\n')?;
+        if !out.status.success()
+            || !out.stderr.is_empty()
+            || name.is_empty()
+            || name.contains(['\r', '\n'])
+            || document(root, ".git/HEAD")? != format!("ref: {branch}")
+        {
+            return None;
+        }
+        let out = discovery::plumbing(
+            root,
+            &["fsck", "--full", "--no-dangling", "--no-progress"],
+            None,
+        )
+        .ok()?;
+        let notices = format!(
+            "notice: HEAD points to an unborn branch ({name})\nnotice: No default references\n"
+        );
+        (out.status.success() && out.stdout.is_empty() && out.stderr == notices.as_bytes())
+            .then_some(())
+    };
+    verify().is_some()
+}
+
+pub(super) fn tree_context(root: &Path, relative: &str) -> bool {
+    match relative {
+        "target" => {
+            absent(&root.join(".cargo"))
+                && std::env::var_os("CARGO_TARGET_DIR").is_none()
+                && document(root, "Cargo.toml").is_some_and(|s| {
+                    s.lines()
+                        .any(|l| matches!(l.trim(), "[workspace]" | "[package]"))
+                })
+        }
+        "node_modules" => {
+            absent(&root.join(".npmrc"))
+                && [
+                    "NPM_CONFIG_CACHE",
+                    "npm_config_cache",
+                    "PNPM_HOME",
+                    "YARN_CACHE_FOLDER",
+                ]
+                .iter()
+                .all(|k| std::env::var_os(k).is_none())
+                && document(root, "package.json")
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .is_some_and(|v| v.is_object() && v.get("workspaces").is_none())
+        }
+        "venv" | ".venv" => regular(root, &format!("{relative}/pyvenv.cfg")).is_some(),
+        _ => false,
+    }
+}
+
 pub(super) fn eligible(
     c: &Candidate,
     report: &ProjectPreview,
@@ -272,7 +432,7 @@ pub(super) fn eligible(
         || c.id != report.id
         || report.path != *root
         || identity(root)? != c.id
-        || report.head.is_none()
+        || (report.head.is_none() && (mode != PreviewMode::Artifacts || !initial(root)))
         || report.index_stamp.is_none()
         || [".git", ".git/refs", ".git/objects"]
             .iter()
@@ -281,7 +441,8 @@ pub(super) fn eligible(
             !absent(&root.join(p))
                 && !fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_dir() && !linked(&m))
         })
-        || [".git/index", ".git/HEAD", ".git/config"]
+        || (report.head.is_some() && regular(root, ".git/index").is_none())
+        || [".git/HEAD", ".git/config"]
             .iter()
             .any(|p| regular(root, p).is_none())
         || [".git/info/exclude", ".git/packed-refs", ".gitignore"]
@@ -333,13 +494,13 @@ pub(super) fn eligible(
             .is_some_and(|i| i.group == "artifact" && i.decision == "review")
     };
     let cargo_context = review("target")
-        && tracked.contains("Cargo.toml")
-        && absent(&root.join(".cargo"))
-        && std::env::var_os("CARGO_TARGET_DIR").is_none()
-        && document(root, "Cargo.toml").is_some_and(|s| {
-            s.lines()
-                .any(|l| matches!(l.trim(), "[workspace]" | "[package]"))
-        });
+        && (tracked.contains("Cargo.toml")
+            || (report.head.is_none()
+                && items["target"]
+                    .rule
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with(".gitignore:"))))
+        && tree_context(root, "target");
     let mut environments = BTreeMap::new();
     let mut result = Vec::new();
     for path in items.keys().copied() {

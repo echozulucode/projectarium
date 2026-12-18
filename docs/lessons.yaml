@@ -37,3 +37,40 @@ lessons:
   - Interrupt the actual replacement sequence and verify continued access through a new installation. Preserve partial program files as evidence.
   - Pass the isolated profile to Tauri before WebView2 startup. Test the empty library via both the desktop and CLI.
   - Signing refusal tests and isolated host runs cannot substitute for a trusted signature and a clean-machine run.
+  - Apply search and root scope before grouping by origin. Apply age afterward so an older copy can still show its relationship to recent copies.
+  - Keep the scope of a group selection visible. The number of checkouts sharing an origin never estimates how many can be removed.
+  - Separate the age cutoff from the confidence rating. An unborn current branch can coexist with other dated local branches.
+  - Treat the designated keeper as a veto. Serialize changes with retirement and verify the same preference again during application.
+  - Count ZIP bytes and quarantine bytes separately from drive free space. Retained data is not recovered capacity.
+  - Isolate verification binaries without overriding the Cargo target directory inside the tested app. Shared build directories intentionally block artifact cleanup.
+  - Treat an individual folder as a separate discovery scope. Keep the same physical project identity across overlapping memberships and check scope again for MCP access.
+  - Creative project dates need regular file metadata beyond source extensions. Search remains limited to names and approved documents.
+  - A folder identity can survive a rename. Require a reviewed catalog update so an ordinary add cannot silently transfer an individual registration.
+  - Missing HEAD alone cannot distinguish an initial repository from damaged history. Verify branch, index, object and reference state before considering the narrow artifact exception.
+  - Match the choice and receipt to the unit that moves. Keep full member checks in Rust and present blockers before optional evidence.
+  - A previous cleanup may have moved the empty Cargo lock. Require independent compiler evidence for the remaining target and verify all hard link names stay inside it.
+  - Compact the report per folder. A checkout-wide threshold can change the remaining evidence after the first move in a confirmed batch.
+  - Resolve a context menu from the clicked node independently of the inspector and batch selection. Recheck the physical identity before opening Explorer.
+  - Repeat Git and keep checks after hashing while member handles are still pinned. The first review may be minutes old when a large tree finishes hashing.
+  - Wait for startup reconciliation and observed coverage before opening a fixture review. A visible card can appear before the scan resets prior selections.
+  - A missing first commit says nothing about remote publication. Surface only checks that change the decision and keep ordinary history in details.
+  - Verify initial staged blobs against the index before trusting a repository with no saved history. Test a later working edit independently of the staged version.
+  - Close the disposable app normally so WebView2 has time to release its profile before fixture teardown.
+  - Separate recommendation from permission to move. Derive both recommendation and confirmation requirements from the Rust draft, then revalidate the exact selection.
+  - A project lock outside the dependency folder can change independently. Include its digest and the manifest in the evidence even though neither moves.
+  - Measure a whole task from the first notice through the decision and any retry. Count repeated searches and selections separately from required confirmations.
+  - Distinguish build output size from expected space recovered before approval. Moving output on the same drive leaves the data on that drive.
+  - Opening a ranked observation should focus the first matching project, even if a different copy was previously selected. Keep that focus separate from batch selection.
+  - Different current commits alone do not establish unique work. Compare the inspected local object inventories before claiming the keeper lacks a specific commit.
+  - Reconcile late root-list responses against the current selection. Exercise a disconnected root during startup as well as a completed empty scan.
+  - Project discovery skips generated folders. Opening a reviewed tracked blocker inside one needs the content inspection rules, a current draft and fresh parent identity validation.
+  - Compare selections across reviews by checkout, source and entry type. Bind approval only to fresh backend entry IDs. A display hint for changed evidence never replaces live comparisons.
+  - Finish a Windows fixture walkthrough before rebuilding its executable. A running copy can prevent Cargo from replacing it.
+  - Restore a visible row by identity and offset only when result order changes. Restoring on a click can undo intentional scrolling.
+  - Keep earlier rows visible during rechecking, but base activity details and checked counts on current evidence. Clear previous observations when the age window changes.
+  - The receipt identifies completed moves. Keep incomplete projects selected and track which groups have already had a decision so continuing cannot reselect declined work.
+  - Preserve the failed queue row while reviewing a retry. Escape should discard only that draft. A successful retry replaces the failure without advancing to another project.
+  - Save the filesystem identity before a quarantine rename. A complete ledger can explain an older move even when the identity needed for navigation is absent.
+  - Report logical bytes deleted and estimated NTFS allocation released separately from the change in free space. A concurrent writer can reverse the sign of the drive reading during a successful cleanup.
+  - The cleanup ledger pins catalog ancestors. To exercise a late external hard link in a disposable fixture, create it outside the output tree in the project, away from the locked catalog parent.
+  - Pin approved names and compare content before permanent disposition. For Cargo aliases, verify the remaining link count at each unlink and count file allocation only once.

@@ -333,11 +333,25 @@ pub(super) fn prove(
     let candidate = inspect(source, source_files)?;
     let survivor = inspect(keeper, keeper_files)?;
     if candidate.head != survivor.head {
-        return Err("HEAD commits differ".into());
+        if !survivor.all.contains(&candidate.head) {
+            return Err(format!(
+                "Removal blocked. The checkout to move has a commit ({}) missing from the keeper. Open the original to review that work.",
+                &candidate.head[..12]
+            ));
+        }
+        return Err("Removal blocked. The two checkouts point to different commits. Compare their history before choosing a copy.".into());
     }
     for (name, id) in &candidate.names {
         if !name.starts_with("refs/remotes/") && survivor.names.get(name) != Some(id) {
-            return Err("A local branch or tag is not preserved at its exact tip".into());
+            if !survivor.all.contains(id) {
+                return Err(format!(
+                    "Removal blocked. A branch or tag in the checkout to move points to an object ({}) missing from the keeper.",
+                    &id[..12]
+                ));
+            }
+            return Err(
+                "A local branch or tag is not preserved at its exact tip in the keeper.".into(),
+            );
         }
     }
     // Even the source's tracking-only history must be reachable through
@@ -469,6 +483,20 @@ mod tests {
         assert!(clean(&b, &drift).is_err());
         setup(&a, &["add", "-f", "mine.tmp"]);
         assert!(clean(&a, &pristine).is_err());
+    }
+    #[test]
+    fn distinguish_unique_work_from_a_different_checkout_position() {
+        let (_tmp, a, b) = fixture();
+        setup(&a, &["commit", "--allow-empty", "-qm", "only here"]);
+        assert!(check(&a, &b)
+            .unwrap_err()
+            .contains("missing from the keeper"));
+        assert!(check(&b, &a).unwrap_err().contains("different commits"));
+        setup(&a, &["branch", "draft"]);
+        setup(&a, &["update-ref", "refs/heads/main", "HEAD^"]);
+        assert!(check(&a, &b)
+            .unwrap_err()
+            .contains("missing from the keeper"));
     }
     #[test]
     fn no_local_ref_loss_or_unreachable_history() {

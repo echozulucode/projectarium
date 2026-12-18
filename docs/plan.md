@@ -3,21 +3,46 @@ type: plan
 ---
 # Projectarium: find, reclaim, and archive development projects
 
-**Status:** M1–M5 implemented for Windows with a local installer rehearsal. Archiving preserves the original. Checkout quarantine requires a separate review. See [contract](contract.md) and [verification](status.md).
-**Recommendation:** Keep the CLI read-only. Keep PA-5.1 limited to individually confirmed Windows quarantine. Review PA-I15 before distribution. Keep permanent deletion disabled.
+**Status:** M1–M5, PA-6.1 through PA-6.7 and PA-7.1 through PA-7.5 are integrated on Windows. The last installer rehearsal predates the new views. Archiving preserves the original. Checkout quarantine requires a separate review. See [contract](contract.md) and [verification](status.md).
+**Next decision** is whether to rehearse an unsigned Windows upgrade with the new history views and earlier receipts. Signing is on hold. Keep the CLI read-only and checkout quarantine individually confirmed. Permanent project deletion remains disabled.
 
-## 1. What the user can do
+## Productivity priorities
+
+PA-7.1 through PA-7.5 are integrated. See the per-package evidence in [status](status.md) for tested paths and measurement gaps. Existing scenarios remain regression requirements. Record the starting and final number of actions, repeated decisions and time to complete each task on the same disposable Windows catalog. Include keyboard use, background refresh and cancellation. A scenario passes only after observing the result in the app.
+
+| Order | User task and current gap | Desktop acceptance gate |
+| --- | --- | --- |
+| [PA-7.1](status.md#pa-71-find-the-right-copy) | [Find the right copy](../features/observations.feature). Counts alone leave the user searching again. | One action from a notice shows all five copies, the one edited copy first, keeper, paths and dates together. Start review from that comparison. Explain unique work beside a blocked removal. From [empty search](../features/search.feature), drop just the restrictive filter. From a [completed empty scan](../features/add-root.feature), offer Add project at that root. Never treat an offline root as empty. |
+| [PA-7.2](status.md#pa-72-output-sizes-and-storage-impact) | [Decide whether cleanup is worthwhile](../features/keeper_review.feature) before approving a move or archive. | Offer an on-demand, cancelable size check scoped to results. Rank measured build output with unknown sizes last. Keep browsing responsive and avoid full-tree startup scans. Before approval show destination, same-drive quarantine savings of zero and extra storage for a ZIP that leaves the source intact. Never infer authorization from a size estimate. |
+| [PA-7.3](status.md#pa-73-selection-continuity) | [Finish a selection](../features/large-catalog.feature) across refresh and cleanup groups. | Select 35 once, review 32 then 3 with separate confirmations. Retain position, filters and unchanged visible selections across refresh. Explain dropped selections and exclude newcomers. [Retry one root](../features/refresh.feature) without rescanning the others. Preserve intent only. Invalidate stale approvals and revalidate every move. |
+| [PA-7.4](status.md#pa-74-retry-and-history) | [Resume interrupted work](../features/archive.feature). Users need to find the unfinished task and the successful results. | For one successful, one skipped and one failed archive, offer fresh review only for the failure. Identify verified copies by source path and date after restart. Locate [quarantined output](../features/quarantine.feature) by project with original and current paths. Validate identity before opening a location. |
+| [PA-7.5](status.md#pa-75-permanent-build-cleanup) | [Reclaim space from verified output](../features/routine_build_cleanup.feature) | Confirm permanent deletion of specific generated items. Revalidate and delete only reviewed objects. Distinguish logical bytes, estimated allocation released and observed drive change. Preserve projects, unknown files and existing quarantine. |
+
+Keep [ordinary cleanup](../features/recommended_cleanup.feature) short throughout PA-7.2. A clean review needs one explicit confirmation, with evidence and receipts optional to read. Explain any exception next to the affected folder and offer a safe next step. Recheck in place, retain explicit opt-outs and require fresh confirmation. Keep uncertain content protected, Squeaky Clean separate and every archive individually approved. Do not add a purge or relax any recovery gate. Further package layouts still require independent fixture evidence.
+
+### Review examples by priority
+
+| Problem | Previous step | Revised step |
+| --- | --- | --- |
+| Implementation detail hides flicker | “Then the panel stays mounted at the same width” | “Then the details stay visible without a blank flash or shifting the results” |
+| The previous rule excluded old drafts | “Then only dated dormant projects beyond the configured threshold appear” | “Then only the three-year-old and seven-month-old projects appear” |
+| A routine review implies picking files again | “Then I can check the scope before choosing any files” | “Then I see which projects are in scope with only verified output checked” |
+| Technical wording hides the decision | “When the developer requests an artifact preview” | “When the developer reviews ordinary cleanup” |
+
+## 1. Core user tasks
 
 | Intent | First useful UI | Evidence shown |
 | --- | --- | --- |
 | Find a project I remember | Library sidebar, search cards, Markdown detail, Open Folder | Folder/README title, README match snippet, source root, dates with source labels, license evidence |
-| Free disk space | Filter inactive projects; select suggested artifact roots; review one batch | What will go, why it is rebuildable, what stays, estimated size and confidence |
-| Archive old work | Queue Dormant or Low activity candidates; preview retained and excluded paths | Local activity evidence, Git state, ZIP contents/verification and original-folder status |
-| Drop a clone I used for a bug fix | Separate “possible redundant checkout” filter and evidence view | Local-only content, reachability, remote proof age and blockers; no automatic deletion |
+| Tidy build output | Filter older projects and review preselected verified folders | What will be deleted, what stays and estimated disk impact |
+| Archive old work | Queue selected projects and review what each archive will contain | Local activity evidence, Git state, ZIP contents/verification and original-folder status |
+| Drop a clone I used for a bug fix | Separate “possible redundant checkout” filter and evidence view | Local work, surviving checkout, verified archive and blockers |
 
-Borrow Assetarium/Iconarium’s browsing interaction, not asset-rendering machinery: narrow sidebar (roots and saved filters), compact results with snippets, README detail, an activity window and coverage counts, and an Operations review panel. Use React/TypeScript/Vite with Tauri 2, a portable Rust core and CLI, and bundled SQLite/FTS5. Exact toolchain and frontend libraries are implementation decisions. The CLI is useful for fixture tests and read-only automation, not unattended deletion. Use the local read-only MCP interface alongside the CLI. Defer services, global cache cleanup and cloud sync.
+Borrow Assetarium/Iconarium’s browsing interaction, not asset-rendering machinery: narrow sidebar (roots and saved filters), compact results with snippets, README detail, an optional Older filter and coverage counts, and an Operations review panel. Use React/TypeScript/Vite with Tauri 2, a portable Rust core and CLI, and bundled SQLite/FTS5. Exact toolchain and frontend libraries are implementation decisions. The CLI is useful for fixture tests and read-only automation, not unattended deletion. Use the local read-only MCP interface alongside the CLI. Defer services, global cache cleanup and cloud sync.
 
 ## 2. Discovery and indexing
+
+**Individual projects.** An explicit non-Git folder has its own catalog membership, even without project markers. Discover only the selected folder. Keep a parent scan root independent and deduplicate the results. Include artwork and document timestamps in bounded activity checks. Only the ordinary project metadata and root README enter search. See [individual folder usage](../README.md#include-one-folder-as-a-project).
 
 **Explicit roots.** Persist opt-in base directories; reject drive/filesystem roots by default. Normalize paths, deduplicate overlaps without assuming every filesystem is case insensitive, and use physical identity where supported. Tag which roots include a checkout. Never follow directory symlinks or Windows junctions/reparse points during discovery. Handle unreadable/offline roots as unavailable, not empty; successful scans can reconcile stale entries, canceled or partial scans cannot. Preserve the last good catalog as stale. Always exclude Projectarium's cache, configured archive destination and scratch/quarantine staging.
 
@@ -31,13 +56,13 @@ Borrow Assetarium/Iconarium’s browsing interaction, not asset-rendering machin
 
 ## 3. Activity is a ranking signal, never permission
 
-Record distinct timestamps: last Git commit (committer time, scope shown), last observed meaningful source-file write (mtime), last scan, first discovered, and optionally watched event since indexing began. Label remote/history coverage, fresh vs stale, and unknown. A recent clone or rebuild can mislead; a dirty working tree can be old. Don’t infer “last opened.” Use an explicit date range and, for Git, clearly scoped locally available history to provide an optional “active around” filter. Add expensive time-window enrichment only on request or in selected idle batches.
+Record distinct timestamps: last Git commit (committer time, scope shown), last observed meaningful source-file write (mtime), last scan, first discovered, and optionally watched event since indexing began. Label remote/history coverage, fresh vs stale, and unknown. A recent clone or rebuild can mislead; a dirty working tree can be old. Don’t infer “last opened.” Show all projects by default. Older uses a strict cutoff of six calendar months by default. Compare the latest source or commit date to the cutoff, including work years earlier. Label a permitted folder-date fallback as limited evidence. Keep unknown dates separate and local changes visible. Run checks in the background. Leave precise commit-range queries to the CLI.
 
 During background activity checks, use metadata on tracked paths plus relevant nonignored untracked source paths (exclude generated folders, .git and recognized artifact trees). Count distinct changed paths with mtime in the N-month window and expose Git activity separately, with scope such as HEAD plus local branches. If showing commit-path activity, use NUL-safe parsing, handle renames/merges deterministically and deduplicate paths; never add overlapping filesystem and Git counts without deduplication. Initial configurable defaults: 6 calendar months, 0 recent source paths and no recent reachable local commit = Dormant; 1–3 recently touched paths = Low activity, with recent Git work surfaced separately and capable of moving the item to Review. Unknown, shallow/incomplete history, unreadable paths or unsupported checkout features lower confidence rather than implying zero. Staged, unstaged, untracked and ignored local-only data show their own badges and independently block certain actions. README-only folder activity uses opt-in bounded metadata walking; no Git claims.
 
 ## 4. Four separate operations
 
-All write actions use the same sequence: **plan → review → fresh revalidate → explicit apply → receipt**. Use one versioned, read-only-to-the-UI batch manifest across selected roots, with stable operation ID and expiry, file/group decisions, exclusions, evidence, Git/index identity where relevant, and per-project progress. Unknown paths block execution, don’t silently grow the plan. Destructive selections start unchecked. Aggregate sizes lazily, distinguish apparent bytes from disk actually reclaimable (hard links, sparse files, allocation); show unknown until measured. Revalidation uses current metadata and selection rather than cached catalog. For opaque directories, either inspect actual selected contents for ownership/protection/changes or refuse; root identity alone is not proof. Block or report races Windows APIs cannot safely close; no claim of atomic file-tree deletion. Run operations serially per physical project and report partial results honestly. Prefer quarantine/Recycle Bin where valid; do not silently fall back to permanent deletion.
+All write actions use the same sequence: **plan → review → fresh revalidate → explicit apply → receipt**. Use one versioned, read-only-to-the-UI batch manifest across selected roots, with stable operation ID and expiry, file/group decisions, exclusions, evidence, Git/index identity where relevant, and per-project progress. Unknown paths block execution, don’t silently grow the plan. Only verified build artifacts start selected. A fully verified ordinary draft can be confirmed in one step. All other moves require separate review. Aggregate sizes lazily, distinguish apparent bytes from disk actually reclaimable (hard links, sparse files, allocation); show unknown until measured. Revalidation uses current metadata and selection rather than cached catalog. For opaque directories, either inspect actual selected contents for ownership/protection/changes or refuse; root identity alone is not proof. Block or report races Windows APIs cannot safely close; no claim of atomic file-tree deletion. Run operations serially per physical project and report partial results honestly. PA-7.5 supersedes the earlier quarantine-only rule solely for verified generated output. Squeaky Clean and checkout removal remain recoverable.
 
 1. **Artifact cleanup.** Detect .venv/venv via pyvenv.cfg, node_modules via package/workspace context, Cargo target via Cargo workspace context. Show actual resolved paths and permit only in-root owned artifacts verified safe. Do not run package managers or follow configurable target/cache destinations outside the project; never touch shared CARGO_HOME, registry/git caches, vendored source or a dependency store shared by other projects. Handle npm/pnpm links as links or block in v1. Tracked descendants, nested repositories, unique files, open handles, inaccessible branches, junctions and unsupported links block or become explicit review items. Preserve tracked files even when ignored by a rule.
 2. **Squeaky Clean.** Preview artifact cleanup plus **untracked** files ignored by the repo's root and nested .gitignore rules. Respect ordinary precedence/negation and tracked-file immunity; global excludes, .git/info/exclude and protection rules are not delete authority. Expose rule/path provenance. Use NUL-safe Git-backed classification plus conformance fixtures or an equivalent implementation proven against Git; standard excludes are useful for discovery but not sufficient for attribution. Do not equate the result to blindly running git clean -X or -x. Ignored local data (dotenv, keys, IDE configs, recordings, local DBs, ad-hoc output) is preserved or requires explicit path-level disposition; never classify it disposable from ignore alone. For reference clones under a confirmed repo-local ignored reference path: suppress discovery, list in the preview as a separate group, and allow removal after review only when each clone passes local/remote recoverability checks or gets a verified recovery archive in a later phase. Unknown, dirty or local-only reference clones block that action or stay in place. Track the preserve exceptions so “Squeaky Clean” never claims it removed everything when it did not.
@@ -189,3 +214,43 @@ PA-5.3 covers signing, interruption testing and compatibility with a retained bu
 - Stop a fixture installer after moving one old file, publishing one new file and publishing the complete set before cleanup. Preserve every partial directory and require a new program directory. Restore from ZIP and recover a quarantined checkout across the interruption.
 - Separate unsigned development output from explicitly requested signing. Reject missing, untrusted, mismatched or untimestamped signatures. Verify the signed package and the installed payloads.
 - Require a clean disposable Windows machine and a successful trusted signing run before distribution. A host rehearsal cannot satisfy these external checks. No remote sync, publication or permanent deletion.
+
+## PA-6.1 · Review older projects and duplicate checkouts
+
+[Scenarios](../features/project_triage.feature) · [User guide](../README.md#review-older-projects-and-duplicates)
+
+Group checked checkouts by their private origin fingerprint after search and root filters. Put possible changes first, then local work signals, then oldest known dates. Keep the total group size when narrowing to older copies. Distinguish age from possible changes and backup status. Scope group selection to visible members and clear it on filter changes. Keep observations in the inspector, all projects as the default and all execution gates unchanged.
+
+Verify deterministic grouping and the Windows desktop using disposable repositories, including different file and commit dates, multiple origins, one uncommitted copy, a singleton and a project without a remote. Include narrow-window checks and dismissed archive and cleanup reviews. No signing or release work in this package.
+
+## PA-6.2 · Persistent keepers and archive candidates
+
+[Scenarios](../features/keeper_review.feature) · [User guide](../README.md#designate-a-keeper)
+
+Confirm one independent keeper per supported origin in private storage. Exclude it from bulk selection and require it as the survivor at both retirement gates. Verify restart, replacement, clearance, stale approvals and tampering. Keep protection from file cleanup separate.
+
+Include older review candidates with reliable date coverage, label limited estimates and test full ZIP round trips before the first commit. Extend opt-in folder detection conservatively. Distinguish retained or added bytes from the observed change in available disk space. Exercise the native UI and CLI on disposable fixtures. No permanent deletion, installer or signing work.
+
+## PA-6.3 · Include an individual non-Git folder
+
+[Scenarios](../features/individual_folder.feature)
+
+Add one selected project independently of root discovery. Verify persisted scope, overlap, offline and changed identities, Git and protected exclusions, bounded indexing, confirmed archive and catalog-only forgetting. Exercise the actual native picker and CLI on disposable fixtures.
+
+## PA-6.4 · Explicit relinking and concise cleanup
+
+[Scenarios](../features/relink_cleanup.feature). Verify a moved individual folder by physical identity, confirm before updating the catalog and check restart, cancellation, overlap and unsafe substitutions. Present cleanup at the level being moved with optional evidence and receipts. Verify red flags, no-commit cases, changed trees, tracked descendants and protected paths. Only disposable fixtures. No purge or signing.
+
+## PA-6.5 · Whole build and dependency folders
+
+[Scenarios](../features/artifact_folders.feature). Expand Windows cleanup for Cargo, npm and Python environments. Offer a single folder choice, aggregate size and receipt. Use repository ignore rules to discover other candidates in Squeaky Clean. Require positive ownership evidence, preserve unknown and protected contents, revalidate the full tree and quarantine only. No execution of project code. Use disposable fixtures exclusively. Windows gate passed for the supported layouts. Additional package manager versions need new positive and negative fixtures before widening these rules.
+
+[Node navigation](../features/project-grid.feature) supports right-click and keyboard access to saved paths and verified Explorer navigation. Check keyboard dismissal, copied values and physical identity replacement using disposable roots.
+
+## PA-6.6 · Routine build cleanup
+
+[Scenarios](../features/routine_build_cleanup.feature). Expand positive and negative coverage for three managers. Keep ordinary review compact, with optional evidence. The initial branch gate now accepts verified regular staged blobs while preserving every indexed path. Check initial Git projects, archives, protected files and drift using disposable projects and native controls. Permanent deletion remains disabled.
+
+## PA-6.7 · Recommended cleanup
+
+[Scenarios](../features/recommended_cleanup.feature). Broaden npm, Python and Cargo coverage with disposable fixtures. Verify defaults, opt-out, single confirmation, changed plans and protected work through the Windows app. Windows gate passed for supported layouts. See [evidence](status.md#pa-67-recommended-cleanup). No purge.

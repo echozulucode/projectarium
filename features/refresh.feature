@@ -22,3 +22,19 @@ Feature: Keeping the library current
     Given an edit preserved the README size and modification time
     When the developer forces a refresh
     Then the new text replaces the old search result
+
+  @pa_7_3
+  Scenario: Keep choices separate from permission to move
+    Given I am reviewing output from two selected projects
+    When a background refresh finishes before I confirm
+    Then the old review cannot move any files
+    And both unchanged projects remain checked for a fresh review
+
+  @pa_7_3
+  Scenario: Retry a drive without starting over
+    Given one of three roots was offline during refresh
+    And the developer has filtered the results to older projects
+    When the developer reconnects the drive and retries that root
+    Then only the reconnected root is scanned again
+    And its stale notice clears only after a successful scan
+    And the older projects filter stays active

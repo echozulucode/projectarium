@@ -2,14 +2,16 @@ Feature: Identify quiet projects without granting cleanup permission
   Scenario: Browse without a blank inspector
     Given a selected project with an open details panel
     When I select another project
-    Then the panel stays mounted at the same width
+    Then the details stay visible without a blank flash or shifting the results
     And no previous README is presented as the new project
 
   Scenario: Find quiet projects across roots
-    Given a folder with old source dates and a recent checkout
-    When background checks finish for my activity window
-    Then the quiet filter includes the old folder
-    And unavailable projects are not counted as quiet
+    Given one root contains a folder with only old source dates
+    And another root contains a recent project
+    And a third root is offline
+    When background checks finish for the available roots
+    Then the Older filter includes the old folder
+    And the recent project and offline records are excluded
     And I can separately review possible local changes
 
   Scenario: A keep marker overrides review

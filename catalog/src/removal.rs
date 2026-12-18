@@ -52,6 +52,7 @@ struct Draft {
 }
 #[derive(PartialEq)]
 struct Proof {
+    designated: Option<String>,
     source: PathBuf,
     keeper: PathBuf,
     parent_id: String,
@@ -108,7 +109,7 @@ fn seal(root: &Path, files: &[Member], stored: bool) -> Res<()> {
 
 impl Catalog {
     // Do not journal a move with a session key that cannot survive a restart.
-    fn pin_receipt_key(&self) -> Res<File> {
+    pub(super) fn pin_receipt_key(&self) -> Res<File> {
         use std::io::Read;
         let mut file = source::open_file(&self.home, "origin.key")?;
         let mut bytes = [0; 32];
@@ -121,7 +122,7 @@ impl Catalog {
 
     // A successful rename can trigger watcher reconciliation just before the
     // user requests recovery. Only retry lock acquisition, never a move.
-    fn removal_writer(&self) -> Res<File> {
+    pub(super) fn removal_writer(&self) -> Res<File> {
         let start = std::time::Instant::now();
         loop {
             match self.writer() {
@@ -183,6 +184,7 @@ impl Catalog {
         }
         self.live(&a)?;
         self.live(&b)?;
+        let designated = self.check_keeper(&a, &b)?;
         actions::check_keep(&a.path)?;
         let (files, git) = source::inspect(&a.path, true, &|| Ok(()))?;
         veto(&a.path, &files)?;
@@ -198,6 +200,7 @@ impl Catalog {
         self.live(&a)?;
         Ok((
             Proof {
+                designated,
                 source: a.path,
                 keeper: b.path,
                 head,

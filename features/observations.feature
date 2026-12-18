@@ -44,3 +44,12 @@ Feature: Decide which copies deserve attention
     When I compare related checkouts
     Then its previous record remains stale
     And it contributes no fresh evidence of local work
+
+  @pa_7_1
+  Scenario: Go straight to the copy that needs attention
+    Given one of five related checkouts has uncommitted work
+    And a different checkout is my keeper
+    When I follow the notice for those five copies
+    Then I see only those copies with the edited copy first and the keeper identified
+    And I can compare their paths and last observed dates without opening each project
+    And I can start an archive review for the edited copy without searching again

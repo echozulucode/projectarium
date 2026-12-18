@@ -1,4 +1,4 @@
-param([int]$AppPid,[string]$Fixture,[switch]$Explorer)
+param([int]$AppPid,[string]$Fixture,[switch]$Explorer,[switch]$Individual,[switch]$Relink,[switch]$CheckStart,[switch]$Cancel)
 $ErrorActionPreference='Stop'
 if ($Explorer) {
     $shell=New-Object -ComObject Shell.Application
@@ -18,8 +18,9 @@ Add-Type -AssemblyName UIAutomationTypes
 $element=[System.Windows.Automation.AutomationElement]
 $scope=[System.Windows.Automation.TreeScope]
 $pidFilter=[System.Windows.Automation.PropertyCondition]::new($element::ProcessIdProperty,$AppPid)
+$title=if ($Relink) {'Locate moved project folder'} elseif ($Individual) {'Choose one non-Git project folder'} else {'Choose a project root'}
 foreach($i in 1..60) {
-    $dialog=$element::RootElement.FindAll($scope::Children,$pidFilter) | Where-Object {$_.Current.Name -eq 'Choose a project root'} | Select-Object -First 1
+    $dialog=$element::RootElement.FindAll($scope::Children,$pidFilter) | Where-Object {$_.Current.Name -eq $title} | Select-Object -First 1
     if($dialog){break}
     Start-Sleep -Milliseconds 100
 }
@@ -42,6 +43,15 @@ public static class FixturePicker {
  public static string Class(IntPtr h){var s=new StringBuilder(128); GetClassName(h,s,128);return s.ToString();}
 }
 "@
+if ($CheckStart) {
+    $leaf = Split-Path -Leaf $Fixture
+    $match = [System.Windows.Automation.PropertyCondition]::new($element::NameProperty,$leaf)
+    if (!$dialog.FindFirst($scope::Descendants,$match)) {throw 'Expected fixture child in initial folder view'}
+}
+if ($Cancel) {
+    [void][FixturePicker]::SendMessage($dialog.Current.NativeWindowHandle,16,[IntPtr]::Zero,[IntPtr]::Zero)
+    return
+}
 $edits=[Collections.Generic.List[IntPtr]]::new()
 [void][FixturePicker]::EnumChildWindows($dialog.Current.NativeWindowHandle,{
     param($handle,$unused)

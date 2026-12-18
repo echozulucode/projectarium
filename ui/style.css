@@ -476,6 +476,15 @@ dd {
   max-width: 370px;
   margin: 7px auto 22px;
 }
+.add-locations {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}
+aside .outline {
+  color: var(--accent);
+}
 dialog {
   background: var(--raised);
   border: 1px solid var(--line);
@@ -635,10 +644,62 @@ dialog.report {
 .item code {
   color: var(--fg);
 }
-.prepare {
-  margin: 16px 0;
+.relink {
+  width: min(90vw, 520px);
+  max-width: none;
+}
+.relink code {
+  display: block;
+  margin: 5px 0 14px;
+}
+.cleanup summary {
+  cursor: pointer;
+}
+.cleanup-warnings {
+  margin: 12px 0;
+  padding: 6px 12px;
+  border-radius: 7px;
+  background: #382c20;
+}
+.cleanup-warnings p {
+  margin: 5px 0;
+  color: #f0b24a;
+}
+.cleanup-evidence {
+  margin-top: 16px;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+.move-list {
+  max-height: min(38vh, 380px);
+  overflow-y: auto;
+  background: var(--surface);
+  border-radius: 8px;
+}
+.move-list section {
+  padding: 12px 14px;
+}
+.move-list section + section {
+  border-top: 1px solid var(--line);
+}
+.move-list label {
+  margin: 0;
+  cursor: pointer;
+}
+.move > code {
+  color: var(--fg);
+}
+.move summary {
+  margin-top: 7px;
+  font-size: 12px;
+}
+.move summary,
+.cleanup-evidence > summary {
   color: var(--accent);
-  border-color: var(--accent);
+}
+.move small {
+  color: var(--muted);
+  font-size: 12px;
 }
 .cleanup label {
   font-weight: 600;
@@ -1002,34 +1063,22 @@ article {
 .git-evidence dd {
   text-align: right;
 }
-.cleanup-choice {
-  width: 440px;
-}
-.cleanup-choice .bar {
-  margin: 0;
-}
-.cleanup-choice h2 {
-  margin: 0;
-}
-.cleanup-choice > button {
-  display: block;
-  width: 100%;
-  text-align: left;
-  padding: 13px;
-  margin-top: 10px;
-}
-.cleanup-choice small {
-  font-size: 12px;
+.cleanup button.switch-cleanup {
+  float: right;
+  margin: 25px 0 0 10px;
+  background: transparent;
   color: var(--muted);
+  border: none;
+  padding: 4px;
+  font-size: 12px;
 }
-.scope {
-  max-height: 140px;
-  overflow: auto;
+.cleanup button.switch-cleanup:hover:enabled {
+  color: var(--accent);
+  background: var(--soft);
 }
-.scope code {
-  display: block;
+.cleanup-evidence[open] > p:first-of-type {
+  clear: both;
 }
-
 footer .settings-trigger {
   background: transparent;
   border: none;
@@ -1097,4 +1146,103 @@ footer .settings-trigger {
 .quiet .older-filter[aria-pressed="true"] {
   color: var(--accent);
   background: var(--soft);
+}
+
+dialog.report.cleanup {
+  width: 480px;
+  padding-bottom: 18px;
+}
+dialog.report.cleanup:has(.cleanup-evidence[open]),
+dialog.report.cleanup:has([data-testid="cleanup-success"][open]) {
+  width: 680px;
+}
+.cleanup .bar h2 {
+  font-size: 17px;
+}
+.cleanup .bar {
+  margin-bottom: 12px;
+  padding-block: 12px;
+  z-index: 1;
+}
+.cleanup-note {
+  color: var(--muted);
+  margin: 10px 0 12px;
+}
+.output-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.output-row strong {
+  overflow-wrap: anywhere;
+}
+.output-row svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.output-row span {
+  margin-left: auto;
+  font-weight: 400;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.output-path {
+  display: block;
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.cleanup .output-row input {
+  margin: 0;
+  flex-shrink: 0;
+}
+.output-row:not(:has(input)) {
+  cursor: default;
+}
+.cleanup-controls {
+  margin-top: 14px;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.cleanup-controls button {
+  margin-left: auto;
+}
+.cleanup-controls label {
+  flex: 1 1 200px;
+  margin: 0;
+}
+.cleanup-controls label strong {
+  color: var(--accent);
+  user-select: text;
+}
+.cleanup-controls:has(input) {
+  align-items: flex-end;
+}
+.cleanup-controls:has(input) > strong {
+  flex-basis: 100%;
+}
+.cleanup-count strong {
+  color: var(--accent);
+}
+.cleanup [data-testid="cleanup-success"] summary {
+  color: var(--accent);
+}
+
+.output-size {
+  display: block;
+  color: var(--accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.cleanup-note code {
+  display: block;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  user-select: text;
+}
+.changed-output {
+  color: #f0b24a;
 }

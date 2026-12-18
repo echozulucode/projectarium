@@ -28,3 +28,28 @@ Feature: Recover a reviewed project without altering the original
     When I open Archive history
     Then I see the unfinished location separately
     And I can still restore the verified copy
+
+  @pa_7_4
+  Scenario: Retry only the failed archive
+    Given the first archive succeeded
+    And I skipped the second project
+    And the third archive failed because the drive filled up
+    When I review the queue result
+    Then I see each project with its outcome and the reason for the failure
+    And I can review just the failed project again with a fresh confirmation
+    And the verified archive and skipped project stay untouched
+
+  @pa_7_4
+  Scenario: Find a verified copy after restarting
+    Given I archived two projects with the same name from different roots
+    When I look up that name in Archive history after restarting
+    Then I can distinguish the originals by path and archive date
+    And I can open the correct archive location without starting a restore
+
+  @pa_7_4
+  Scenario: Leave a retry without approving it
+    Given I reopened a failed project from the queue summary
+    When I press Escape during the new review
+    Then the failed item remains available in the summary
+    And no new ZIP has been created
+    And reviewing it again requires a fresh decision

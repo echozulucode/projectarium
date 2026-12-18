@@ -17,11 +17,9 @@ pub(super) fn origin_key(home: &Path, initialize: bool) -> Res<[u8; 32]> {
         // restore. Grouping can use a session key and ZIP recovery still works.
         // Checkout moves require the original on-disk key.
         for entry in fs::read_dir(home).map_err(err)? {
-            if entry
-                .map_err(err)?
-                .file_name()
-                .to_string_lossy()
-                .starts_with("checkout-")
+            let name = entry.map_err(err)?.file_name();
+            if name.to_string_lossy().starts_with("checkout-")
+                || name.to_string_lossy().eq_ignore_ascii_case("Keepers")
             {
                 return Ok(key);
             }
@@ -52,7 +50,17 @@ impl Catalog {
             return Err("Choose 1 to 120 months".into());
         }
         self.live(&c)?;
-        let (git, activity) = activity::observe(&c, months, evidence::now()?, &self.origin_key)?;
+        let (git, activity) = if self.individual(&c)? {
+            (
+                GitSignals {
+                    remote: "not_applicable".into(),
+                    ..Default::default()
+                },
+                activity::assess_individual(&c, months, evidence::now()?)?,
+            )
+        } else {
+            activity::observe(&c, months, evidence::now()?, &self.origin_key)?
+        };
         self.live(&c)?;
         let protected = actions::check_keep(&c.path).is_err() || locations::inventory_only(&c.path);
         Ok(Observation {

@@ -56,3 +56,11 @@ Feature: Retire a redundant checkout without losing work
     When I request recovery
     Then the replacement is untouched
     And the quarantined checkout remains available
+
+  @pa_7_1
+  Scenario: Investigate work missing from the keeper
+    Given a copy has a local commit missing from my keeper
+    When I review removing that copy
+    Then I see which copy has unique work and why removal is blocked
+    And I can open that project for inspection without leaving the comparison
+    And neither copy moves

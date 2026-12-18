@@ -3,7 +3,7 @@ type: status
 ---
 # Projectarium status
 
-M1–M5 are integrated on Windows. Verified ZIP and restore are available for supported projects. See [run instructions](../README.md) and the latest fixture results below. Desktop file quarantine and whole-checkout quarantine each require separate confirmation. CLI and MCP remain read-only. See [PA-5.1](#pa-51-recoverable-checkout-removal).
+M1–M5, PA-6.1 through PA-6.7 and PA-7.1 through PA-7.5 are integrated on Windows. Verified ZIP and restore are available for supported projects. See [run instructions](../README.md) and the latest fixture results below. Desktop file quarantine and whole-checkout quarantine each require separate confirmation. CLI and MCP remain read-only. See [PA-7.5](#pa-75-permanent-build-cleanup) and the [productivity review](#productivity-review-for-pa-7).
 
 ## M1 catalog
 
@@ -87,7 +87,7 @@ Service tests compared every retained byte including Git metadata, ignored binar
 
 The 1,000-folder benchmark visited 1,001 directories and used no Git calls per pass. Cold took 1.251 s for 1,000 README reads and 33,500 bytes. Warm took 971 ms with zero reads. One edit took 945 ms for one read and 34 bytes. Query p95 was 23.63 ms over 100 queries.
 
-No physical disk exhaustion, process kill, file over 4 GiB, release build, Windows installer, Linux or remote CI verification. Interrupted state was simulated. Private local storage is trusted. Checksums cover bytes, not permissions or timestamps. Historical object path hints can miss LFS dependencies. See PA-I08. Do not infer permission to remove the original. Any M5 work requires a separate decision.
+Compiled 159 Gherkin scenarios and outlines into 191 cases across 27 files. This checks syntax only. No physical disk exhaustion, process kill, file over 4 GiB, release build, Windows installer, Linux or remote CI verification. Interrupted state was simulated. Private local storage is trusted. Checksums cover bytes, not permissions or timestamps. Historical object path hints can miss LFS dependencies. See PA-I08. Do not infer permission to remove the original. Any M5 work requires a separate decision.
 
 ## Catalog review follow-up
 
@@ -221,3 +221,145 @@ The original PA-5.2 setup checksum matches the recorded result. SignTool is inst
 ## PA-6.1 kickoff
 
 Improve library navigation, age and duplicate comparison with current evidence. Verify with disposable Git projects and the native UI. Signing deferred.
+
+## PA-6.1 Older projects and duplicates
+
+The development desktop now has sidebar views with live counts. [Older projects and Duplicates](../README.md#review-older-projects-and-duplicates) use existing background observations. The right pane retains the ranked observations. Group selection, individual checkboxes and Select all use the existing bounded cleanup and individual archive reviews. No new filesystem commands. Permanent deletion stays disabled.
+
+Windows 11 build 26300, disposable fixtures only. TypeScript and Vite built successfully. Just triage-check passed five deterministic checks and a native WebView2 walkthrough at 1220 and 940 pixels wide. Nine Git projects across two roots included seven related checkouts in two groups, one changed copy, a singleton and one without a remote. Four dated dormant projects sorted by the later write or commit. Three older duplicate members remained in two groups. A two-member group entered cleanup review and the archive queue. Dismissing both left the trees unchanged. The extended node verification/walk.mjs --triage run also verified root and search scoping, deselection, grid and older-list comparison shortcuts, and unchanged source hashes.
+
+Just native-check observations-check desktop-scale passed with the actual CLI and desktop. The settings restart, native picker, Explorer, five-copy observation, search, cancellation and stable details panel checks passed. A separate 36-project run completed background checks in 7.85 s after checking started. Three searches displayed results in 116, 140 and 47 ms during checks. The walkthrough verified bounded selection, two cleanup reviews, one verified archive and one skipped archive. All fixture source hashes matched. These are single-run observations.
+
+Signing remains deferred. The previous unsigned installer predates this UI. No installer rebuild, full Rust suite or clean VM run in PA-6.1. The next usability decision is whether to add user-marked keepers that persist across reviews. No keeper was inferred or marked automatically.
+
+## PA-6.2 kickoff
+
+Verify keeper persistence, incomplete Git histories, optional folder detection and honest storage feedback. The requested real-directory review is limited to read-only metadata. No real paths enter documentation or tests.
+
+## PA-6.2 Keepers and archive candidates
+
+Windows 11 build 26300. All tests used disposable fixtures. A separate requested read-only directory review used names and metadata only. No automated test or operation targeted the directory.
+
+- Keeper preferences survive restart, veto a conflicting survivor and block an already reviewed retirement of the keeper. Missing or altered records fail closed. Preserve the private Keepers directory and key. Losing the whole directory looks like first use. No project-side marker is created.
+- The older filter admits dated review candidates including uncommitted drafts. Folder estimates remain limited. Full ZIP and separate restore passed for new repositories with no index and no objects. Missing indexes with commits or orphaned objects were refused. Folder conventions are opt-in and shallow except for README.md.
+- Immediate receipts show retained or added bytes with Windows free-space samples. Other drive activity affects the delta. No permanent deletion.
+- TypeScript, Vite, rustfmt, workspace Clippy and 131 Rust tests passed. Discovery was rerun after adding cancellation during marker inspection. Seven triage and three receipt checks passed. Just benchmark measured 1,000 synthetic folders in 1.30 s cold, 1.00 s warm and 0.95 s with one edit. README reads were 1,000, zero and one. Query p95 was 31.77 ms for 100 queries.
+- A running development app locked the default Windows executable during just verify after the Rust tests. Left the app running. Used the newly linked desktop and CLI in a separate binary directory through PA_FIXTURE_BIN. Setting CARGO_TARGET_DIR in the tested app correctly blocked artifact cleanup on the first attempt. Repeated with only the binary location redirected.
+- Native verification/walk.mjs runs passed for --keepers, --triage, --actions, --archive, --observations, --removal and --desktop --native. The picker, Explorer, cancellation, retry, offline root and incremental refresh passed. Verified star, restart, replacement, clearance, group exclusion, both draft age labels, three standalone CLI additions, 940 and 1220 pixel layouts, live drive readings, explicit confirmations, checkout recovery and fixture hashes.
+
+Signing remains paused. No installer build, upgrade or clean VM test in this package. Consider explicit inclusion for mixed-media folders as the next scope decision.
+
+## PA-6.3 Individual folder projects
+
+**Add project** and the CLI add-project command persist an exact non-Git folder in the catalog. Existing roots default to recursive discovery. Forget removes a membership. The same path cannot change scope implicitly. Artwork and document dates are limited evidence. Archive review remains available for supported folders. No file cleanup, checkout retirement or permanent deletion for individual folders.
+
+Windows 11 build 26300, disposable fixtures only. Native WebView2 and the Windows picker added a markerless folder with Unicode and spaces. Verified matching CLI identity, name search, child project isolation, artwork age, separate full ZIP restore, restart, catalog-only forgetting and unchanged SHA-256. The first automation run looked for the sidebar in an empty library. Corrected the walkthrough to use the welcome action and check the sidebar once populated.
+
+Seven catalog tests cover overlapping membership in both forget orders, legacy settings, offline and replaced identities, Git boundaries, protected paths, archive and cleanup exclusion. A separate scoped MCP integration test passed for a parent root that independently discovers a child. MCP remains read-only. No installer, upgrade, signing or clean-machine run in this package.
+
+`just verify` passed with 141 Rust tests, ten frontend checks, formatting, Clippy, TypeScript, Vite, all native walkthroughs and the benchmark. The added MCP scope case then brought the distinct Rust count to 142 across runs. All four CLI automation tests and final workspace formatting and Clippy passed. For 1,000 disposable folders the benchmark took 1.18 s cold, 1.05 s warm and 0.93 s after one edit. README reads were 1,000, zero and one respectively. Query p95 was 30.02 ms. Next decision is whether to support explicit relinking of moved individual folders. Automatic adoption of replacements remains blocked.
+
+## PA-6.4 Relink and cleanup review
+
+Windows 11 build 26300, disposable fixtures only. Relink uses a five-minute, one-use review bound to the old registration and original folder identity. The native picker verified cancel, confirmation, restart, stable CLI identity and unchanged source hashes. Rust tests rejected copies, moved targets replaced during review, new Git boundaries, symlinks, expired approvals and repeated use.
+
+Ordinary cleanup permits verified artifacts in a strictly checked initial repository. Squeaky Clean still requires a saved baseline. Whole dependency folders require local ignore evidence, manager layout checks and a fresh member inventory. Review is unchecked by default. The native npm walkthrough verified the warning, one folder selection, confirmation, intact quarantined file contents, untouched draft and collapsed success details. Rust fixtures covered both managers, same-size rewrites, added members, locks, tracking, keep markers and NTFS restrictions. Concurrent writers remain a risk. Supported layouts are deliberately narrow.
+
+`just verify` completed TypeScript, Vite, formatting, Clippy and 154 Rust tests before Windows refused to replace the running development executable. Left that session open. Built isolated binaries using CARGO_BUILD_TARGET_DIR and PA_FIXTURE_BIN. `just relink-check` passed. The remaining WebView2 and CLI walks passed individually for native picker and Explorer, both cleanup modes, archive and restore, observations, checkout removal and recovery, triage, keepers and individual projects. All ten frontend tests passed. `just benchmark` measured 1,000 disposable folders in 1.41 s cold, 1.21 s warm and 1.14 s with one edit. README reads were 1,000, zero and one. Query p95 was 35.70 ms during the separate build.
+
+No installer, upgrade, clean-machine or signing checks in this package. No real-root tests or permanent deletion. Next decision is whether to expand manager-specific verification for more complex dependency layouts.
+
+## PA-6.5 Folder cleanup and navigation
+
+Windows desktop review groups supported Cargo, npm and Python layouts. Squeaky Clean shows repository-ignored folders separately and preserves mixed or unknown contents. Selected folders require typed confirmation, a new inventory, identity checks and matching hashes. Moves remain recoverable on the same NTFS volume. CLI and MCP stay read-only. Signing remains on hold.
+
+Right-click or press Shift+F10 on a location or project. Explorer navigation rechecks the saved ID. A native WebView2 run verified project and root paths, focus, keyboard dismissal and both Explorer launches. A WebView-only clipboard substitute checked exact strings without reading or overwriting the Windows clipboard. Rust rejected a replaced root.
+
+Disposable evidence includes an offline synthetic Cargo crate built through failure, debug and release, internal and external hard links, mixed ignored output, same-size edits and a 5,001-file dependency tree with a protected member. A native CPython 3.13 environment created without pip moved as a single choice with a collapsed receipt and matching hashes. Installed Python packages and npm shims used synthetic metadata. No network installs or user-project tests.
+
+`just verify` passed on Windows build 26300 with Git 2.41.0.windows.1, offline builds and isolated binaries using CARGO_BUILD_TARGET_DIR and PA_FIXTURE_BIN. The run covered 162 Rust tests plus the benchmark, ten frontend tests, formatting, Clippy, CLI, WebView2, Explorer, archive, restore, checkout recovery and relinking. Offline menu and duplicate batch-selection checks passed. The interrupted Rust target without its empty build lock and a nested scoped npm installation each produced one unchecked choice and one receipt entry. Quarantine hashes matched. The 1,000-project benchmark measured 1.41 s cold, 1.23 s warm and 1.30 s after one edit. README reads were 1,000, zero and one. Query p95 was 41.25 ms.
+
+Two additional preview regressions passed in the nine-test real Git suite. After the full run began, the lead extended shared Cargo folder protection and added post-hash checks for Git, manager configuration, ignore rules and keep markers. Workspace Clippy and 50 catalog unit tests plus 16 evidence tests passed after the final changes. A new marker introduced after hashing vetoed the move.
+
+The rebuilt desktop passed `just python-check relink-check` for Python, relinking, scoped npm and interrupted Cargo. An earlier rerun timed out before the Python review opened during startup. The fixture now waits for background coverage before opening review. No action had started at the timeout.
+
+No real project operations, permanent deletion, signing, installer, upgrade or clean-machine checks in this package. Stop active writers before moving folders. Concurrent changes remain possible between checks and rename. Next gate is wider fixture coverage of package versions and custom build outputs.
+
+## PA-6.6 Routine build cleanup
+
+The desktop shows output, path, size and the quarantine effect in a compact review. Warnings surface abnormal conditions. Details holds Git evidence, exclusions, destination and expiry. A brief result opens into receipt and space readings. Typed confirmation, fresh revalidation and same-volume quarantine remain required. Permanent deletion stays disabled.
+
+Expanded [manager checks](detections.md#dependency-folder-cleanup) cover typed and dual-format npm routes, Python stubs, console scripts, optimized caches and platform-specific extensions, plus Cargo checks, tests, examples and benchmarks. Unknown files, unsupported layouts, invalid digests and unverified aliases still block the folder. Full archive and ordinary cleanup support verified initial Git branches with staged work. Tests preserved both the staged and working versions of a draft through archive and restore. The separate Squeaky Clean action still requires a local commit.
+
+Windows build 26300, disposable fixtures only. Workspace Clippy with warnings denied, formatting, frontend production build and 142 tests from `cargo test --locked -p catalog -p discovery -p preview` passed. Two scale benchmarks were skipped. Native WebView2 runs exercised the Python, npm and Cargo workflows, both confirmation modes, protected mixed output, relinking, triage and verified ZIP restore. npm and installed wheel contents were synthetic. CPython generated a real environment without pip. Offline Cargo compiled disposable fixtures without launching their binaries. No installs, signing, upgrade or clean-machine tests.
+
+A fixture teardown encountered a locked WebView profile after the assertions passed. The host rejected a manual recursive removal attempt. The test harness now requests normal app closure and retries were successful. One temporary browser cache remained outside project roots. Next gate is compatibility fixtures for additional package versions and independently verified manager outputs. Concurrent writers and unsupported repositories remain limitations.
+
+## PA-6.7 Recommended cleanup
+
+Review cleanup opens verified build items directly. They start checked. Move to quarantine confirms the current selection in one step for a clear ordinary draft. The Rust engine rejects empty, duplicate, foreign, expired or reused approvals. Warnings, exclusions and Squeaky Clean keep typed review. Ignored scratch files require manual selection. The separate archive and checkout actions are unchanged.
+
+Windows build 26300, isolated binaries and disposable fixtures only. Added [layout coverage](detections.md#dependency-folder-cleanup) for npm v2 project locks and CommonJS resolution, Windows stable-ABI Python wheels and strong RECORD hashes, and explicit Windows x64 MSVC workspace builds with library outputs. Installed dependencies were synthetic, CPython generated a temporary environment without pip and offline Cargo compiled synthetic crates. No package installs or fixture binaries launched.
+
+Workspace Clippy, formatting, frontend build and ten frontend tests passed. The locked workspace suite passed 179 tests with three scale tests ignored. One additional real Git test passed separately. A same-size npm lock edit prevented either folder in a recommended batch from moving. A fresh draft moved both. WebView2 verified preselection, clearing an item, one confirmation, hash-matched quarantine and receipt, mixed output, typed Squeaky Clean, batch scope, CLI parity, triage and observations. The two-item npm v2 and Cargo walk is in `just action-check`. The first native attempt waited for a retired mode chooser. The updated walkthroughs passed against the direct review.
+
+No installer, signing, upgrade, scale or clean-machine runs in this package. Permanent deletion stays disabled. Local evidence cannot guarantee dependencies were never edited. Stop active writers before moving output. Next gate is independent evidence for additional package graphs and target platforms.
+
+## Productivity review for PA-7
+
+Reviewed all 27 feature files on Windows. The [prioritized plan](plan.md#productivity-priorities) puts finding the right project first, then storage decisions, selection continuity and recovery. PA-I26 through PA-I29 are open. The 15 scenarios tagged `@planned` describe proposed work. PA-6.7 remains the latest implementation.
+
+The official Gherkin parser and compiler accepted 152 scenarios and outlines expanding to 184 cases. Checked step order, outline columns, package tags and plan links to features. This was a specification review only. No desktop walkthrough, application tests or installer checks ran. Next gate is PA-7.1 with a disposable five-copy comparison and empty-result recovery.
+
+## PA-7.1 Find the right copy
+
+Windows build 26300, disposable roots and isolated catalog only. `just productivity-check` built the UI, CLI and desktop and passed the WebView2, native picker and Explorer walkthroughs. PA-I26 is resolved.
+
+- Five copies across two roots, one edited and another designated keeper. Following the notice focused the edited copy with dates, paths and keeper visible and no batch selection. Cleanup and archive opened for review and were dismissed. The scripted path to the edited copy went from two actions to one. The baseline took 16 ms and the final run took 20 ms on equivalent synthetic catalogs. Automation timing includes polling and assertions. No speedup or human task time is established.
+- Keyboard activation of Clear age filter preserved the query and root. An offline root offered Retry. A completed empty scan opened Add project at the validated root. Cancel left the catalog unchanged and a second attempt added only the chosen child. Fixed a stale root selection during startup refresh.
+- A unique local commit blocked removal. Explorer opened the original from the warning and the comparison remained available. CLI identities and fixture hashes matched. No permanent deletion.
+- Thirty Rust tests passed across catalog redundancy, removal, individual folders and replaced-root Explorer checks. Formatting and desktop/catalog Clippy passed. Gherkin parsed 153 scenarios and outlines into 185 cases across 27 files. Eleven scenarios remain planned.
+
+No full workspace suite, installer, upgrade or signing run. Other tasks were checked for functional outcomes without paired timing baselines. Next is PA-7.2 for output size and disk impact before approval.
+
+## PA-7.2 Output sizes and storage impact
+
+Windows build 26300, disposable fixtures and isolated catalogs only. PA-I27 is resolved. [Desktop instructions](../README.md) and [contract](contract.md#pa-72--output-sizes-and-storage-impact).
+
+- `just output-check` built the desktop and CLI and exercised the Windows WebView. Cancel and retry ranked three older results in one action after filtering, with a recent larger project outside the scope. The final measurement took 499 ms including UI polling. The 4 MiB and 800 KiB outputs preceded an unknown size. No projects were checked by ranking. No comparable pre-change size sort existed. The smaller fixture exercises ordering without benchmarking multi-gigabyte builds.
+- Tracked output remained protected. The first Explorer test exposed an incorrect discovery exclusion. The corrected content rules passed native navigation to the containing folder and rejected replacement in Rust. Archive review showed the destination, retained original and extra space requirement. The read-only walkthrough preserved source hashes.
+- The two-folder ordinary review stayed under 400 pixels tall and showed the quarantine destination and zero expected savings. A timestamp change prevented a move. One recheck retained the explicit Cargo opt-out and identified changed npm output. A fresh confirmation moved only the dependency folder with matching hashes.
+- The native actions and triage walkthroughs passed including typed scratch confirmation and 940 and 1220 pixel layouts. Rust suites passed 10 preview real-Git tests and 21 catalog evidence tests. All ten frontend space and triage tests passed. Formatting, workspace Clippy and Gherkin parsing passed (154 scenarios and outlines, 186 expanded cases). Six scenarios remain planned.
+
+Apparent sizes count paths, including protected work. Physical allocation and actual savings can differ. No full workspace test suite, scale benchmark, installer, upgrade or signing run. PA-7.3 is next for selection continuity.
+
+## PA-7.3 Selection continuity
+
+Windows build 26300, isolated catalog and disposable local Git projects only. PA-I28 resolved. See [selection behavior](../README.md) and [the contract](contract.md#pa-73--selection-continuity).
+
+- A watcher refresh removed two matches and added one. The remaining 33 stayed checked. Search, Older and the inspected row were retained at the same vertical offset. Restoring the missing projects left them unchecked. The initial scroll test caught a jump when focus changed. Restoring position only on order changes fixed it.
+- From a single selection of 35 projects, one review and explicit move covered the first 32. The receipt offered the remaining three. Space activated the next review without moving anything. A second confirmation moved only the remaining folders. Two receipts covered 35 distinct projects, all moved folders were present in quarantine, the extra project stayed untouched and source and Git hashes matched.
+- A separate three-location run restored only the disconnected root. Both other generations and selections stayed intact. An unrelated change invalidated an open approval. A regression exposed an old activity report after changing the age window. The inspector now waits for current evidence and the desktop rerun passed.
+- Five catalog service tests and 13 frontend tests passed, including partial receipt and selection identity cases. Desktop and CLI parity, cancellation and retry, triage at 940 and 1220 pixels, keeper persistence and changed build recheck passed. Formatting, workspace Clippy, document validation and Gherkin parsing passed (157 scenarios and outlines, 189 expanded cases). Partial and declined group outcomes have unit coverage only.
+
+Final `just continuity-check` passed. The scripted refresh took 12.4 seconds through completed observations. The two reviews and moves took 148.7 seconds from first review to final receipt on the debug build, including waiting and polling. These were small Cargo output fixtures with empty build locks. No paired baseline or throughput claim. The benefit measured was zero repeat selections and two separate approvals. No full workspace suite, installer, signing, upgrade or large-scale benchmark run. Permanent deletion remains disabled. PA-7.4 is next.
+
+## PA-7.4 Retry and history
+
+Windows build 26300, disposable catalog, two Unicode roots and three synthetic Git projects. The CLI added and scanned the roots. In the Tauri desktop, one ZIP succeeded, one project was skipped and the last destination was deliberately occupied. The summary showed the reason and one retry. Review again, approve and return took three actions with zero repeat decisions for the other projects. The first ZIP, Git metadata and source hashes stayed unchanged. A separately approved Cargo target moved to quarantine.
+
+After restart, search distinguished same-name projects by path and date. Explorer opened the chosen bundle without extracting it and opened the moved folder. After a folder replacement the same button reported an identity failure. The clock opens cleanup history. Completed ledgers up to 32 MiB are checked against their plans and individual results. Older moves without filesystem IDs remain visible with navigation unavailable. Archive navigation rechecks ZIP bytes and, for new bundles, the stored directory identity.
+
+Passed just history-check, the native archive and triage walks, 13 archive and 22 evidence tests, workspace Clippy with warnings denied and formatting. The debug walkthrough took 13.3 seconds for retry through return, 2.2 seconds for the archive lookup and 2.7 seconds for cleanup lookup including Explorer checks while Rust fixtures also ran. The keyboard follow-up verified Enter for a fresh review, Escape to abandon it without creating a ZIP and Space to reopen it. Earlier automation timed out on a raw Enter event and on selection during startup. The walkthrough now sends the full key event and waits for enabled controls and open dialogs. No paired timing baseline. Queue retry lasts until the summary closes. No physical disk exhaustion, full workspace test suite, installer, signing or upgrade rehearsal in this package. Permanent deletion remains disabled. Next decision is whether to repeat unsigned upgrade verification with older receipts.
+
+## PA-7.5 Permanent build cleanup
+
+Ordinary desktop cleanup now defaults to permanent deletion of verified generated output. One explicit Delete permanently action confirms a clean selection. Warnings require a separate selection review and code. The optional recoverable choice under Details and Squeaky Clean still use quarantine. No change to whole-project protection, checkout quarantine, archives, CLI or MCP. Existing quarantine copies remain untouched.
+
+The engine checks the immutable selection, expiry, Git context, protection markers, local ownership and live file identities. It verifies whole-folder contents, uses Windows handle disposition on reviewed members and removes directories only when empty. It stops on failure and records results in a separate cleanup ledger. This is irreversible and a folder operation can finish partially. Recognized dependencies may contain local edits. A full backup remains advisable for anything irreplaceable.
+
+Windows build 26300, disposable independent Git projects and private catalog storage only. Passed just action-check, including closing before confirmation, changed-output refusal, fresh approval with an unchecked target, ordinary and Squeaky Clean separation, Cargo target, two npm layouts and a Python virtual environment. No output copy remained after deletion and source and Git assertions passed. The enlarged Cargo fixture reported 8 MiB estimated allocation reclaimed. During that run the entire drive gained 27.09 MiB. Concurrent activity affects the separate Windows reading. The native history walkthrough also passed for an explicitly quarantined folder and verified ZIPs after restart.
+
+The 35-project desktop walkthrough passed. One selection, separate approvals for 32 and 3, keyboard continuation, 35 deletion results across two logs and unchanged source and Git hashes. Reviews through completion took 201.9 seconds on the debug build with other fixtures running. No paired performance baseline. The follow-up safety cases included late tracking, sharing, locks, replacement and a partial batch stopped by a keep marker. Passed 63 catalog library tests and 26 evidence tests across runs, four disk-space tests, three selection tests, workspace Clippy, formatting and documentation validation. Compiled 162 scenarios and outlines into 194 cases across 27 feature files for syntax validation.
+
+No installer, upgrade, signing, full workspace test suite, real project access or power-loss rehearsal. Next decision is whether to repeat unsigned upgrade verification with old recovery data and new cleanup receipts.

@@ -75,6 +75,7 @@ impl Catalog {
                 let mut next = Instant::now();
                 let mut dirty = None;
                 let mut offline = HashSet::new();
+                let mut reconnect = HashSet::new();
                 // Some OS backends can silently drop a burst of notifications.
                 let mut reconcile = Instant::now() + Duration::from_secs(900);
                 while !stop.load(Ordering::Acquire) {
@@ -92,8 +93,12 @@ impl Catalog {
                                 .map(|r| r.id.clone())
                                 .collect();
                             if missing != offline {
+                                // A returning drive does not invalidate unrelated roots.
+                                reconnect.extend(offline.difference(&missing).cloned());
+                                if missing.difference(&offline).next().is_some() {
+                                    dirty = Some(Instant::now());
+                                }
                                 offline = missing;
-                                dirty = Some(Instant::now());
                             }
                             watched.retain(|p| {
                                 if paths.contains(p) {
@@ -131,7 +136,23 @@ impl Catalog {
                                 });
                                 dirty = None
                             }
-                            Ok(_) => dirty = None,
+                            Ok(_) => {
+                                dirty = None;
+                                reconnect.clear();
+                            }
+                        }
+                    } else if dirty.is_none() && !reconnect.is_empty() {
+                        // Let a manual retry win if it has already reconciled this root.
+                        if let Ok(states) = cat.roots() {
+                            reconnect.retain(|id| {
+                                if !states.iter().any(|s| {
+                                    &s.root.id == id && s.last.outcome == ScanOutcome::Unavailable
+                                }) {
+                                    return false;
+                                }
+                                matches!(cat.scan(Some(id.clone()), false, &*progress),
+                                    Err(e) if e.starts_with("Catalog busy"))
+                            });
                         }
                     }
                 }

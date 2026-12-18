@@ -111,3 +111,80 @@ fn protected_roots_are_never_published_or_reopened() {
         .cleanup_options(vec![id.clone()], PreviewMode::Artifacts)
         .is_err());
 }
+
+#[test]
+fn retry_one_unavailable_root_does_not_advance_its_neighbors() {
+    let t = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let c = Catalog::at(t.path().join("state")).unwrap();
+    let mut ids = vec![];
+    for name in ["Alpha", "Beta", "Gamma"] {
+        let path = t.path().join(name);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("README.md"), name).unwrap();
+        ids.push(c.add(path, true, false).unwrap().id);
+    }
+    c.scan(None, false, &|_| {}).unwrap();
+    let path = t.path().join("Beta");
+    let away = t.path().join("offline");
+    fs::rename(&path, &away).unwrap();
+    let retry = || c.scan(Some(ids[1].clone()), false, &|_| {}).unwrap();
+    assert_eq!(retry()[0].outcome, ScanOutcome::Unavailable);
+    assert!(c.detail(&ids[1]).unwrap().project.stale);
+    fs::rename(away, path).unwrap();
+    assert_eq!(retry()[0].outcome, ScanOutcome::Complete);
+    for state in c.roots().unwrap() {
+        assert_eq!(
+            state.generation,
+            if state.root.id == ids[1] { 2 } else { 1 }
+        );
+        assert!(!c.detail(&state.root.id).unwrap().project.stale);
+    }
+}
+
+#[test]
+fn watcher_reconnect_only_refreshes_the_returning_root() {
+    let t = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let cat = Catalog::at(t.path().join("state")).unwrap();
+    let drive = t.path().join("drive");
+    let local = t.path().join("local");
+    for path in [&drive, &local] {
+        fs::create_dir(path).unwrap();
+        fs::write(path.join("README.md"), "sample").unwrap();
+        cat.add(path.clone(), true, false).unwrap();
+    }
+    cat.scan(None, false, &|_| {}).unwrap();
+    let id = identity(&drive).unwrap();
+    let away = t.path().join("away");
+    fs::rename(&drive, &away).unwrap();
+    let (send, rx) = std::sync::mpsc::channel();
+    let _watch = cat
+        .watch(Arc::new(move |e| {
+            if matches!(e.outcome, ScanOutcome::Unavailable | ScanOutcome::Complete) {
+                let _ = send.send(e);
+            }
+        }))
+        .unwrap();
+    let timeout = Duration::from_secs(8);
+    let initial = [
+        rx.recv_timeout(timeout).unwrap(),
+        rx.recv_timeout(timeout).unwrap(),
+    ];
+    assert!(initial
+        .iter()
+        .any(|e| e.root == id && e.outcome == ScanOutcome::Unavailable));
+    let generation = || {
+        cat.roots()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.root.path == local)
+            .unwrap()
+            .generation
+    };
+    let before = generation();
+    fs::rename(away, &drive).unwrap();
+    let event = rx.recv_timeout(timeout).unwrap();
+    assert_eq!(event.root, id);
+    assert_eq!(event.outcome, ScanOutcome::Complete);
+    assert!(!cat.detail(&id).unwrap().project.stale);
+    assert_eq!(generation(), before);
+}

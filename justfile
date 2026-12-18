@@ -44,9 +44,31 @@ benchmark:
 
 action-check: build
     node verification/walk.mjs --actions
+    node verification/walk.mjs --recommended
+    node verification/walk.mjs --cargo-cleanup
+    node verification/walk.mjs --python-cleanup
+    node verification/walk.mjs --dependency-cleanup
+    node --test verification/space.mjs
 
 archive-check: build
     node verification/walk.mjs --archive
+
+output-check: build
+    node verification/walk.mjs --output-sizes
+    node verification/walk.mjs --recommended
+
+continuity-check: build
+    node --test verification/continuity.mjs
+    node verification/walk.mjs --retry-root
+    node verification/walk.mjs --continuity
+
+history-check: build
+    node verification/walk.mjs --history
+
+productivity-check: observations-check continuity-check history-check
+    node verification/walk.mjs --output-sizes
+    node verification/walk.mjs --empty-root
+    node verification/walk.mjs --unique
 
 observations-check: build
     node verification/walk.mjs --observations
@@ -54,7 +76,24 @@ observations-check: build
 removal-check: build
     node verification/walk.mjs --removal
 
-verify: test native-check action-check archive-check observations-check removal-check benchmark
+triage-check: build
+    node --experimental-strip-types verification/triage.mjs
+    node --test verification/space.mjs
+    node verification/walk.mjs --triage
+    node verification/walk.mjs --keepers
+
+individual-check: build
+    node verification/walk.mjs --individual
+
+python-check: build
+    node verification/walk.mjs --python-cleanup
+
+relink-check: build
+    node verification/walk.mjs --relink
+    node verification/walk.mjs --dependency-cleanup
+    node verification/walk.mjs --cargo-cleanup
+
+verify: test native-check action-check archive-check productivity-check removal-check triage-check individual-check relink-check benchmark
 
 package: frontend
     pwsh -NoProfile -File packaging/build.ps1

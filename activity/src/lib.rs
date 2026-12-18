@@ -20,11 +20,24 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
-fn history(dir: &Path, a: &mut Activity, key: Option<&[u8; 32]>, signals: &mut GitSignals) -> bool {
+#[derive(Clone, Copy, PartialEq)]
+enum History {
+    Complete,
+    Unborn,
+    Shallow,
+    Unknown,
+}
+
+fn history(
+    dir: &Path,
+    a: &mut Activity,
+    key: Option<&[u8; 32]>,
+    signals: &mut GitSignals,
+) -> History {
     let mut commit_count = 0;
     // Limit retained output and inspect all visible commit times (timestamps need not be monotone).
     let mut complete = false;
-    if let Some(text) = git(
+    let mut listing = git(
         dir,
         &[
             "rev-list",
@@ -34,9 +47,27 @@ fn history(dir: &Path, a: &mut Activity, key: Option<&[u8; 32]>, signals: &mut G
             "--branches",
             "--",
         ],
-    ) {
+    );
+    // HEAD may point to an unborn branch even while other local branches have
+    // commits. Never mistake an unreadable history for an empty repository.
+    let unborn = listing.is_none()
+        && plumbing(dir, &["rev-parse", "--verify", "--quiet", "HEAD"], None)
+            .is_ok_and(|out| out.status.code() == Some(1) && out.stderr.is_empty());
+    if unborn {
+        listing = git(
+            dir,
+            &[
+                "rev-list",
+                "--timestamp",
+                "--max-count=100001",
+                "--branches",
+                "--",
+            ],
+        );
+    }
+    if let Some(text) = listing {
         commit_count = text.lines().count();
-        complete = commit_count <= LIMIT && !text.is_empty();
+        complete = commit_count <= LIMIT && (unborn || !text.is_empty());
         for line in text.lines() {
             let Some(t) = line
                 .split_whitespace()
@@ -81,7 +112,21 @@ fn history(dir: &Path, a: &mut Activity, key: Option<&[u8; 32]>, signals: &mut G
     if a.shallow != Some(false) {
         a.notes.push("Shallow or unknown history depth.".into());
     }
-    complete && a.shallow == Some(false) && a.detached.is_some()
+    if !complete || a.detached.is_none() || a.shallow.is_none() {
+        return History::Unknown;
+    }
+    if a.shallow == Some(true) {
+        return History::Shallow;
+    }
+    if unborn {
+        if a.detached != Some(false) {
+            return History::Unknown;
+        }
+        a.notes
+            .push("Current branch has no commits. Other local branches were checked.".into());
+        return History::Unborn;
+    }
+    History::Complete
 }
 
 // Parsing --debug is intentionally strict. If Git changes the format, return unknown.
@@ -253,7 +298,13 @@ fn ignored(dir: &Path, paths: &[String]) -> Option<HashSet<String>> {
     Some(result)
 }
 
-fn measure(dir: &Path, git_project: bool, a: &mut Activity) -> Option<u64> {
+fn measure(
+    dir: &Path,
+    git_project: bool,
+    unborn: bool,
+    individual: bool,
+    a: &mut Activity,
+) -> Option<u64> {
     let shared = SharedPaths::configured();
     if shared.contains(dir) {
         return None;
@@ -266,6 +317,10 @@ fn measure(dir: &Path, git_project: bool, a: &mut Activity) -> Option<u64> {
     } else {
         HashMap::new()
     };
+    if unborn {
+        // There is no HEAD tree for diff-index. Every indexed path is staged.
+        a.staged = Some(!index.is_empty());
+    }
     let mut queue = vec![(dir.to_owned(), String::new())];
     let mut others = Vec::new();
     let mut observations = Vec::new();
@@ -323,7 +378,7 @@ fn measure(dir: &Path, git_project: bool, a: &mut Activity) -> Option<u64> {
             } else if git_project {
                 others.push(rel.clone());
             }
-            if known.is_some() || relevant(&rel) {
+            if individual || known.is_some() || relevant(&rel) {
                 observations.push((rel, m.as_secs() as i64));
             }
         }
@@ -373,7 +428,16 @@ fn measure(dir: &Path, git_project: bool, a: &mut Activity) -> Option<u64> {
 }
 
 pub fn assess(c: &Candidate, months: u32, now: i64) -> Res<Activity> {
-    assess_inner(c, months, now, None, &mut GitSignals::default())
+    assess_inner(c, months, now, None, &mut GitSignals::default(), false)
+}
+
+/// An explicitly chosen folder may consist solely of artwork or documents.
+/// Observe modification times without reading or indexing their contents.
+pub fn assess_individual(c: &Candidate, months: u32, now: i64) -> Res<Activity> {
+    if c.kind != DiscoveryKind::Folder {
+        return Err("Expected a folder project".into());
+    }
+    assess_inner(c, months, now, None, &mut GitSignals::default(), true)
 }
 
 pub fn observe(
@@ -386,7 +450,7 @@ pub fn observe(
         remote: "not_applicable".into(),
         ..Default::default()
     };
-    let activity = assess_inner(c, months, now, Some(key), &mut signals)?;
+    let activity = assess_inner(c, months, now, Some(key), &mut signals, false)?;
     if c.kind == DiscoveryKind::Bare {
         signals = discovery::signals(&c.path, key)
     }
@@ -399,6 +463,7 @@ fn assess_inner(
     now: i64,
     key: Option<&[u8; 32]>,
     signals: &mut GitSignals,
+    individual: bool,
 ) -> Res<Activity> {
     if !(1..=120).contains(&months) {
         return Err("Use 1 to 120 calendar months".into());
@@ -428,7 +493,7 @@ fn assess_inner(
         "File dates can reflect copies, clones and rebuilds. They do not establish human activity."
             .into(),
     );
-    let complete = if is_git {
+    let history = if is_git {
         a.scope="Local HEAD and local branches by committer time. Tracked and nonignored source mtimes outside generated trees.".into();
         a.notes.push("Unstaged compares index size and mtime only. Drift may be incidental and matching metadata can hide edits.".into());
         a.notes.push("Ignored entries can include excluded artifact directories. Skipped contents may leave local badges unknown.".into());
@@ -454,10 +519,22 @@ fn assess_inner(
         });
         history(&c.path, &mut a, key, signals)
     } else {
-        a.scope = "Folder source and documentation mtimes outside generated trees".into();
-        true
+        a.scope = if individual {
+            "Individual folder file modification times outside generated trees"
+        } else {
+            "Folder source and documentation mtimes outside generated trees"
+        }
+        .into();
+        History::Complete
     };
-    a.recent_paths = measure(&c.path, is_git, &mut a);
+    let complete = history == History::Complete;
+    a.recent_paths = measure(
+        &c.path,
+        is_git,
+        history == History::Unborn,
+        individual,
+        &mut a,
+    );
     if a.recent_paths.is_none() {
         a.notes.push("Path coverage incomplete. Check linked, nested, sparse, inaccessible or future-dated paths, unsupported index entries or the 100,000-entry limit.".into());
         a.last_write = None;
@@ -468,7 +545,9 @@ fn assess_inner(
             || a.unstaged.is_none()
             || a.untracked.is_none()
             || a.ignored.is_none());
-    a.confidence = if !is_git || uncertain || a.recent_paths.is_none() {
+    a.confidence = if history == History::Unknown {
+        "unknown"
+    } else if !is_git || uncertain || a.recent_paths.is_none() {
         "limited"
     } else {
         "high"
@@ -482,5 +561,24 @@ fn assess_inner(
         _ => "active",
     }
     .into();
+    if history == History::Unborn
+        && a.recent_paths == Some(0)
+        && a.last_write.is_none()
+        && a.last_commit.is_none()
+        && a.unstaged.is_some()
+        && a.untracked.is_some()
+        && a.ignored.is_some()
+    {
+        a.folder_modified = fs::symlink_metadata(&c.path)
+            .ok()
+            .filter(|m| m.is_dir() && !linked(m))
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .filter(|&t| t > 0 && t <= now);
+        if a.folder_modified.is_some() {
+            a.notes.push("Folder modification time is a limited age estimate only. It cannot establish a source edit or human activity.".into());
+        }
+    }
     Ok(a)
 }

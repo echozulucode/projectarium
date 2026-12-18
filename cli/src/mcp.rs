@@ -80,10 +80,9 @@ impl Scope {
             self.roots
                 .iter()
                 .filter(|r| {
-                    current
-                        .iter()
-                        .any(|s| s.root.id == r.id && s.root.path == r.path)
-                        && physical(&r.path, &r.id)
+                    current.iter().any(|s| {
+                        s.root.id == r.id && s.root.path == r.path && s.root.single == r.single
+                    }) && physical(&r.path, &r.id)
                 })
                 .collect(),
         )

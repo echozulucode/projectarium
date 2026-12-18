@@ -2,6 +2,14 @@ import React, { useEffect, useRef, useState, type ComponentType } from "react";
 import "./queue.css";
 
 type Item = { id: string; path: string };
+export type QueueReview = {
+  position: number;
+  total: number;
+  path: string;
+  end: () => void;
+  retry: boolean;
+  failed: (reason: string) => void;
+};
 type Props = {
   items: Item[];
   close: () => void;
@@ -9,7 +17,7 @@ type Props = {
     id?: string;
     close: () => void;
     onCreated?: (id: string) => void;
-    queue?: { position: number; total: number; end: () => void };
+    queue?: QueueReview;
   }>;
 };
 
@@ -23,8 +31,10 @@ export function ArchiveQueue({ items, close, Dialog }: Props) {
   const [ended, setEnded] = useState(false);
   const [receipts, setReceipts] = useState(() => new Map<string, string>());
   const summary = useRef<HTMLDialogElement>(null);
-  const current = queue[index];
-  const finished = ended || !current;
+  const [failures, setFailures] = useState(() => new Map<string, string>());
+  const [retry, setRetry] = useState<number>();
+  const current = queue[retry ?? index];
+  const finished = retry === undefined && (ended || !current);
 
   useEffect(() => {
     if (finished) summary.current?.showModal();
@@ -38,14 +48,20 @@ export function ArchiveQueue({ items, close, Dialog }: Props) {
         key={current.id}
         id={current.id}
         queue={{
-          position: index + 1,
+          position: (retry ?? index) + 1,
+          path: current.path,
+          retry: retry !== undefined,
+          failed: (reason) =>
+            setFailures((old) => new Map(old).set(current.id, reason)),
           total: queue.length,
           end: () => setEnded(true),
         }}
         onCreated={(receipt) =>
           setReceipts((old) => new Map(old).set(current.id, receipt))
         }
-        close={() => setIndex(index + 1)}
+        close={() =>
+          retry !== undefined ? setRetry(undefined) : setIndex(index + 1)
+        }
       />
     );
   }
@@ -70,20 +86,32 @@ export function ArchiveQueue({ items, close, Dialog }: Props) {
       <ol>
         {queue.map((item, i) => {
           const receipt = receipts.get(item.id);
+          const failure = receipt ? undefined : failures.get(item.id);
+          const canceled = failure?.startsWith("Canceled.");
           return (
             <li key={item.id} data-testid="queue-result">
               <div>
                 <code>
                   <bdi>{item.path}</bdi>
                 </code>
+                {failure && <p>{failure}</p>}
                 {receipt && <small>Receipt · {receipt}</small>}
               </div>
               <span>
                 {receipt
                   ? "Archived"
-                  : i > index
-                    ? "Not reviewed"
-                    : "No receipt"}
+                  : canceled
+                    ? "Canceled"
+                    : failure
+                      ? "Failed"
+                      : i >= index
+                        ? "Not reviewed"
+                        : "Skipped"}
+                {failure && !canceled && (
+                  <button data-testid="queue-retry" onClick={() => setRetry(i)}>
+                    Review again
+                  </button>
+                )}
               </span>
             </li>
           );

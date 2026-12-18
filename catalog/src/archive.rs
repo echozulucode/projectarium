@@ -36,6 +36,8 @@ pub struct ArchivePlan {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveReceipt {
+    #[serde(default)]
+    pub bundle_id: Option<String>,
     pub id: String,
     pub source: PathBuf,
     pub destination: PathBuf,
@@ -210,7 +212,7 @@ impl Catalog {
         let git = c.kind == DiscoveryKind::Git;
         let (files, state) = source::inspect(&c.path, git, &|| self.checkpoint())?;
         let mut optional = Vec::new();
-        if git {
+        if git && c.commit.is_some() {
             let mode = PreviewMode::Artifacts;
             let preview = self.preview(vec![id.into()], mode)?;
             if let Some(report) = preview.projects.first() {
@@ -371,6 +373,7 @@ impl Catalog {
         progress("Checking source after packing");
         self.revalidate_archive(&checkout, &plan)?;
         let receipt = ArchiveReceipt {
+            bundle_id: Some(checked_directory(stage.path())?),
             id: id.into(),
             source: plan.source,
             destination: plan.destination,
@@ -425,6 +428,28 @@ impl Catalog {
         }
         Ok(r)
     }
+    pub fn archive_folder(&self, id: &str, sha256: &str) -> Res<PathBuf> {
+        let _home = quarantine::lock_directory(&self.home)?;
+        self.storage_check()?;
+        let base = self.existing_bundle(id)?;
+        let _bundle = quarantine::lock_directory(&base)?;
+        let receipt = self.receipt(id, &mut vec![])?;
+        let mut zip = source::open_file(&base, "project.zip")?;
+        let actual = checked_directory(&base)?;
+        if receipt
+            .bundle_id
+            .as_ref()
+            .is_some_and(|saved| saved != &actual)
+            || receipt.sha256 != sha256
+            || digest(&mut zip, &|| Ok(()))? != sha256
+            || self.existing_bundle(id)? != base
+            || checked_directory(&base)? != actual
+        {
+            return Err("Archive changed. Reopen history and check the verified copy.".into());
+        }
+        Ok(base)
+    }
+
     pub fn archives(&self) -> Res<Vec<ArchiveReceipt>> {
         Ok(self.archive_history()?.receipts)
     }

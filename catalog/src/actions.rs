@@ -39,20 +39,58 @@ struct Pending {
     files: BTreeMap<String, Choice>,
     reports: BTreeMap<String, ProjectPreview>,
     phrase: Option<String>,
+    deleting: bool,
     directory: PathBuf,
+    tracked_folders: BTreeMap<CheckoutId, (PathBuf, String)>,
 }
 
 struct Choice {
     relative: String,
-    stamp: Stamp,
+    stamp: Evidence,
 }
 
-fn tracked(path: &Path) -> Res<BTreeSet<String>> {
+#[derive(PartialEq, Hash)]
+enum Evidence {
+    File(Stamp),
+    Directory(trees::Tree),
+}
+
+fn revision_hint(evidence: &Evidence) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    static KEY: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    format!("{:016x}", KEY.hash_one(evidence))
+}
+
+// Offer only a folder containing a tracked blocker observed by this draft.
+// No caller-provided relative path is accepted.
+fn tracked_parent(report: &ProjectPreview) -> Option<(PathBuf, String)> {
+    let item = report
+        .inspection
+        .items
+        .iter()
+        .find(|item| item.group == "protected" && item.reason == "Tracked by Git")?;
+    let file = report.path.join(&item.path);
+    let path = file.parent()?.components().collect::<PathBuf>();
+    if !path.starts_with(&report.path)
+        || path == report.path
+        || locations::sensitive(&path)
+        || locations::inventory_only(&path)
+    {
+        return None;
+    }
+    let identity = checked_directory(&path).ok()?;
+    Some((path, identity))
+}
+
+fn tracked(path: &Path, committed: bool) -> Res<BTreeSet<String>> {
     let mut paths = BTreeSet::new();
     for args in [
         &["ls-files", "--stage", "-z"][..],
         &["ls-tree", "-rz", "--name-only", "HEAD", "--"][..],
     ] {
+        if !committed && args[0] == "ls-tree" {
+            continue;
+        }
         let out = discovery::plumbing(path, args, None)?;
         if !out.status.success() || !out.stderr.is_empty() {
             return Err("Cannot establish tracked paths".into());
@@ -91,6 +129,32 @@ fn expiration(plan: &CleanupOptions) -> Res<()> {
 }
 
 impl Catalog {
+    pub fn tracked_folder(&self, operation: &str, id: &str) -> Res<PathBuf> {
+        let (path, expected) = {
+            let lock = self.actions.0.lock().map_err(|_| "Review unavailable")?;
+            let pending = lock
+                .as_ref()
+                .filter(|p| p.plan.operation_id == operation)
+                .ok_or("Review changed. Recheck before opening.")?;
+            expiration(&pending.plan)?;
+            pending
+                .tracked_folders
+                .get(id)
+                .cloned()
+                .ok_or("No tracked folder available")?
+        };
+        let root = self.folder(id)?;
+        if !path.starts_with(root)
+            || locations::sensitive(&path)
+            || locations::inventory_only(&path)
+            || checked_directory(&path)? != expected
+            || plain_path(&path)? != path
+        {
+            return Err("Folder changed. Recheck before opening.".into());
+        }
+        Ok(path)
+    }
+
     pub(super) fn storage_check(&self) -> Res<()> {
         locations::refresh();
         if locations::inventory_only(&self.home) {
@@ -129,7 +193,7 @@ impl Catalog {
                     .ok_or("Missing file parent")?,
             )?;
         }
-        let tracked = tracked(&c.path)?;
+        let tracked = tracked(&c.path, report.head.is_some())?;
         Ok(eligible
             .into_iter()
             .filter(|path| {
@@ -148,16 +212,92 @@ impl Catalog {
     }
 
     pub fn cleanup_options(&self, ids: Vec<String>, mode: PreviewMode) -> Res<CleanupOptions> {
+        self.cleanup_inspection(ids, mode, |_, _, _| {})
+            .map(|(options, _)| options)
+    }
+
+    // Whole folders are a separate cleanup choice. Never let this widen
+    // optional exclusions from ZIP archives or the file allowlist.
+    fn directory_choice(
+        &self,
+        report: &ProjectPreview,
+        relative: &str,
+        allowed: &[String],
+    ) -> Res<trees::Tree> {
+        let root = &report.path;
+        let source = root.join(relative);
+        let item = report
+            .inspection
+            .items
+            .iter()
+            .find(|i| {
+                i.path == relative
+                    && matches!(i.group.as_str(), "artifact" | "ignored_folder")
+                    && i.decision == "review"
+            })
+            .ok_or("Folder is protected")?;
+        let scratch = item.group == "ignored_folder";
+        // Avoid a fresh set of Git subprocesses for every unrelated ignored
+        // directory. No independent file evidence means no possible choice.
+        if scratch {
+            let prefix = format!("{relative}/");
+            if !allowed.iter().any(|path| path.starts_with(&prefix)) {
+                return Err("No verified scratch output in this folder".into());
+            }
+        }
+        let rule = item
+            .rule
+            .as_deref()
+            .filter(|r| scratch || r.starts_with(".gitignore:"))
+            .ok_or("No local ignore rule for the entire folder")?;
+        preview::recheck_local_rule(root, relative, rule)?;
+        check_keep(&source)?;
+        if (!scratch && !policy::tree_context(root, relative))
+            || self
+                .configured()?
+                .iter()
+                .any(|r| r.path.starts_with(&source))
+            || locations::inventory_only(&source)
+            || locations::sensitive(&source)
+        {
+            return Err("Shared, protected or unverified dependency location".into());
+        }
+        let key = relative.to_lowercase();
+        let prefix = format!("{key}/");
+        if tracked(root, report.head.is_some())?
+            .iter()
+            .any(|p| p == &key || p.starts_with(&prefix) || key.starts_with(&format!("{p}/")))
+        {
+            return Err("Tracked files must stay in place".into());
+        }
+        if scratch {
+            return trees::inspect_scratch(root, relative, allowed);
+        }
+        let tree = trees::inspect(root, relative)?;
+        if Some(tree.bytes) != item.bytes {
+            return Err("Folder size changed during inspection".into());
+        }
+        Ok(tree)
+    }
+
+    pub fn cleanup_inspection(
+        &self,
+        ids: Vec<String>,
+        mode: PreviewMode,
+        progress: impl Fn(usize, usize, &str),
+    ) -> Res<(CleanupOptions, PreviewPlan)> {
         if !cfg!(windows) {
             return Err("Quarantine requires Windows NTFS".into());
         }
         let _guard = self.writer()?;
         self.storage_check()?;
-        let snapshot = self.preview(ids, mode)?;
+        let snapshot = self.preview_with_progress(ids, mode, progress)?;
         let operation_id = nonce();
         let directory = self.home.join(format!("quarantine-{operation_id}"));
         let mut pending = Pending {
             plan: CleanupOptions {
+                direct_confirmation: false,
+                warnings: vec![],
                 version: 1,
                 operation_id,
                 expires: snapshot.checked + 300,
@@ -166,15 +306,25 @@ impl Catalog {
                 exclusions: vec![],
             },
             files: BTreeMap::new(),
+            tracked_folders: BTreeMap::new(),
             reports: BTreeMap::new(),
             phrase: None,
+            deleting: false,
             directory,
         };
-        for report in snapshot.projects {
+        for report in &snapshot.projects {
             let label = report.path.display();
-            let eligible = match self.choices(&report, mode) {
+            if mode == PreviewMode::Artifacts {
+                if let Some(folder) = tracked_parent(report) {
+                    pending.tracked_folders.insert(report.id.clone(), folder);
+                }
+            }
+            let mut eligible = match self.choices(report, mode) {
                 Ok(paths) => paths,
                 Err(e) => {
+                    if report.inspection.blockers.is_empty() {
+                        pending.plan.warnings.push(format!("{label} · {e}"));
+                    }
                     pending.plan.exclusions.push(format!("{label}: {e}"));
                     continue;
                 }
@@ -182,8 +332,53 @@ impl Catalog {
             for reason in &report.inspection.blockers {
                 pending.plan.exclusions.push(format!("{label}: {reason}"))
             }
+            let mut directories = BTreeMap::new();
+            let mut groups = BTreeSet::new();
             for item in &report.inspection.items {
-                if !eligible.contains(&item.path) {
+                if item.group == "ignored_folder"
+                    || (item.group == "artifact"
+                        && matches!(
+                            item.path.as_str(),
+                            "target" | "node_modules" | "venv" | ".venv"
+                        ))
+                {
+                    groups.insert(item.path.as_str());
+                    if item.decision != "review" {
+                        continue;
+                    }
+                    let prefix = format!("{}/", item.path);
+                    let choice = self.directory_choice(report, &item.path, &eligible);
+                    // A mixed target may still have independently proven Cargo metadata.
+                    if item.path != "target" || choice.is_ok() {
+                        eligible.retain(|p| !p.starts_with(&prefix));
+                    }
+                    match choice {
+                        Ok(tree) => {
+                            directories.insert(item.path.clone(), tree);
+                            eligible.push(item.path.clone());
+                        }
+                        Err(reason) => {
+                            let message = format!(
+                                "{label} / {} cannot be cleaned as a whole — {reason}",
+                                item.path
+                            );
+                            pending.plan.warnings.push(message.clone());
+                            pending.plan.exclusions.push(message);
+                        }
+                    }
+                }
+            }
+            for item in &report.inspection.items {
+                if eligible.contains(&item.path)
+                    || (item.decision == "review" && groups.contains(item.path.as_str()))
+                {
+                    continue;
+                }
+                if !item
+                    .path
+                    .match_indices('/')
+                    .any(|(i, _)| groups.contains(&item.path[..i]))
+                {
                     pending
                         .plan
                         .exclusions
@@ -191,14 +386,26 @@ impl Catalog {
                 }
             }
             for relative in eligible {
-                let stamp = match quarantine::stamp(&report.path, &relative) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        pending
-                            .plan
-                            .exclusions
-                            .push(format!("{label} / {relative}: {e}"));
-                        continue;
+                let (stamp, bytes, directory) = if let Some(tree) = directories.remove(&relative) {
+                    let bytes = tree.bytes;
+                    (Evidence::Directory(tree), bytes, true)
+                } else {
+                    match quarantine::stamp(&report.path, &relative) {
+                        Ok(s) => {
+                            let bytes = s.bytes;
+                            (Evidence::File(s), bytes, false)
+                        }
+                        Err(e) => {
+                            pending
+                                .plan
+                                .warnings
+                                .push(format!("{label} / {relative} · {e}"));
+                            pending
+                                .plan
+                                .exclusions
+                                .push(format!("{label} / {relative}: {e}"));
+                            continue;
+                        }
                     }
                 };
                 let item = report
@@ -217,7 +424,11 @@ impl Catalog {
                         .unwrap_or("Verified local artifact context")
                 );
                 pending.plan.entries.push(CleanupEntry {
-                    head: report.head.clone().ok_or("Missing HEAD")?,
+                    object_id: identity(&source)?,
+                    revision_hint: revision_hint(&stamp),
+                    recommended: item.group == "artifact",
+                    directory,
+                    head: report.head.clone().unwrap_or_default(),
                     index_stamp: report
                         .index_stamp
                         .clone()
@@ -226,17 +437,30 @@ impl Catalog {
                     checkout_id: report.id.clone(),
                     source,
                     destination: pending.directory.join(format!("{id}.quarantined")),
-                    bytes: stamp.bytes,
-                    reason,
+                    bytes,
+                    reason: if directory {
+                        format!("Entire local folder · {reason}")
+                    } else {
+                        reason
+                    },
                 });
                 pending.files.insert(id, Choice { relative, stamp });
             }
-            pending.reports.insert(report.id.clone(), report);
+            pending.reports.insert(report.id.clone(), report.clone());
         }
         expiration(&pending.plan)?;
+        pending.plan.direct_confirmation = mode == PreviewMode::Artifacts
+            && !pending.plan.entries.is_empty()
+            && pending.plan.entries.iter().all(|e| e.recommended)
+            && pending.plan.warnings.is_empty()
+            && pending.plan.exclusions.is_empty()
+            && snapshot
+                .projects
+                .iter()
+                .all(|r| r.inspection.blockers.is_empty());
         let result = pending.plan.clone();
         *self.actions.0.lock().map_err(|_| "Review unavailable")? = Some(pending);
-        Ok(result)
+        Ok((result, snapshot))
     }
 
     fn recheck(&self, p: &Pending) -> Res<()> {
@@ -255,32 +479,41 @@ impl Catalog {
             if serde_json::to_vec(&report).map_err(err)?
                 != serde_json::to_vec(expected).map_err(err)?
             {
-                return Err("Checkout evidence changed. Nothing moved.".into());
+                return Err("Checkout evidence changed. No cleanup performed.".into());
             }
             let paths = self.choices(&report, p.plan.mode)?;
             for entry in p.plan.entries.iter().filter(|e| e.checkout_id == report.id) {
                 let file = &p.files[&entry.id];
-                if !paths.contains(&file.relative)
-                    || quarantine::stamp(&report.path, &file.relative)? != file.stamp
-                {
-                    return Err("File or ownership changed. Nothing moved.".into());
+                let valid = match &file.stamp {
+                    Evidence::Directory(tree) => {
+                        self.directory_choice(&report, &file.relative, &paths)? == *tree
+                    }
+                    Evidence::File(stamp) => {
+                        paths.contains(&file.relative)
+                            && quarantine::stamp(&report.path, &file.relative)? == *stamp
+                    }
+                };
+                if !valid {
+                    return Err("File or ownership changed. No cleanup performed.".into());
                 }
             }
         }
         expiration(&p.plan)
     }
 
-    pub fn review_cleanup(
-        &self,
-        operation_id: String,
-        selected: Vec<String>,
-    ) -> Res<CleanupReview> {
-        let _guard = self.writer()?;
-        let mut slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
+    fn select_cleanup(
+        slot: &mut Option<Pending>,
+        operation_id: &str,
+        selected: &[String],
+        direct: bool,
+    ) -> Res<Pending> {
         let p = slot
             .as_mut()
             .filter(|p| p.plan.operation_id == operation_id && p.phrase.is_none())
             .ok_or("No current draft")?;
+        if direct && !p.plan.direct_confirmation {
+            return Err("Separate confirmation required for this review".into());
+        }
         let unique: HashSet<_> = selected.iter().collect();
         if selected.is_empty()
             || selected.len() > MAX_FILES
@@ -288,11 +521,9 @@ impl Catalog {
             || selected.iter().any(|id| !p.files.contains_key(id))
         {
             return Err(format!(
-                "Select 1–{MAX_FILES} distinct files from this draft"
+                "Select 1–{MAX_FILES} distinct items from this draft"
             ));
         }
-        let mut pending = slot.take().ok_or("Expired draft")?;
-        let p = &mut pending;
         for entry in &p.plan.entries {
             if !unique.contains(&entry.id) {
                 p.plan
@@ -301,12 +532,69 @@ impl Catalog {
             }
         }
         p.plan.entries.retain(|e| unique.contains(&e.id));
+        p.plan.direct_confirmation = false;
+        slot.take().ok_or("Expired draft".into())
+    }
+
+    /// The desktop's explicit confirmation is bound to the immutable draft.
+    /// Never accept a renderer-supplied classification, source or destination.
+    pub fn confirm_artifacts(
+        &self,
+        operation_id: String,
+        selected: Vec<String>,
+        confirmed: bool,
+        progress: impl Fn(usize, usize, &str),
+    ) -> Res<ActionReceipt> {
+        if !confirmed {
+            return Err("Confirm quarantine first".into());
+        }
+        let _guard = self.writer()?;
+        let pending = {
+            let mut slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
+            Self::select_cleanup(&mut slot, &operation_id, &selected, true)?
+        };
+        self.execute_cleanup(pending, progress)
+    }
+
+    pub fn review_cleanup(
+        &self,
+        operation_id: String,
+        selected: Vec<String>,
+    ) -> Res<CleanupReview> {
+        self.prepare_selection(operation_id, selected, false)
+    }
+
+    pub fn review_deletion(
+        &self,
+        operation_id: String,
+        selected: Vec<String>,
+    ) -> Res<CleanupReview> {
+        self.prepare_selection(operation_id, selected, true)
+    }
+
+    fn prepare_selection(
+        &self,
+        operation_id: String,
+        selected: Vec<String>,
+        deleting: bool,
+    ) -> Res<CleanupReview> {
+        let _guard = self.writer()?;
+        let mut slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
+        let mut pending = Self::select_cleanup(&mut slot, &operation_id, &selected, false)?;
+        let p = &mut pending;
+        if deleting {
+            self.bind_deletion(p)?;
+        }
         self.recheck(p)?;
         let mode = match p.plan.mode {
             PreviewMode::Artifacts => "ARTIFACTS",
             PreviewMode::Squeaky => "SQUEAKY",
         };
-        let phrase = format!("QUARANTINE {mode} {} {}", selected.len(), &nonce()[..8]);
+        let phrase = if p.plan.mode == PreviewMode::Artifacts {
+            nonce()[..8].to_owned()
+        } else {
+            format!("QUARANTINE {mode} {} {}", selected.len(), &nonce()[..8])
+        };
         p.phrase = Some(phrase.clone());
         let review = CleanupReview {
             plan: p.plan.clone(),
@@ -314,6 +602,57 @@ impl Catalog {
         };
         *slot = Some(pending);
         Ok(review)
+    }
+
+    fn bind_deletion(&self, p: &mut Pending) -> Res<()> {
+        if p.plan.mode != PreviewMode::Artifacts
+            || p.plan.entries.is_empty()
+            || p.plan.entries.iter().any(|e| {
+                !e.recommended
+                    || e.source == p.reports[&e.checkout_id].path
+                    || !e.source.starts_with(&p.reports[&e.checkout_id].path)
+            })
+        {
+            return Err("Only verified generated build output can be deleted".into());
+        }
+        p.deleting = true;
+        p.directory = self.home.join(format!("cleanup-{}", p.plan.operation_id));
+        for entry in &mut p.plan.entries {
+            entry.destination.clear();
+        }
+        Ok(())
+    }
+
+    pub fn delete_artifacts(
+        &self,
+        operation_id: String,
+        selected: Vec<String>,
+        confirmed: bool,
+        confirmation: Option<String>,
+        progress: impl Fn(usize, usize, &str),
+    ) -> Res<ActionReceipt> {
+        if !confirmed {
+            return Err("Confirm permanent deletion first".into());
+        }
+        let _guard = self.writer()?;
+        let mut slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
+        let pending = if let Some(phrase) = confirmation {
+            if !slot.as_ref().is_some_and(|p| {
+                p.deleting
+                    && p.plan.operation_id == operation_id
+                    && p.phrase.as_ref() == Some(&phrase)
+                    && selected.is_empty()
+            }) {
+                return Err("No matching deletion review".into());
+            }
+            slot.take().ok_or("Review already consumed")?
+        } else {
+            let mut pending = Self::select_cleanup(&mut slot, &operation_id, &selected, true)?;
+            self.bind_deletion(&mut pending)?;
+            pending
+        };
+        drop(slot);
+        self.execute_cleanup(pending, progress)
     }
 
     pub fn apply_cleanup(
@@ -325,12 +664,22 @@ impl Catalog {
         let _guard = self.writer()?;
         let mut slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
         if !slot.as_ref().is_some_and(|p| {
-            p.plan.operation_id == operation_id && p.phrase.as_ref() == Some(&confirmation)
+            !p.deleting
+                && p.plan.operation_id == operation_id
+                && p.phrase.as_ref() == Some(&confirmation)
         }) {
             return Err("No matching confirmed review".into());
         }
         let p = slot.take().ok_or("Review already consumed")?;
         drop(slot);
+        self.execute_cleanup(p, progress)
+    }
+
+    fn execute_cleanup(
+        &self,
+        p: Pending,
+        progress: impl Fn(usize, usize, &str),
+    ) -> Res<ActionReceipt> {
         self.recheck(&p)?;
         // Pin every selected file before the first move. Parent changes, streams,
         // lock conflicts and identity drift reject the whole preflight.
@@ -340,11 +689,10 @@ impl Catalog {
             .iter()
             .map(|e| {
                 let choice = &p.files[&e.id];
-                quarantine::pin(
-                    &p.reports[&e.checkout_id].path,
-                    &choice.relative,
-                    &choice.stamp,
-                )
+                let Evidence::File(stamp) = &choice.stamp else {
+                    return Ok(None);
+                };
+                quarantine::pin(&p.reports[&e.checkout_id].path, &choice.relative, stamp).map(Some)
             })
             .collect::<Res<Vec<_>>>()?;
         // Reopen against the captured stamp after the final inspection. An
@@ -375,6 +723,7 @@ impl Catalog {
         for (index, entry) in p.plan.entries.iter().enumerate() {
             progress(index + 1, p.plan.entries.len(), &entry.checkout_id);
             let report = &p.reports[&entry.checkout_id];
+            let mut removed = trees::Removed::default();
             let result = if stopped {
                 Err("Stopped after an earlier failure".into())
             } else {
@@ -383,13 +732,23 @@ impl Catalog {
                     let file = &p.files[&entry.id];
                     let mut fresh = self.preview(vec![report.id.clone()], p.plan.mode)?;
                     let live = fresh.projects.pop().ok_or("Checkout unavailable")?;
+                    let allowed = self.choices(&live, p.plan.mode)?;
                     if serde_json::to_vec(&live).map_err(err)?
                         != serde_json::to_vec(&remaining[&report.id]).map_err(err)?
-                        || !self.choices(&live, p.plan.mode)?.contains(&file.relative)
                     {
                         return Err("Boundary, contents or policy changed during apply".into());
                     }
-                    let pin = quarantine::pin(&report.path, &file.relative, &file.stamp)?;
+                    let pin = match &file.stamp {
+                        Evidence::File(stamp) if allowed.contains(&file.relative) => {
+                            Some(quarantine::pin(&report.path, &file.relative, stamp)?)
+                        }
+                        Evidence::Directory(tree)
+                            if self.directory_choice(&live, &file.relative, &allowed)? == *tree =>
+                        {
+                            None
+                        }
+                        _ => return Err("Ownership or contents changed".into()),
+                    };
                     let item = report
                         .inspection
                         .items
@@ -398,33 +757,107 @@ impl Catalog {
                         .ok_or("Reviewed evidence missing")?;
                     match (item.group.as_str(), p.plan.mode) {
                         ("artifact", _) => (),
-                        ("ignored", PreviewMode::Squeaky) => preview::recheck_local_rule(
-                            &report.path,
-                            &file.relative,
-                            item.rule.as_deref().ok_or("Missing reviewed ignore rule")?,
-                        )?,
+                        ("ignored" | "ignored_folder", PreviewMode::Squeaky) => {
+                            preview::recheck_local_rule(
+                                &report.path,
+                                &file.relative,
+                                item.rule.as_deref().ok_or("Missing reviewed ignore rule")?,
+                            )?
+                        }
                         _ => return Err("File outside the confirmed cleanup mode".into()),
                     }
-                    let state = revision(&report.path)?;
-                    if state.head != report.head || Some(state.index) != report.index_stamp {
-                        return Err("Git state changed".into());
+                    let check = || {
+                        let state = revision(&report.path)?;
+                        if state.head != report.head
+                            || Some(state.index) != report.index_stamp
+                            || (state.head.is_none() && !policy::initial(&report.path))
+                        {
+                            return Err("Git state changed".into());
+                        }
+                        locations::refresh();
+                        if locations::sensitive(&entry.source)
+                            || locations::inventory_only(&entry.source)
+                        {
+                            return Err("Protected location".into());
+                        }
+                        check_keep(entry.source.parent().ok_or("Missing file parent")?)?;
+                        expiration(&p.plan)
+                    };
+                    match (&file.stamp, pin) {
+                        (Evidence::File(_), Some(pin)) => {
+                            check()?;
+                            if p.deleting {
+                                removed.allocated = pin.delete()?;
+                                removed.logical = entry.bytes;
+                                removed.members = 1;
+                            } else {
+                                pin.quarantine(&entry.destination)?;
+                            }
+                        }
+                        (Evidence::Directory(tree), None) if p.deleting => {
+                            let revalidate = || {
+                                if !policy::tree_context(&report.path, &file.relative) {
+                                    return Err("Project configuration changed".into());
+                                }
+                                preview::recheck_local_rule(
+                                    &report.path,
+                                    &file.relative,
+                                    item.rule.as_deref().ok_or("Missing repository rule")?,
+                                )?;
+                                check()
+                            };
+                            trees::delete_output(
+                                &report.path,
+                                &file.relative,
+                                tree,
+                                &revalidate,
+                                &mut removed,
+                            )?;
+                        }
+                        (Evidence::Directory(tree), None) => {
+                            quarantine::move_checkout(
+                                &entry.source,
+                                &entry.destination,
+                                &tree.id,
+                                &|| {
+                                    check()?;
+                                    trees::final_check(
+                                        &report.path,
+                                        &file.relative,
+                                        tree,
+                                        &|| {
+                                            if item.group == "artifact"
+                                                && !policy::tree_context(
+                                                    &report.path,
+                                                    &file.relative,
+                                                )
+                                            {
+                                                return Err("Project configuration changed".into());
+                                            }
+                                            preview::recheck_local_rule(
+                                                &report.path,
+                                                &file.relative,
+                                                item.rule
+                                                    .as_deref()
+                                                    .ok_or("Missing repository rule")?,
+                                            )?;
+                                            check()
+                                        },
+                                    )?;
+                                    expiration(&p.plan)
+                                },
+                            )?;
+                        }
+                        _ => return Err("Inconsistent review".into()),
                     }
-                    expiration(&p.plan)?;
-                    locations::refresh();
-                    if locations::sensitive(&entry.source)
-                        || locations::inventory_only(&entry.source)
-                    {
-                        return Err("Protected location".into());
-                    }
-                    check_keep(entry.source.parent().ok_or("Missing file parent")?)?;
-                    pin.quarantine(&entry.destination)?;
                     // Only account for the exact completed move. Never rediscover
                     // and adopt new work as part of an already reviewed selection.
                     if let Some(report) = remaining.get_mut(&entry.checkout_id) {
-                        report
-                            .inspection
-                            .items
-                            .retain(|item| item.path != file.relative);
+                        let prefix = format!("{}/", file.relative);
+                        report.inspection.items.retain(|item| {
+                            item.path != file.relative
+                                && !(entry.directory && item.path.starts_with(&prefix))
+                        });
                         for item in &mut report.inspection.items {
                             if item.group == "artifact"
                                 && file.relative.starts_with(&format!("{}/", item.path))
@@ -437,29 +870,39 @@ impl Catalog {
                 })()
             };
             let (status, message) = match result {
+                Ok(()) if p.deleting => ("deleted", "Permanently deleted".into()),
                 Ok(()) => ("quarantined", "Moved without replacement".into()),
                 Err(reason) => {
-                    let status = if stopped { "skipped" } else { "blocked" };
+                    let status = if removed.members > 0 {
+                        "partial"
+                    } else if stopped {
+                        "skipped"
+                    } else {
+                        "blocked"
+                    };
                     stopped = true;
                     (status, reason)
                 }
             };
             let row = ReceiptItem {
+                deleted_bytes: removed.logical,
+                reclaimed_bytes: removed.allocated,
                 entry: entry.clone(),
                 status: status.into(),
                 message,
             };
             append(&mut ledger, &row).map_err(|_| {
                 format!(
-                    "Receipt interrupted. Check source and quarantine at {}",
+                    "Receipt interrupted. Check the source and operation log at {}",
                     p.directory.display()
                 )
             })?;
             results.push(row);
         }
         let receipt = ActionReceipt {
+            permanent: p.deleting,
             version: p.plan.version,
-            operation_id,
+            operation_id: p.plan.operation_id,
             mode: p.plan.mode,
             finished: now()?,
             receipt_path,
@@ -489,6 +932,8 @@ mod tests {
     #[test]
     fn expiry_includes_the_deadline() {
         let plan = CleanupOptions {
+            direct_confirmation: false,
+            warnings: vec![],
             version: 1,
             operation_id: nonce(),
             mode: PreviewMode::Squeaky,

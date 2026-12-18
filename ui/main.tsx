@@ -1,3 +1,12 @@
+import { useOutputSizes } from "./OutputSizes";
+import {
+  completedProjects,
+  reconcile,
+  remainingQueue,
+  type Batch,
+} from "./continuity";
+import { useReadingPosition } from "./useReadingPosition";
+import { FolderMenu } from "./FolderMenu";
 import { Removal } from "./Removal";
 import { SettingsDialog, loadPreferences } from "./SettingsDialog";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -31,18 +40,101 @@ import {
   X,
 } from "lucide-react";
 import "./style.css";
-import { duplicateGroups, isOlder, lastSignal } from "./triage";
+import { KeeperDialog, KeeperButton, type KeeperChoice } from "./Keeper";
+import { SpaceReceipt, size, type SpaceSample } from "./SpaceReceipt";
+import { ageSignal, duplicateGroups, isOlder, lastSignal } from "./triage";
 import { DuplicateList } from "./DuplicateList";
 import "./library.css";
-import { ArchiveQueue } from "./ArchiveQueue";
+import {
+  CleanupHistory,
+  OpenLocation,
+  HistorySearch,
+  matchesPath,
+} from "./RecoveryHistory";
+import { ArchiveQueue, type QueueReview } from "./ArchiveQueue";
 
-type Root = { id: string; path: string; nested: boolean; folders: boolean };
+type Root = {
+  id: string;
+  path: string;
+  nested: boolean;
+  folders: boolean;
+  single: boolean;
+};
 type Scan = {
   root: string;
   outcome: string;
   counters: { dirs: number; readmes: number };
   message: string;
 };
+type Relink = { token: string; id: string; previous: string; path: string };
+function RelinkDialog({
+  review,
+  cancel,
+  confirm,
+}: {
+  review: Relink;
+  cancel: () => void;
+  confirm: (root: Root) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [applying, setApplying] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    dialog.current?.showModal();
+  }, []);
+  async function apply() {
+    if (applying || error) return;
+    setApplying(true);
+    try {
+      confirm(await invoke<Root>("apply_relink", { token: review.token }));
+    } catch (e) {
+      setApplying(false);
+      setError(String(e));
+    }
+  }
+  return (
+    <dialog
+      ref={dialog}
+      className="relink"
+      onCancel={(e) => {
+        if (applying) e.preventDefault();
+      }}
+      onClose={cancel}
+    >
+      <h2>Relink this project?</h2>
+      <p>
+        Update the catalog to follow the same folder at its new location. No
+        files will move.
+      </p>
+      <strong>Previous location</strong>
+      <code>
+        <bdi>{review.previous}</bdi>
+      </code>
+      <strong>New location</strong>
+      <code>
+        <bdi>{review.path}</bdi>
+      </code>
+      {error && <p role="alert">{error} Cancel and choose the folder again.</p>}
+      <div className="bar">
+        <button
+          data-testid="relink-cancel"
+          disabled={applying}
+          onClick={cancel}
+        >
+          Cancel
+        </button>
+        <button
+          data-testid="relink-confirm"
+          className="primary"
+          disabled={applying || !!error}
+          onClick={apply}
+        >
+          {applying ? "Checking…" : "Relink project"}
+        </button>
+      </div>
+    </dialog>
+  );
+}
 type State = { root: Root; last: Scan; generation: number };
 export type Project = {
   candidate: {
@@ -74,6 +166,7 @@ export type Assessment = {
   scope: string;
   recent_paths: number | null;
   last_write: number | null;
+  folder_modified: number | null;
   last_commit: number | null;
   staged: boolean | null;
   unstaged: boolean | null;
@@ -202,6 +295,24 @@ function localWork(o: Observation) {
     !!(o.git.stashes || o.git.local_commits || o.git.missing_upstream)
   );
 }
+function activityAge(a: Assessment) {
+  const signal = ageSignal(a);
+  if (!signal) return "Unknown";
+  const start = new Date(signal * 1000);
+  const end = new Date(a.checked * 1000);
+  const months =
+    (end.getUTCFullYear() - start.getUTCFullYear()) * 12 +
+    end.getUTCMonth() -
+    start.getUTCMonth() -
+    Number(end.getUTCDate() < start.getUTCDate());
+  if (months < 1) return "Under a month ago";
+  return (
+    (months >= 12 ? Math.floor(months / 12) + "y " : "") +
+    (months % 12 ? (months % 12) + "mo " : "") +
+    "ago"
+  );
+}
+
 function workLabel(a: Assessment) {
   if (matchesActivity(a, "changes")) return "Possible changes";
   return [a.staged, a.unstaged, a.untracked].includes(null)
@@ -236,56 +347,6 @@ function GitEvidence({ item }: { item: Observation }) {
     </>
   );
 }
-function CleanupChoice({
-  paths,
-  choose,
-  close,
-}: {
-  paths: string[];
-  choose: (m: Mode) => void;
-  close: () => void;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    ref.current?.showModal();
-  }, []);
-  return (
-    <dialog ref={ref} className="cleanup-choice" onClose={close}>
-      <div className="bar">
-        <h2>Review cleanup</h2>
-        <button onClick={close}>
-          <X />
-          Close
-        </button>
-      </div>
-      <p>
-        Choose what to inspect. Nothing moves until you select files and type a
-        confirmation.
-      </p>
-      <div className="scope">
-        {paths.map((path) => (
-          <code key={path}>{path}</code>
-        ))}
-      </div>
-      <button
-        data-testid="preview-artifacts"
-        onClick={() => choose("artifacts")}
-      >
-        <strong>Build artifacts</strong>
-        <small>
-          Check generated files in supported Cargo, npm and Python projects.
-        </small>
-      </button>
-      <button data-testid="preview-squeaky" onClick={() => choose("squeaky")}>
-        <strong>Squeaky Clean</strong>
-        <small>
-          Also review files ignored by this repository. Personal files and
-          reference checkouts stay protected.
-        </small>
-      </button>
-    </dialog>
-  );
-}
 function Evidence({
   report: a,
   folder,
@@ -315,6 +376,12 @@ function Evidence({
           </div>
         )}
       </div>
+      {a.folder_modified != null && (
+        <p>
+          Folder date estimate · {date(a.folder_modified)}. No dated source
+          write or commit was found.
+        </p>
+      )}
       <p>{a.scope}</p>
       {!folder && (
         <div className="flags">
@@ -342,7 +409,25 @@ function Evidence({
   );
 }
 function CheckoutReport({ project }: { project: Inspection }) {
-  const { items, blockers } = project.inspection;
+  const { blockers } = project.inspection;
+  const folders = new Set(
+    project.inspection.items
+      .filter(
+        (item) =>
+          item.group === "ignored_folder" ||
+          (item.group === "artifact" &&
+            /^(target|node_modules|\.?venv)$/.test(item.path)),
+      )
+      .map((item) => item.path),
+  );
+  const items = project.inspection.items.filter(
+    (item) =>
+      !item.path
+        .split("/")
+        .some(
+          (_, i, parts) => i > 0 && folders.has(parts.slice(0, i).join("/")),
+        ),
+  );
   const [limit, setLimit] = useState(100);
   const [decision, setDecision] = useState("");
   const matches = items.filter(
@@ -423,6 +508,9 @@ function CheckoutReport({ project }: { project: Inspection }) {
   );
 }
 type CleanupEntry = {
+  revision_hint: string;
+  recommended: boolean;
+  directory: boolean;
   head: string;
   index_stamp: string;
   id: string;
@@ -433,6 +521,8 @@ type CleanupEntry = {
   reason: string;
 };
 type CleanupOptions = {
+  direct_confirmation: boolean;
+  warnings: string[];
   version: number;
   operation_id: string;
   expires: number;
@@ -442,41 +532,80 @@ type CleanupOptions = {
 };
 type CleanupReview = { plan: CleanupOptions; phrase: string };
 type ActionReceipt = {
+  permanent: boolean;
   version: number;
   operation_id: string;
   mode: Mode;
   finished: number;
   receipt_path: string;
-  items: { entry: CleanupEntry; status: string; message: string }[];
+  items: {
+    entry: CleanupEntry;
+    deleted_bytes: number;
+    reclaimed_bytes: number;
+    status: string;
+    message: string;
+  }[];
   exclusions: string[];
 };
 
-function FileMove({ entry }: { entry: CleanupEntry }) {
+const sampleSpace = () =>
+  invoke<SpaceSample | null>("space_sample").catch(() => null);
+type Readings = { before: SpaceSample | null; after: SpaceSample | null };
+
+type CleanupDraft = CleanupOptions & { snapshot: Plan };
+type PriorOutput = Map<
+  string,
+  { hint: string; checked: boolean; source: string; recoverable: boolean }
+>;
+const outputKey = (entry: CleanupEntry) =>
+  JSON.stringify([entry.checkout_id, entry.source, entry.directory]);
+type InspectionResult = {
+  prior?: PriorOutput;
+  snapshot: Plan;
+  options?: CleanupOptions;
+  failure?: string;
+};
+
+function FileMove({
+  entry,
+  deleting,
+}: {
+  entry: CleanupEntry;
+  deleting?: boolean;
+}) {
   return (
     <div className="move">
-      <strong>{entry.bytes.toLocaleString()} bytes</strong> · {entry.reason}
-      <dl>
-        <dt>Source</dt>
-        <dd>
-          <code>
-            <bdi>{entry.source}</bdi>
-          </code>
-        </dd>
-        <dt>Quarantine</dt>
-        <dd>
-          <code>
-            <bdi>{entry.destination}</bdi>
-          </code>
-        </dd>
-      </dl>
+      <code>
+        <bdi>{entry.source}</bdi>
+      </code>
+      <small>
+        {entry.directory ? "Entire folder" : "File"} ·{" "}
+        {entry.bytes.toLocaleString()} bytes · {entry.reason}
+      </small>
       <details>
-        <summary>Git state at review</summary>
-        <p>
-          HEAD <code>{entry.head}</code>
-        </p>
-        <p>
-          Index <code>{entry.index_stamp}</code>
-        </p>
+        <summary>
+          {deleting ? "Git state" : "Quarantine destination and Git state"}
+        </summary>
+        <dl>
+          {!deleting && (
+            <>
+              <dt>Destination</dt>
+              <dd>
+                <code>
+                  <bdi>{entry.destination}</bdi>
+                </code>
+              </dd>
+            </>
+          )}
+          <dt>HEAD</dt>
+          <dd>
+            <code>{entry.head || "No first commit"}</code>
+          </dd>
+          <dt>Index</dt>
+          <dd>
+            <code>{entry.index_stamp}</code>
+          </dd>
+        </dl>
       </details>
     </div>
   );
@@ -485,7 +614,7 @@ function FileMove({ entry }: { entry: CleanupEntry }) {
 function Exclusions({ items }: { items: string[] }) {
   if (!items.length) return null;
   return (
-    <details open className="exceptions">
+    <details className="exceptions">
       <summary>Excluded from this operation ({items.length})</summary>
       <ul>
         {items.map((reason, i) => (
@@ -496,32 +625,174 @@ function Exclusions({ items }: { items: string[] }) {
   );
 }
 
-// This dialog has a separate lifecycle from the read-only snapshot. A watcher
-// event must never dismiss a receipt or substitute new files during review.
+function Warnings({ snapshot, extra }: { snapshot: Plan; extra: string[] }) {
+  const warnings = snapshot.projects.flatMap(({ path, inspection }) =>
+    inspection.blockers.map((reason) => ({ path, reason })),
+  );
+  if (!warnings.length && !extra.length) return null;
+  return (
+    <div className="cleanup-warnings" data-testid="cleanup-warning">
+      {extra.slice(0, 3).map((message, i) => (
+        <p key={message + i}>{message}</p>
+      ))}
+      {extra.length > 3 && <p>{extra.length - 3} more warnings in details.</p>}
+      {warnings.slice(0, 3).map(({ path, reason }, i) => (
+        <p key={i}>
+          <strong title={path}>
+            <bdi>{name(path)}</bdi>
+          </strong>{" "}
+          · {reason}
+        </p>
+      ))}
+      {warnings.length > 3 && (
+        <p>{warnings.length - 3} more warnings in inspection details.</p>
+      )}
+    </div>
+  );
+}
+
+function CleanupResult({
+  receipt,
+  space,
+}: {
+  receipt: ActionReceipt;
+  space?: Readings;
+}) {
+  const deleting = receipt.permanent;
+  const reclaimed = receipt.items.reduce(
+    (sum, item) => sum + item.reclaimed_bytes,
+    0,
+  );
+  const success = deleting ? "deleted" : "quarantined";
+  const moved = receipt.items.filter((item) => item.status === success);
+  const failed = receipt.items.filter((item) => item.status !== success);
+  const total = deleting
+    ? receipt.items.reduce((n, i) => n + i.deleted_bytes, 0)
+    : moved.reduce((n, i) => n + i.entry.bytes, 0);
+  const change =
+    space?.before && space.after && space.before.drive === space.after.drive
+      ? space.after.free - space.before.free
+      : null;
+  return (
+    <section data-testid="cleanup-receipt">
+      <p className="cleanup-count">
+        <strong>
+          {moved.length} {success}
+        </strong>{" "}
+        · {size(total)} {deleting ? "removed" : "moved"}
+        {failed.length > 0 && " · " + failed.length + " incomplete"}
+      </p>
+      {deleting && (
+        <p data-testid="reclaimed">
+          <strong>Estimated space reclaimed: {size(reclaimed)}</strong>
+          <br />
+          Free space on {space?.before?.drive ?? "drive"}{" "}
+          {change === null ? "unavailable" : size(change, true)} · Other
+          activity can affect this reading.
+        </p>
+      )}
+      {failed.map(({ entry, status, message }) => (
+        <div className="blocked" key={entry.id} data-testid="cleanup-failure">
+          <strong>{status}</strong> · {message}
+          <FileMove entry={entry} deleting={deleting} />
+        </div>
+      ))}
+      <details data-testid="cleanup-success">
+        <summary>Receipt and disk space</summary>
+        {deleting && (
+          <p>
+            Estimate uses file allocation on NTFS. Shared data counts once.
+            Small files may use no separate disk blocks.
+          </p>
+        )}
+        {space && (
+          <SpaceReceipt
+            kind={deleting ? "delete" : "cleanup"}
+            bytes={total}
+            {...space}
+          />
+        )}
+
+        {moved.map(({ entry }) => (
+          <FileMove key={entry.id} entry={entry} deleting={deleting} />
+        ))}
+
+        <Exclusions items={receipt.exclusions} />
+        <p>Receipt file</p>
+        <code>{receipt.receipt_path}</code>
+        <small>
+          {receipt.mode} · {receipt.operation_id} · {when(receipt.finished)}
+        </small>
+      </details>
+    </section>
+  );
+}
+
+// Keep confirmation and receipt independent of watcher refreshes.
 function Cleanup({
-  ids,
-  mode,
+  result: { options, snapshot, failure, prior },
+  completed,
+  continuation,
+  scopeChanged,
+  retry,
+  checking,
+  stale,
   close,
   refresh,
+  switchMode,
 }: {
-  ids: string[];
-  mode: Mode;
+  result: InspectionResult;
+  completed: (ids: Set<string>) => void;
+  continuation?: { count: number; disabled: boolean; review: () => void };
+  scopeChanged: boolean;
+  retry: (prior: PriorOutput) => void;
+  checking: boolean;
+  switchMode: (next: Mode) => void;
+  stale: boolean;
   close: () => void;
   refresh: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [options, setOptions] = useState<CleanupOptions>();
-  const [selected, setSelected] = useState<string[]>([]);
+  const mode = snapshot.mode;
+  const [recoverable, setRecoverable] = useState(
+    () => !!prior && [...prior.values()].some((v) => v.recoverable),
+  );
+  const deleting = mode === "artifacts" && !recoverable;
+  const [selected, setSelected] = useState<string[]>(
+    () =>
+      options?.entries
+        .filter(
+          (e) => e.recommended && (!prior || prior.get(outputKey(e))?.checked),
+        )
+        .map((e) => e.id) ?? [],
+  );
   const [review, setReview] = useState<CleanupReview>();
   const [confirmation, setConfirmation] = useState("");
   const [receipt, setReceipt] = useState<ActionReceipt>();
+  const [space, setSpace] = useState<Readings>();
   const [error, setError] = useState("");
-  const [stage, setStage] = useState(
-    "Checking current files and Git evidence…",
-  );
+  const [stage, setStage] = useState("");
   const [expired, setExpired] = useState(false);
   const plan = review?.plan ?? options;
-  const applying = !!stage && !!review;
+  const direct = !!options?.direct_confirmation && !review;
+  const applying = !!stage && (!!review || direct);
+  const invalid = expired || stale || scopeChanged || !!error || checking;
+  const [openError, setOpenError] = useState("");
+  const currentKeys = new Set(options?.entries.map(outputKey));
+  const missing =
+    prior && options ? [...prior].filter(([key]) => !currentKeys.has(key)) : [];
+  function recheck() {
+    const previous: PriorOutput = new Map(prior);
+    for (const entry of options?.entries ?? []) {
+      previous.set(outputKey(entry), {
+        hint: entry.revision_hint,
+        recoverable,
+        checked: selected.includes(entry.id),
+        source: entry.source,
+      });
+    }
+    retry(previous);
+  }
   const bytes = plan?.entries.reduce(
     (sum, e) => sum + (review || selected.includes(e.id) ? e.bytes : 0),
     0,
@@ -532,66 +803,88 @@ function Cleanup({
   };
   useEffect(() => {
     dialog.current?.showModal();
-    invoke<CleanupOptions>("cleanup_options", { ids, mode })
-      .then((result) => {
-        setOptions(result);
-        setStage("");
-      })
-      .catch(reject);
     const progress = listen<[number, number, string]>(
       "cleanup-progress",
       ({ payload: [n, total, id] }) => {
         setStage((s) =>
-          s ? "Processing " + n + " of " + total + " · " + id : "",
+          s
+            ? "Processing " +
+              n +
+              " of " +
+              total +
+              " · " +
+              (name(snapshot.projects.find((p) => p.id === id)?.path ?? "") ||
+                "Project")
+            : "",
         );
       },
     );
     return () => {
       void progress.then((stop) => stop());
     };
-  }, [ids, mode]);
+  }, []);
   useEffect(() => {
     dialog.current?.scrollTo(0, 0);
-    if (!plan || receipt) return;
+    if (receipt) return;
     const timer = setTimeout(
       () => setExpired(true),
-      Math.max(0, plan.expires * 1000 - Date.now()),
+      Math.max(0, (plan ?? snapshot).expires * 1000 - Date.now()),
     );
     return () => clearTimeout(timer);
-  }, [plan, receipt, error]);
+  }, [plan, snapshot, receipt, error]);
   async function prepare() {
-    if (!options || !selected.length || stage || expired || review || error)
-      return;
-    setStage("Preparing the selected files…");
+    if (!options || !selected.length || stage || invalid || review) return;
+    setStage("Preparing the selected items…");
     try {
-      const result = await invoke<CleanupReview>("review_cleanup", {
-        operationId: options.operation_id,
-        selected,
-      });
+      const result = await invoke<CleanupReview>(
+        deleting ? "review_deletion" : "review_cleanup",
+        {
+          operationId: options.operation_id,
+          selected,
+        },
+      );
       setReview(result);
       setStage("");
     } catch (e) {
       reject(e);
     }
   }
+  const canSelect =
+    selected.length > 0 && selected.length <= 128 && !stage && !invalid;
   const canApply =
-    !!review &&
-    !!review.phrase &&
-    confirmation === review.phrase &&
+    (direct
+      ? canSelect
+      : !!review && !!review.phrase && confirmation === review.phrase) &&
     !stage &&
-    !error &&
-    !expired &&
+    !invalid &&
     !receipt;
   async function apply() {
-    if (!canApply || !review) return;
-    setStage("Revalidating selected files…");
+    if (!canApply || !plan) return;
+    setStage("Revalidating selected items…");
     dialog.current?.scrollTo(0, 0);
     try {
-      const result = await invoke<ActionReceipt>("apply_cleanup", {
-        operationId: review.plan.operation_id,
-        confirmation,
-      });
+      const before = await sampleSpace();
+      const result = deleting
+        ? await invoke<ActionReceipt>("delete_artifacts", {
+            operationId: plan.operation_id,
+            selected: direct ? selected : [],
+            confirmed: true,
+            confirmation: direct ? null : confirmation,
+          })
+        : direct
+          ? await invoke<ActionReceipt>("confirm_artifacts", {
+              operationId: plan.operation_id,
+              selected,
+              confirmed: true,
+            })
+          : await invoke<ActionReceipt>("apply_cleanup", {
+              operationId: plan.operation_id,
+              confirmation,
+            });
+      setSpace({ before, after: await sampleSpace() });
       setReceipt(result);
+      if (options && mode === "artifacts")
+        completed(completedProjects(options.entries, result.items));
       setStage("");
     } catch (e) {
       reject(e);
@@ -602,23 +895,34 @@ function Cleanup({
   return (
     <dialog
       className="report cleanup"
+      data-testid="preview-report"
       ref={dialog}
       onClose={close}
       onCancel={(e) => {
-        if (applying) e.preventDefault();
+        if (applying || checking) e.preventDefault();
       }}
     >
       <div className="bar">
         <h2>
           {receipt
-            ? "Quarantine receipt"
+            ? receipt.items.some(
+                (i) => !["deleted", "quarantined"].includes(i.status),
+              )
+              ? "Cleanup incomplete"
+              : "Cleanup complete"
             : review
-              ? "Confirm quarantine"
+              ? deleting
+                ? "Confirm permanent deletion"
+                : "Confirm quarantine"
               : mode === "artifacts"
-                ? "Select artifact files"
-                : "Squeaky Clean · Select files"}
+                ? "Clean build output"
+                : "Squeaky Clean"}
         </h2>
-        <button data-testid="cleanup-close" disabled={applying} onClick={close}>
+        <button
+          data-testid={review || receipt ? "cleanup-close" : "close-report"}
+          disabled={applying || checking}
+          onClick={close}
+        >
           <X />
           Close
         </button>
@@ -631,188 +935,308 @@ function Cleanup({
       )}
       {error && (
         <p className="blocked" data-testid="cleanup-error" role="alert">
-          {error} Close and review the files again before retrying.
+          {error}
         </p>
       )}
-      {receipt ? (
-        <section data-testid="cleanup-receipt">
-          <p>
-            {when(receipt.finished)} · {receipt.mode} · {receipt.items.length}{" "}
-            file results
-          </p>
-          <code>{receipt.operation_id}</code>
-          <p>Receipt file</p>
-          <code>{receipt.receipt_path}</code>
-          <p>Check each result below. Quarantined files remain on disk.</p>
-          {receipt.items.map(({ entry, status, message }) => (
-            <section key={entry.id} className="inspection">
-              <strong>{status}</strong> · {message}
-              <FileMove entry={entry} />
-            </section>
-          ))}
-          <Exclusions items={receipt.exclusions} />
-        </section>
-      ) : (
-        plan && (
-          <>
-            {mode === "squeaky" && (
-              <p>
-                Check each file you want to move. Git may ignore personal work.
-                Leave anything you need unchecked.
-              </p>
-            )}
-            <p>
-              {mode === "artifacts" ? "Artifacts" : "Squeaky Clean"} · Expires{" "}
-              {when(plan.expires)}
-            </p>
-            <code>
-              v{plan.version} · {plan.operation_id}
-            </code>
-            <p>
-              Selected files will move out of their projects into local
-              quarantine. Empty directories stay in place. This frees no disk
-              space. You may need to rebuild affected projects.
-            </p>
-            {expired && !applying && (
-              <p role="alert">Plan expired. Close and inspect again.</p>
-            )}
-            {!plan.entries.length && <p>No files qualify for quarantine.</p>}
-            {plan.entries.map((entry) => (
-              <section key={entry.id} className="inspection">
-                {!review && (
-                  <label>
-                    <input
-                      type="checkbox"
-                      data-testid="cleanup-entry"
-                      disabled={!!stage || expired || !!error}
-                      checked={selected.includes(entry.id)}
-                      onChange={(e) =>
-                        setSelected(
-                          e.target.checked
-                            ? [...selected, entry.id]
-                            : selected.filter((id) => id !== entry.id),
-                        )
-                      }
-                    />
-                    Include <bdi>{name(entry.source)}</bdi>
-                  </label>
-                )}
-                <FileMove entry={entry} />
-              </section>
-            ))}
-            <Exclusions items={plan.exclusions} />
-            <p>
-              <strong>
-                {review ? plan.entries.length : selected.length} selected ·{" "}
-                {bytes?.toLocaleString()} apparent bytes
-              </strong>
-            </p>
-            {!review ? (
-              <button
-                data-testid="cleanup-review"
-                className="primary"
-                disabled={!selected.length || !!stage || expired || !!error}
-                onClick={prepare}
-              >
-                Review selected files
-              </button>
-            ) : (
-              <>
-                <p>
-                  Files will be revalidated before moving. An interruption can
-                  leave some files moved. Check the receipt for individual
-                  results.
-                </p>
-                <label>
-                  Type{" "}
-                  <strong data-testid="cleanup-phrase">{review.phrase}</strong>{" "}
-                  to confirm this selection.
-                  <input
-                    data-testid="cleanup-confirm"
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={confirmation}
-                    disabled={expired || !!stage || !!error}
-                    onChange={(e) => setConfirmation(e.target.value)}
-                  />
-                </label>
-                <button
-                  className="quarantine"
-                  data-testid="cleanup-apply"
-                  disabled={!canApply}
-                  onClick={apply}
-                >
-                  Move selected files to quarantine
-                </button>
-              </>
-            )}
-          </>
-        )
-      )}
-    </dialog>
-  );
-}
 
-function Report({
-  plan,
-  close,
-  begin,
-}: {
-  plan: Plan;
-  close: () => void;
-  begin: () => void;
-}) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const [expired, setExpired] = useState(Date.now() >= plan.expires * 1000);
-  useEffect(() => {
-    dialog.current?.showModal();
-    const timer = setTimeout(
-      () => setExpired(true),
-      Math.max(0, plan.expires * 1000 - Date.now()),
-    );
-    return () => clearTimeout(timer);
-  }, [plan]);
-  return (
-    <dialog
-      className="report"
-      data-testid="preview-report"
-      ref={dialog}
-      onClose={close}
-    >
-      <div className="bar">
-        <h2>
-          {plan.mode === "artifacts" ? "Artifacts" : "Squeaky Clean"} review
-        </h2>
-        <button data-testid="close-report" onClick={close}>
-          <X />
-          Close
-        </button>
-      </div>
-      {expired ? (
-        <p role="status">Preview expired. Close and inspect again.</p>
+      {receipt ? (
+        <>
+          <CleanupResult receipt={receipt} space={space} />
+          {continuation && receipt.mode === "artifacts" && (
+            <button
+              className="primary"
+              data-testid="continue-cleanup"
+              disabled={continuation.disabled}
+              onClick={continuation.review}
+            >
+              {continuation.disabled
+                ? "Checking remaining projects…"
+                : "Review next " +
+                  continuation.count +
+                  (continuation.count === 1 ? " project…" : " projects…")}
+            </button>
+          )}
+        </>
       ) : (
         <>
-          <p>
-            Read-only · {plan.projects.length} projects · Apparent file sizes
-            only. Reclaimable space is unknown.
-          </p>
-          <p>
-            Checked {when(plan.checked)} · Expires {when(plan.expires)}
-          </p>
-          <code>
-            v{plan.version} · {plan.operation_id}
-          </code>
-
-          <button
-            className="prepare"
-            data-testid="cleanup-options"
-            onClick={begin}
+          {failure && (
+            <p className="blocked" role="alert">
+              Read-only review · {failure}
+            </p>
+          )}
+          {scopeChanged && !applying && (
+            <p role="alert">
+              The selection changed. Close this review and check the remaining
+              projects.
+            </p>
+          )}
+          {(expired || stale) && !scopeChanged && !applying && (
+            <p role="alert">
+              {stale ? "Catalog refreshed." : "Plan expired."} Recheck before
+              continuing.
+            </p>
+          )}
+          {(invalid || failure || !plan?.entries.length) &&
+            !scopeChanged &&
+            !stage && (
+              <button
+                data-testid="recheck-output"
+                disabled={checking}
+                onClick={recheck}
+              >
+                <RefreshCw /> {checking ? "Rechecking…" : "Recheck output"}
+              </button>
+            )}
+          {!!missing.length && (
+            <div className="cleanup-warnings">
+              {missing.map(([key, item]) => (
+                <p key={key}>
+                  <bdi>{item.source}</bdi> · No longer eligible
+                </p>
+              ))}
+            </div>
+          )}
+          <Warnings snapshot={snapshot} extra={plan?.warnings ?? []} />
+          {mode === "artifacts" &&
+            options &&
+            !review &&
+            snapshot.projects.map((project) => {
+              const file = project.inspection.items.find(
+                (i) => i.group === "protected" && i.reason === "Tracked by Git",
+              );
+              return (
+                file && (
+                  <p key={project.id}>
+                    <bdi>
+                      {name(project.path)} / {file.path}
+                    </bdi>{" "}
+                    is tracked by Git. Keep it in place.{" "}
+                    <button
+                      data-testid="open-tracked"
+                      disabled={invalid || !!stage}
+                      onClick={() => {
+                        setOpenError("");
+                        invoke("open_tracked_folder", {
+                          operationId: options.operation_id,
+                          id: project.id,
+                        }).catch((e) => setOpenError(String(e)));
+                      }}
+                    >
+                      Open containing folder
+                    </button>
+                  </p>
+                )
+              );
+            })}
+          {openError && <p role="alert">{openError}</p>}
+          {mode === "squeaky" && (
+            <p className="blocked">
+              Ignored files can include personal work. Leave anything you need
+              unchecked.
+            </p>
+          )}
+          {plan && (
+            <>
+              {plan.entries.length ? (
+                <>
+                  <div className="cleanup-note" data-testid="move-impact">
+                    {deleting ? (
+                      <>
+                        <strong>{size(bytes ?? 0)} selected</strong> · Permanent
+                        deletion includes local edits. Cannot be undone.
+                      </>
+                    ) : (
+                      <>
+                        <strong>{size(bytes ?? 0)} to quarantine</strong> · No
+                        disk space is freed.
+                        <code dir="ltr">
+                          {plan.entries[0].destination.replace(
+                            /[\\/][^\\/]+$/,
+                            "",
+                          )}
+                        </code>
+                      </>
+                    )}
+                  </div>
+                  <div
+                    className="move-list"
+                    key={review ? "confirm" : "choose"}
+                  >
+                    {plan.entries.map((entry) => (
+                      <section key={entry.id}>
+                        <label className="output-row">
+                          {!review && (
+                            <input
+                              type="checkbox"
+                              data-testid="cleanup-entry"
+                              data-directory={entry.directory}
+                              disabled={!!stage || invalid}
+                              checked={selected.includes(entry.id)}
+                              onChange={(e) =>
+                                setSelected(
+                                  e.target.checked
+                                    ? [...selected, entry.id]
+                                    : selected.filter((id) => id !== entry.id),
+                                )
+                              }
+                            />
+                          )}
+                          {entry.directory ? (
+                            <Folder size={17} />
+                          ) : (
+                            <FileText size={17} />
+                          )}
+                          <strong>
+                            <bdi>{name(entry.source)}</bdi>
+                            {prior &&
+                              prior.get(outputKey(entry))?.hint !==
+                                entry.revision_hint && (
+                                <small className="changed-output">
+                                  {" "}
+                                  {prior.has(outputKey(entry))
+                                    ? "Changed"
+                                    : "New"}{" "}
+                                  · Eligible
+                                </small>
+                              )}
+                          </strong>
+                          <span>
+                            {entry.directory ? "Entire folder" : "File"} ·{" "}
+                            {size(entry.bytes)}
+                          </span>
+                        </label>
+                        <small className="output-path">
+                          <bdi>{entry.source}</bdi>
+                        </small>
+                      </section>
+                    ))}
+                  </div>
+                  {!review && selected.length > 128 && (
+                    <p role="alert">Select up to 128 items at a time.</p>
+                  )}
+                  <div className="cleanup-controls">
+                    {plan.entries.length > 1 && (
+                      <strong>
+                        {review ? plan.entries.length : selected.length}{" "}
+                        selected
+                      </strong>
+                    )}
+                    {direct ? (
+                      <button
+                        data-testid="cleanup-apply"
+                        className="primary"
+                        disabled={!canApply}
+                        onClick={apply}
+                      >
+                        {deleting ? "Delete permanently" : "Move to quarantine"}
+                      </button>
+                    ) : !review ? (
+                      <button
+                        data-testid="cleanup-review"
+                        className="primary"
+                        disabled={!canSelect}
+                        onClick={prepare}
+                      >
+                        Review selection
+                      </button>
+                    ) : (
+                      <>
+                        {plan.entries.length > 1 && (
+                          <small>
+                            An interruption can leave cleanup incomplete.
+                          </small>
+                        )}
+                        <label>
+                          Type{" "}
+                          <strong data-testid="cleanup-phrase">
+                            {review.phrase}
+                          </strong>{" "}
+                          to confirm.
+                          <input
+                            data-testid="cleanup-confirm"
+                            autoComplete="off"
+                            spellCheck={false}
+                            value={confirmation}
+                            disabled={invalid || !!stage}
+                            onChange={(e) => setConfirmation(e.target.value)}
+                          />
+                        </label>
+                        <button
+                          className="quarantine"
+                          data-testid="cleanup-apply"
+                          disabled={!canApply}
+                          onClick={apply}
+                        >
+                          {deleting
+                            ? "Delete permanently"
+                            : "Move to quarantine"}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <p>No items qualify for cleanup.</p>
+              )}
+            </>
+          )}
+          {!review && (
+            <button
+              type="button"
+              className="switch-cleanup"
+              data-testid={
+                mode === "artifacts" ? "preview-squeaky" : "preview-artifacts"
+              }
+              disabled={!!stage || stale || scopeChanged}
+              onClick={() =>
+                switchMode(mode === "artifacts" ? "squeaky" : "artifacts")
+              }
+            >
+              {mode === "artifacts" ? "Squeaky Clean…" : "Build output only…"}
+            </button>
+          )}
+          <details
+            key={review ? "approved" : "draft"}
+            className="cleanup-evidence"
+            data-testid="cleanup-evidence"
           >
-            Check files for quarantine
-          </button>
-          {plan.projects.map((project) => (
-            <CheckoutReport key={project.id} project={project} />
-          ))}
+            <summary>
+              Details
+              {plan?.exclusions.length
+                ? " · " + plan.exclusions.length + " excluded"
+                : ""}
+            </summary>
+            <p>
+              Checked {when(snapshot.checked)} · Expires{" "}
+              {when((plan ?? snapshot).expires)}
+            </p>
+            {mode === "artifacts" && !review && !!plan?.entries.length && (
+              <label>
+                <input
+                  type="checkbox"
+                  data-testid="keep-output-copy"
+                  checked={recoverable}
+                  disabled={invalid || !!stage}
+                  onChange={(e) => setRecoverable(e.target.checked)}
+                />
+                Move to quarantine instead (frees no space)
+              </label>
+            )}
+            <p>
+              Sizes are logical file sizes. Whole folders include local edits.
+              Items are checked again before cleanup.
+            </p>
+            {plan?.entries.map((entry) => (
+              <FileMove key={entry.id} entry={entry} deleting={deleting} />
+            ))}
+            {plan && <Exclusions items={plan.exclusions} />}
+            <code>
+              v{(plan ?? snapshot).version} · {(plan ?? snapshot).operation_id}
+            </code>
+            {snapshot.projects.map((project) => (
+              <CheckoutReport key={project.id} project={project} />
+            ))}
+          </details>
         </>
       )}
     </dialog>
@@ -900,14 +1324,6 @@ function ArchiveReview({
   const [excluded, setExcluded] = useState(new Set<string>());
   const [filter, setFilter] = useState("");
   const [limit, setLimit] = useState(100);
-  const [expired, setExpired] = useState(Date.now() >= plan.expires * 1000);
-  useEffect(() => {
-    const timer = setTimeout(
-      () => setExpired(true),
-      Math.max(0, plan.expires * 1000 - Date.now()),
-    );
-    return () => clearTimeout(timer);
-  }, [plan]);
   const retained = plan.files.filter((file) => !excluded.has(file.path));
   const visible = retained.filter((file) =>
     file.path.toLowerCase().includes(filter.toLowerCase()),
@@ -918,7 +1334,8 @@ function ArchiveReview({
       <p className="blocked">
         <strong>Unencrypted ZIP.</strong> The archive may contain credentials,
         private files and Git history. Keep it in a trusted location. The
-        original project stays in place.
+        original project stays in place. The ZIP needs extra space, plus a
+        temporary copy for verification.
       </p>
       <dl>
         <dt>Project</dt>
@@ -953,7 +1370,6 @@ function ArchiveReview({
                   type="checkbox"
                   data-testid="archive-exclude"
                   checked={excluded.has(path)}
-                  disabled={expired}
                   onChange={(e) => {
                     const next = new Set(excluded);
                     if (e.target.checked) next.add(path);
@@ -1003,17 +1419,13 @@ function ArchiveReview({
           <button onClick={() => setLimit(limit + 100)}>Show more paths</button>
         )}
       </div>
-      {expired ? (
-        <p role="alert">Archive review expired. Close and review again.</p>
-      ) : (
-        <button
-          data-testid="archive-apply"
-          className="primary"
-          onClick={() => apply([...excluded])}
-        >
-          Create and verify ZIP
-        </button>
-      )}
+      <button
+        data-testid="archive-apply"
+        className="primary"
+        onClick={() => apply([...excluded])}
+      >
+        Create and verify ZIP
+      </button>
     </>
   );
 }
@@ -1026,13 +1438,15 @@ function ArchiveDialog({
 }: {
   id?: string;
   close: () => void;
-  queue?: { position: number; total: number; end: () => void };
+  queue?: QueueReview;
   onCreated?: (id: string) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [plan, setPlan] = useState<ArchivePlan>();
+  const [query, setQuery] = useState("");
   const [incomplete, setIncomplete] = useState<string[]>([]);
   const [receipts, setReceipts] = useState<ArchiveReceipt[]>([]);
+  const [space, setSpace] = useState<Readings>();
   const [confirm, setConfirm] = useState<ArchiveReceipt>();
   const [restored, setRestored] = useState<string>();
   const [stage, setStage] = useState(
@@ -1040,7 +1454,9 @@ function ArchiveDialog({
   );
   const [canceling, setCanceling] = useState(false);
   const [error, setError] = useState("");
+  const visible = receipts.filter((item) => matchesPath(query, item));
   const failed = (e: unknown) => {
+    if (!receipts.length) queue?.failed(String(e));
     setError(String(e));
     setStage("");
   };
@@ -1053,8 +1469,12 @@ function ArchiveDialog({
     listener
       .then(async () => {
         if (!live) return;
-        if (id) setPlan(await invoke<ArchivePlan>("archive_plan", { id }));
-        else {
+        if (id) {
+          const next = await invoke<ArchivePlan>("archive_plan", { id });
+          if (queue && next.source !== queue.path)
+            throw new Error("Project path changed. Select the project again.");
+          setPlan(next);
+        } else {
           const history = await invoke<{
             receipts: ArchiveReceipt[];
             incomplete: string[];
@@ -1070,15 +1490,27 @@ function ArchiveDialog({
       void listener.then((stop) => stop()).catch(() => {});
     };
   }, [id]);
+  useEffect(() => {
+    if (!plan || stage || error) return;
+    const timer = setTimeout(
+      () =>
+        failed("Archive review expired. Review again before creating a ZIP."),
+      Math.max(0, plan.expires * 1000 - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [plan, stage, error]);
+
   async function apply(excluded: string[]) {
     if (!plan || stage || Date.now() >= plan.expires * 1000) return;
     setStage("Creating and verifying ZIP…");
     try {
+      const before = await sampleSpace();
       const receipt = await invoke<ArchiveReceipt>("archive_apply", {
         id: plan.id,
         excluded,
       });
       setPlan(undefined);
+      setSpace({ before, after: await sampleSpace() });
       setReceipts([receipt]);
       onCreated?.(receipt.id);
       setStage("");
@@ -1134,7 +1566,7 @@ function ArchiveDialog({
                 ? "Archive receipt"
                 : "Review ZIP archive"}
         </h2>
-        {queue && (
+        {queue && !queue.retry && (
           <>
             <small data-testid="queue-position">
               {queue.position} of {queue.total}
@@ -1149,8 +1581,10 @@ function ArchiveDialog({
           </>
         )}
         <button disabled={!!stage} data-testid="archive-close" onClick={close}>
-          {queue ? (
-            receipts.length ? (
+          {queue?.retry ? (
+            "Back to results"
+          ) : queue ? (
+            receipts.length || error ? (
               "Next"
             ) : (
               "Skip"
@@ -1227,14 +1661,24 @@ function ArchiveDialog({
               ))}
             </details>
           )}
-          {!receipts.length && <p>No verified archives available.</p>}
-          {receipts.map((item) => (
+          {!id && <HistorySearch query={query} change={setQuery} />}
+          {!visible.length && (
+            <p>
+              {receipts.length
+                ? "No matching archives."
+                : "No verified archives available."}
+            </p>
+          )}
+          {visible.map((item) => (
             <section
               key={item.id}
               className="inspection"
               data-testid="archive-receipt"
             >
               <h3>{name(item.source)}</h3>
+              {space && (
+                <SpaceReceipt kind="archive" bytes={item.bytes} {...space} />
+              )}
               <p>
                 Verified at creation · {when(item.finished)} ·{" "}
                 {item.bytes.toLocaleString()} ZIP bytes
@@ -1248,37 +1692,43 @@ function ArchiveDialog({
                 <dd>
                   <code>{item.destination}</code>
                 </dd>
-                <dt>SHA-256</dt>
-                <dd>
-                  <code>{item.sha256}</code>
-                </dd>
-                <dt>Archive ID</dt>
-                <dd>
-                  <code>{item.id}</code>
-                </dd>
-                <dt>Omitted</dt>
-                <dd>
-                  {item.excluded.length
-                    ? item.excluded.map((path) => (
-                        <div key={path}>
-                          <code>{path}</code>
-                        </div>
-                      ))
-                    : "None"}
-                </dd>
-                {item.restored.length > 0 && (
-                  <>
-                    <dt>Restored copies</dt>
-                    <dd>
-                      {item.restored.map((path) => (
-                        <div key={path}>
-                          <code>{path}</code>
-                        </div>
-                      ))}
-                    </dd>
-                  </>
-                )}
               </dl>
+              <details open={!!id}>
+                <summary>Verification and copies</summary>
+                <dl>
+                  <dt>SHA-256</dt>
+                  <dd>
+                    <code>{item.sha256}</code>
+                  </dd>
+                  <dt>Archive ID</dt>
+                  <dd>
+                    <code>{item.id}</code>
+                  </dd>
+                  <dt>Omitted</dt>
+                  <dd>
+                    {item.excluded.length
+                      ? item.excluded.map((path) => (
+                          <div key={path}>
+                            <code>{path}</code>
+                          </div>
+                        ))
+                      : "None"}
+                  </dd>
+                  {item.restored.length > 0 && (
+                    <>
+                      <dt>Restored copies</dt>
+                      <dd>
+                        {item.restored.map((path) => (
+                          <div key={path}>
+                            <code>{path}</code>
+                          </div>
+                        ))}
+                      </dd>
+                    </>
+                  )}
+                </dl>
+              </details>
+              {!id && <OpenLocation item={item} />}
               <button
                 data-testid="archive-restore"
                 onClick={() => {
@@ -1301,6 +1751,7 @@ function App() {
   const [inspector, setInspector] = useState(true);
   const [size, setSize] = useState("M");
   const [roots, setRoots] = useState<State[]>([]);
+  const [relink, setRelink] = useState<Relink>();
   const [root, setRoot] = useState<string | null>(null);
   const [text, setText] = useState("");
   const [license, setLicense] = useState("");
@@ -1313,13 +1764,34 @@ function App() {
   const [removal, setRemoval] = useState<{
     source?: { id: string; path: string };
     keepers: { id: string; path: string }[];
+    preferred?: string;
   }>();
   const [settings, setSettings] = useState(false);
   const { months, workers } = preferences;
   const catalogRows = useRef<Promise<Project[]> | null>(null);
-  const [observed, setObserved] = useState<Record<string, Observation>>({});
+  type Checks = Record<string, Observation>;
+  const [{ fresh, previous }, setChecks] = useState<{
+    fresh: Checks;
+    previous: Checks;
+  }>({ fresh: {}, previous: {} });
+  // During reconciliation, use the last observations only for continuity.
+  // Coverage and action readiness always depend on the current pass.
+  const observed = React.useMemo(() => {
+    const merged = { ...previous, ...fresh };
+    for (const row of results) if (row.stale) delete merged[row.candidate.id];
+    return merged;
+  }, [results, previous, fresh]);
+  const rechecking = results.some(
+    (r) => observed[r.candidate.id] && !fresh[r.candidate.id],
+  );
+  const [saved, setSaved] = useState<Record<string, string>>();
+  const [choice, setChoice] = useState<KeeperChoice>();
+  const keeperIds = React.useMemo(
+    () => new Set(Object.values(saved ?? {})),
+    [saved],
+  );
+  const [keeperVersion, reloadKeepers] = useState(0);
   const [finding, setFinding] = useState("");
-  const [scope, setScope] = useState<{ ids: string[]; paths: string[] }>();
   const [background, setBackground] = useState("");
   const previousPass = useRef(Promise.resolve());
   const [paused, setPaused] = useState(false);
@@ -1330,9 +1802,18 @@ function App() {
       ),
     [observed],
   );
-  const [batch, setBatch] = useState<Record<string, string>>({});
-  const [plan, setPlan] = useState<Plan>();
-  const [cleanup, setCleanup] = useState<{ ids: string[]; mode: Mode }>();
+  const [batch, updateBatch] = useState<Batch>({});
+  const [dropped, setDropped] = useState(0);
+  const setBatch = (next: Batch) => {
+    updateBatch(next);
+    setDropped(0);
+  };
+  const [cleanup, setCleanup] = useState<{
+    result: InspectionResult;
+    queue?: string[];
+    token: number;
+  }>();
+
   const [job, setJob] = useState("");
   const epoch = useRef(0);
   const [queue, setQueue] = useState<{ id: string; path: string }[]>();
@@ -1341,6 +1822,22 @@ function App() {
   const [part, setPart] = useState(0);
   const [loadedQuery, setLoadedQuery] = useState("");
   const [version, bump] = useState(0);
+  useEffect(() => {
+    let live = true;
+    invoke<Record<string, string>>("keepers")
+      .then((map) => {
+        if (live) setSaved(map);
+      })
+      .catch((e) => {
+        if (live) {
+          setSaved(undefined);
+          setError(String(e));
+        }
+      });
+    return () => {
+      live = false;
+    };
+  }, [keeperVersion, version]);
   const queryKey = JSON.stringify([version, text, root, license]);
   const validWindow =
     Number.isInteger(+months) && +months >= 1 && +months <= 120;
@@ -1349,12 +1846,35 @@ function App() {
   const comparing = finding === "duplicates";
   const browsingOlder = !finding && rating === "older";
   const olderOnly = comparing && rating === "older";
-  const olderCount = results.filter(row => !row.stale && matches(row, "older")).length;
-  const duplicates = React.useMemo(() => duplicateGroups(results, observed, false), [results, observed]);
-  const comparisons = React.useMemo(() => olderOnly ? duplicateGroups(results, observed, true) : duplicates, [results, observed, olderOnly, duplicates]);
-  const groups = React.useMemo(() => new Map(duplicates.map(g => [g.key, g.items])), [duplicates]);
-  const copyCount = duplicates.reduce((n,g) => n+g.total, 0);
-  const showView = (next:string, filter = "") => {
+  const olderCount = results.filter(
+    (row) => !row.stale && matches(row, "older"),
+  ).length;
+  const duplicates = React.useMemo(
+    () => duplicateGroups(results, observed, false),
+    [results, observed],
+  );
+  const output = useOutputSizes(
+    JSON.stringify([queryKey, rating, finding, months]),
+  );
+  const baseGroups = React.useMemo(
+    () => (olderOnly ? duplicateGroups(results, observed, true) : duplicates),
+    [results, observed, olderOnly, duplicates],
+  );
+  const comparisons =
+    output.ranked && comparing
+      ? baseGroups
+          .map((group) => ({
+            ...group,
+            items: [...group.items].sort(output.compare),
+          }))
+          .sort((a, b) => output.compare(a.items[0], b.items[0]))
+      : baseGroups;
+  const groups = React.useMemo(
+    () => new Map(duplicates.map((g) => [g.key, g.items])),
+    [duplicates],
+  );
+  const copyCount = duplicates.reduce((n, g) => n + g.total, 0);
+  const showView = (next: string, filter = "") => {
     setFinding(next);
     setRating(filter);
     setPart(0);
@@ -1442,9 +1962,11 @@ function App() {
       a.key.localeCompare(b.key),
   );
   const notice = notices.find((n) => n.key === finding);
-  const rows = comparing ? comparisons.flatMap(g => g.items) : (finding ? (notice?.items ?? []) : results).filter((row) =>
-    matches(row, rating) && !(rating === "older" && row.stale),
-  );
+  const rows = comparing
+    ? comparisons.flatMap((g) => g.items)
+    : (finding ? (notice?.items ?? []) : results).filter(
+        (row) => matches(row, rating) && !(rating === "older" && row.stale),
+      );
   if (notice && notice.key !== "quiet")
     rows.sort(
       (a, b) => Number(matches(b, "changes")) - Number(matches(a, "changes")),
@@ -1454,11 +1976,15 @@ function App() {
     (!comparing && ["older", "quiet", "low", "dormant"].includes(rating))
   ) {
     const age = (row: Project) =>
-      lastSignal(reports[row.candidate.id]) ?? Infinity;
-    rows.sort((a, b) => age(a) - age(b) || a.candidate.path.localeCompare(b.candidate.path));
+      ageSignal(reports[row.candidate.id]) ?? Infinity;
+    rows.sort(
+      (a, b) =>
+        age(a) - age(b) || a.candidate.path.localeCompare(b.candidate.path),
+    );
   }
+  if (output.ranked && !comparing) rows.sort(output.compare);
   const checkedCount = results.filter(
-    (row) => reports[row.candidate.id],
+    (row) => !row.stale && fresh[row.candidate.id],
   ).length;
   const [selected, select] = useState("");
   const inspectorRef = useRef<HTMLElement>(null);
@@ -1470,18 +1996,33 @@ function App() {
   const [nested, setNested] = useState(false);
   const [ready, setReady] = useState(false);
   const optionsDialog = useRef<HTMLDialogElement>(null);
+  const [cleanupHistory, setCleanupHistory] = useState(false);
   const [archive, setArchive] = useState<{ id?: string }>();
   const forgetDialog = useRef<HTMLDialogElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const active = roots.find((s) => s.root.id === root);
+  const singles = new Set(
+    roots.filter((s) => s.root.single).map((s) => s.root.id),
+  );
+  const individual = (row: Project) =>
+    singles.has(row.candidate.id) || row.roots.some((key) => singles.has(key));
   const busy = scanning || !!progress;
   const current = rows.find((p) => p.candidate.id === selected) ?? rows[0];
   const id = current?.candidate.id;
   const p = current;
-  const detail = details.get(id);
+  const cached = details.get(id);
+  const detail =
+    cached && cached.project.candidate.path === p?.candidate.path
+      ? cached
+      : undefined;
+  const resultsRef = useReadingPosition(
+    JSON.stringify([text, root, license, finding, rating]),
+    id,
+    JSON.stringify(rows.map((r) => r.candidate.id)),
+  );
   const related = (other: string) => {
-    const a = observed[id]?.git,
-      b = observed[other]?.git;
+    const a = fresh[id]?.git,
+      b = fresh[other]?.git;
     return (
       id !== other &&
       !!a &&
@@ -1490,8 +2031,34 @@ function App() {
         (a.remote === "local" && b.remote === "local"))
     );
   };
+  const preferred = saved?.[observed[id]?.git.origin ?? ""];
+  const peers = (row: Project) =>
+    groups
+      .get(observed[row.candidate.id]?.git.origin ?? "")
+      ?.find(
+        (r) =>
+          r.candidate.kind === "git" &&
+          r.candidate.id !== row.candidate.id &&
+          r.candidate.group !== row.candidate.group,
+      );
+  const canDesignate = (row: Project) =>
+    keeperIds.has(row.candidate.id) ||
+    (row.candidate.kind === "git" && !!peers(row));
+  function chooseKeeper(row: Project) {
+    const { id, path } = row.candidate;
+    const expected = saved?.[observed[id]?.git.origin ?? ""];
+    setChoice({
+      id,
+      path,
+      expected,
+      clear: keeperIds.has(id),
+      peer: peers(row)?.candidate.id,
+      previous: results.find((r) => r.candidate.id === expected)?.candidate
+        .path,
+    });
+  }
   const canCompare =
-    p?.candidate.kind === "git" && Object.keys(observed).some(related);
+    p?.candidate.kind === "git" && Object.keys(fresh).some(related);
   async function startRemoval() {
     const source = { id, path: p.candidate.path };
     try {
@@ -1499,12 +2066,15 @@ function App() {
       const keepers = library
         .filter(
           (r) =>
-            !r.stale && r.candidate.kind === "git" && related(r.candidate.id),
+            !r.stale &&
+            r.candidate.kind === "git" &&
+            related(r.candidate.id) &&
+            (!preferred || preferred === r.candidate.id),
         )
         .map((r) => ({ id: r.candidate.id, path: r.candidate.path }));
       if (!keepers.length)
         throw Error("No independent survivor available. Refresh first.");
-      setRemoval({ source, keepers });
+      setRemoval({ source, keepers, preferred });
     } catch (e) {
       fail(e);
     }
@@ -1514,18 +2084,14 @@ function App() {
   }, [id]);
   const invalidate = () => {
     epoch.current++;
-    setPlan(undefined);
-    setObserved({});
-    setBatch({});
-    setFinding(prev => prev === "duplicates" ? prev : "");
-    setScope(undefined);
+    setChecks(({ fresh, previous }) => ({
+      fresh: {},
+      previous: { ...previous, ...fresh },
+    }));
     setBackground("");
-    setRating(prev => prev === "older" ? prev : "");
   };
   const refresh = () => {
     invalidate();
-    setBatch({});
-    setDetails(new Map());
     bump((n) => n + 1);
   };
   const fail = (e: unknown) => setError(String(e));
@@ -1553,19 +2119,44 @@ function App() {
   }
 
   const selectable = rows.filter((r) => !r.stale);
-  // The unchecked filter can shrink as observations arrive.
-  const visible = new Set(selectable.map((r) => r.candidate.id));
-  const ids = Object.keys(batch).filter((key) => visible.has(key));
+  const bulk = selectable.filter((r) => !keeperIds.has(r.candidate.id));
+  const { live: visible, removed } = reconcile(batch, rows);
+  const ids = Object.keys(batch).filter(
+    (key) => visible.get(key) === batch[key],
+  );
+  useLayoutEffect(() => {
+    if (busy || loadedQuery !== queryKey || !removed.length) return;
+    const next = { ...batch };
+    for (const key of removed) delete next[key];
+    updateBatch(next);
+    setDropped((count) => count + removed.length);
+    setPart(0);
+  }, [batch, rows, busy, loadedQuery, queryKey]);
+  const includesSingle = selectable.some(
+    (row) => batch[row.candidate.id] && individual(row),
+  );
   const locked = busy || !!job || loadedQuery !== queryKey;
+  const refreshingScope = finding
+    ? rechecking
+    : !!rating && ids.some((key) => previous[key] && !fresh[key]);
+  const batchLocked = locked || refreshingScope || !saved;
   const group = Math.min(part, Math.max(0, Math.ceil(ids.length / 32) - 1));
   const start = group * 32;
   const subset = ids.slice(start, start + 32);
+  const remaining = cleanup?.queue
+    ? remainingQueue(
+        cleanup.queue,
+        ids,
+        cleanup.result.snapshot.projects.map((p) => p.id),
+      )
+    : [];
+  const following = remaining.slice(0, 32);
   const checkbox = (row: Project) => (
     <input
       type="checkbox"
       data-include={row.candidate.id}
       disabled={locked || row.stale}
-      checked={!!batch[row.candidate.id]}
+      checked={!row.stale && batch[row.candidate.id] === row.candidate.path}
       title="Select project"
       aria-label={"Select " + row.candidate.path}
       onChange={(e) => {
@@ -1578,8 +2169,6 @@ function App() {
     />
   );
 
-  const review = (projects: string[], paths: string[]) =>
-    setScope({ ids: projects, paths });
   useEffect(() => {
     if (!ready || busy || !validWindow || paused) return;
     let live = true;
@@ -1589,7 +2178,14 @@ function App() {
       const all = (
         await (catalogRows.current ?? invoke<Project[]>("search", { q: {} }))
       ).filter((row) => !row.stale);
-      const todo = all.filter((row) => !observed[row.candidate.id]);
+      const todo = all.filter((row) => !fresh[row.candidate.id]);
+      // Recheck the user's shortlist first after a scan. A selection change
+      // during the pass should not restart the background workers.
+      if (Object.keys(batch).length)
+        todo.sort(
+          (a, b) =>
+            Number(!!batch[b.candidate.id]) - Number(!!batch[a.candidate.id]),
+        );
       let cursor = 0,
         done = all.length - todo.length;
       let pending: Record<string, Observation> = {};
@@ -1598,7 +2194,10 @@ function App() {
         const updates = pending;
         pending = {};
         if (Object.keys(updates).length)
-          setObserved((prev) => ({ ...prev, ...updates }));
+          setChecks((prev) => ({
+            ...prev,
+            fresh: { ...prev.fresh, ...updates },
+          }));
         setBackground("Checking " + done + " of " + all.length);
       };
       if (!todo.length) return;
@@ -1633,7 +2232,10 @@ function App() {
           if (active()) fail(e);
         })
         .finally(() => {
-          if (active()) setBackground("");
+          if (active()) {
+            setChecks((prev) => ({ fresh: prev.fresh, previous: {} }));
+            setBackground("");
+          }
         });
     }, 500);
     return () => {
@@ -1642,17 +2244,34 @@ function App() {
     };
   }, [ready, busy, version, months, paused, workers]);
   useEffect(() => {
-    setFinding(prev => prev === "duplicates" ? prev : "");
+    setFinding((prev) => (prev === "duplicates" ? prev : ""));
     setBatch({});
     setPart(0);
   }, [text, license, root]);
-  async function inspect(mode: Mode, targets: string[]) {
+  async function inspect(
+    mode: Mode,
+    targets: string[],
+    prior?: PriorOutput,
+    queue?: string[],
+  ) {
     const token = epoch.current;
     setError("");
     setJob("Inspecting " + targets.length + " projects");
     try {
-      const plan = await invoke<Plan>("preview", { ids: targets, mode });
-      if (token === epoch.current) setPlan(plan);
+      let result: InspectionResult;
+      try {
+        const { snapshot, ...options } = await invoke<CleanupDraft>(
+          "cleanup_options",
+          { ids: targets, mode },
+        );
+        result = { snapshot, options };
+      } catch (e) {
+        if (token !== epoch.current) return;
+        const snapshot = await invoke<Plan>("preview", { ids: targets, mode });
+        result = { snapshot, failure: String(e) };
+      }
+      if (token === epoch.current)
+        setCleanup({ result: { ...result, prior }, token, queue });
     } catch (e) {
       fail(e);
     } finally {
@@ -1721,7 +2340,9 @@ function App() {
         if (live) {
           setRoots(list);
           setReady(true);
-          if (!list.some((s) => s.root.id === root)) setRoot(null);
+          setRoot((current) =>
+            list.some((s) => s.root.id === current) ? current : null,
+          );
         }
       })
       .catch(fail);
@@ -1767,13 +2388,14 @@ function App() {
     };
   }, [version, text, root, license]);
   useEffect(() => {
-    if (!id || details.has(id)) return;
+    if (!id) return;
     let live = true;
     invoke<Detail>("detail", { id })
       .then((d) => {
         if (live && d.project.candidate.id === id)
           setDetails((prev) => {
             const next = new Map(prev);
+            next.delete(id);
             if (next.size >= 8) next.delete(next.keys().next().value!);
             next.set(id, d);
             return next;
@@ -1787,9 +2409,9 @@ function App() {
     };
   }, [id, version]);
 
-  async function choose() {
+  async function choose(command: "add" | "add_project", startRoot?: string) {
     try {
-      const r = await invoke<Root | null>("add");
+      const r = await invoke<Root | null>(command, { startRoot });
       if (r) {
         setRoot(r.id);
         reset();
@@ -1810,8 +2432,17 @@ function App() {
       fail(e);
     }
   }
+  async function chooseRelink(id: string) {
+    setError("");
+    try {
+      const review = await invoke<Relink | null>("review_relink", { id });
+      if (review) setRelink(review);
+    } catch (e) {
+      fail(e);
+    }
+  }
   async function saveOptions() {
-    if (!active) return;
+    if (!active || active.root.single) return;
     optionsDialog.current?.close();
     try {
       const updated = await invoke<Root>("root_options", {
@@ -1860,18 +2491,20 @@ function App() {
               />
               <kbd>Ctrl F</kbd>
             </div>
-            {!finding && !browsingOlder && <div className="sizes" aria-label="Tile size">
-              {["S", "M", "L"].map((s) => (
-                <button
-                  key={s}
-                  aria-label={"Tile size " + s}
-                  aria-pressed={size === s}
-                  onClick={() => setSize(s)}
-                >
-                  {s}
-                </button>
-              ))}
-            </div>}
+            {!finding && !browsingOlder && (
+              <div className="sizes" aria-label="Tile size">
+                {["S", "M", "L"].map((s) => (
+                  <button
+                    key={s}
+                    aria-label={"Tile size " + s}
+                    aria-pressed={size === s}
+                    onClick={() => setSize(s)}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+            )}
             <button
               className="toggle"
               aria-label="Details panel"
@@ -1883,6 +2516,15 @@ function App() {
             </button>
           </>
         )}
+        <button
+          className="toggle"
+          aria-label="Cleanup history"
+          title="Cleanup history"
+          data-testid="cleanup-history"
+          onClick={() => setCleanupHistory(true)}
+        >
+          <Clock3 />
+        </button>
         <button
           className="toggle"
           aria-label="Checkout history"
@@ -1902,54 +2544,113 @@ function App() {
         </button>
       </header>
       <div className="workspace">
+        <FolderMenu rows={rows} roots={roots} />
         {facets && roots.length > 0 && (
           <aside>
-            <div className="library-views" role="group" aria-label="Project views">
-              <button data-testid="all-projects" aria-pressed={!finding && !rating && !root && !text && !license}
-                onClick={() => {setRoot(null);reset();select("");}}>
+            <div
+              className="library-views"
+              role="group"
+              aria-label="Project views"
+            >
+              <button
+                data-testid="all-projects"
+                aria-pressed={!finding && !rating && !root && !text && !license}
+                onClick={() => {
+                  setRoot(null);
+                  reset();
+                  select("");
+                }}
+              >
                 <Library /> All projects <span>{libraryCount}</span>
               </button>
-              <button data-testid="older" aria-pressed={browsingOlder}
-                onClick={() => showView("", browsingOlder ? "" : "older")}>
+              <button
+                data-testid="older"
+                aria-pressed={browsingOlder}
+                onClick={() => showView("", browsingOlder ? "" : "older")}
+              >
                 <Clock3 /> Older projects <span>{olderCount}</span>
               </button>
-              <button data-testid="duplicates" aria-pressed={comparing}
-                title={copyCount+" checkouts across "+duplicates.length+" shared origins in these results"}
-                onClick={() => showView(comparing ? "" : "duplicates")}>
+              <button
+                data-testid="duplicates"
+                aria-pressed={comparing}
+                title={
+                  copyCount +
+                  " checkouts across " +
+                  duplicates.length +
+                  " shared origins in these results"
+                }
+                onClick={() => showView(comparing ? "" : "duplicates")}
+              >
                 <Copy /> Duplicates <span>{copyCount}</span>
               </button>
             </div>
             <small className="library-progress" data-testid="coverage">
-              {checkedCount} of {results.length} checked{paused ? " · Paused" : ""}
+              {checkedCount} of {results.length} checked
+              {paused ? " · Paused" : ""}
             </small>
             <div className="bar">
-              <b>Roots</b>
-              <button aria-label="Add root" onClick={choose} disabled={busy}>
+              <b>Locations</b>
+              <button
+                aria-label="Add root"
+                onClick={() => choose("add")}
+                disabled={busy}
+              >
                 <Plus />
               </button>
             </div>
             <nav>
               {roots.map(({ root: r, last }) => (
-                <button
-                  key={r.id}
-                  title={r.path}
-                  className={root === r.id ? "active" : ""}
-                  onClick={() => setRoot(r.id)}
-                >
-                  <HardDrive />
-                  <span>
-                    {name(r.path)}
-                    <small>
-                      {progress?.root === r.id ? "scanning" : last.outcome}
-                    </small>
-                  </span>
-                  {last.outcome === "complete" ? <Check /> : <CircleAlert />}
-                </button>
+                <div className="root-row" key={r.id}>
+                  <button
+                    data-location={r.id}
+                    data-single={r.single}
+                    title={r.path}
+                    className={root === r.id ? "active" : ""}
+                    onClick={() => setRoot(r.id)}
+                  >
+                    {r.single ? <Folder /> : <HardDrive />}
+                    <span>
+                      {name(r.path)}
+                      <small>
+                        {r.single ? "Single project" : "Root"} ·{" "}
+                        {progress?.root === r.id ? "scanning" : last.outcome}
+                      </small>
+                    </span>
+                    {last.outcome === "complete" ? <Check /> : <CircleAlert />}
+                  </button>
+                  {last.outcome !== "complete" && r.id !== root && (
+                    <button
+                      data-testid="retry-location"
+                      className="retry-location"
+                      disabled={busy}
+                      aria-label={"Retry " + r.path}
+                      title={"Retry " + r.path}
+                      onClick={() => void scan(r.id)}
+                    >
+                      <RefreshCw /> Retry
+                    </button>
+                  )}
+                </div>
               ))}
             </nav>
-            <button className="outline" disabled={busy} onClick={choose}>
+            <button
+              className="outline"
+              disabled={busy}
+              onClick={() => choose("add")}
+              title="Discover projects inside a folder"
+            >
               <FolderPlus />
               Add root
+            </button>
+            <button
+              className="outline"
+              data-testid="add-project"
+              disabled={busy}
+              onClick={() => choose("add_project")}
+              title="Catalog just this folder without Git or a README"
+            >
+              <Folder />
+              Add project
             </button>
             <section>
               <div className="bar">
@@ -1971,23 +2672,31 @@ function App() {
                 </select>
               </label>
               <div className="quiet">
-                <label>
-                  Activity
-                  <select
-                    data-testid="activity-filter"
-                    value={rating}
-                    onChange={(e) => showView(comparing ? "duplicates" : "",e.target.value)}
-                  >
-                    <option value="">All activity</option>
-                    {Object.entries(activityFilters).filter(([key])=> !comparing || key==="older").map(([key, label]) => (
-                      <option key={key} value={key}>
-                        {label} ({comparing ? duplicates.flatMap(g=>g.items).filter(r=>matches(r,key)).length : results.filter((row) => matches(row, key)).length})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <button className="age-setting" onClick={()=>setSettings(true)} title="Change the age threshold in Settings">
-                  <Settings /> Older after {months} {months===1?"month":"months"}
+                {!comparing && (
+                  <label>
+                    Activity
+                    <select
+                      data-testid="activity-filter"
+                      value={rating}
+                      onChange={(e) => showView("", e.target.value)}
+                    >
+                      <option value="">All activity</option>
+                      {Object.entries(activityFilters).map(([key, label]) => (
+                        <option key={key} value={key}>
+                          {label} (
+                          {results.filter((row) => matches(row, key)).length})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <button
+                  className="age-setting"
+                  onClick={() => setSettings(true)}
+                  title="Change the age threshold in Settings"
+                >
+                  <Settings /> Older after {months}{" "}
+                  {months === 1 ? "month" : "months"}
                 </button>
                 {results.some((r) => r.stale) && (
                   <small>Stale projects need a refresh before checking.</small>
@@ -1997,13 +2706,16 @@ function App() {
           </aside>
         )}
         <main>
-          {scope && (
-            <CleanupChoice
-              paths={scope.paths}
-              close={() => setScope(undefined)}
-              choose={(m) => {
-                setScope(undefined);
-                inspect(m, scope.ids);
+          {relink && (
+            <RelinkDialog
+              review={relink}
+              cancel={() => setRelink(undefined)}
+              confirm={(updated) => {
+                setRelink(undefined);
+                setRoot(updated.id);
+                reset();
+                refresh();
+                void scan(updated.id);
               }}
             />
           )}
@@ -2013,22 +2725,62 @@ function App() {
               {job}
             </div>
           )}
-          {plan && !busy && (
-            <Report
-              plan={plan}
-              close={() => setPlan(undefined)}
-              begin={() => {
-                setCleanup({
-                  ids: plan.projects.map((p) => p.id),
-                  mode: plan.mode,
-                });
-                setPlan(undefined);
-              }}
-            />
-          )}
           {cleanup && (
             <Cleanup
-              {...cleanup}
+              key={
+                cleanup.result.options?.operation_id ??
+                cleanup.result.snapshot.operation_id
+              }
+              result={cleanup.result}
+              checking={!!job || busy}
+              scopeChanged={
+                !!cleanup.queue &&
+                cleanup.result.snapshot.projects.some(
+                  (p) => batch[p.id] !== p.path || visible.get(p.id) !== p.path,
+                )
+              }
+              completed={(done) => {
+                if (!cleanup.queue || !done.size) return;
+                updateBatch((current) =>
+                  Object.fromEntries(
+                    Object.entries(current).filter(([key]) => !done.has(key)),
+                  ),
+                );
+                setPart(0);
+              }}
+              continuation={
+                following.length
+                  ? {
+                      count: following.length,
+                      disabled: batchLocked || includesSingle,
+                      review: () =>
+                        void inspect(
+                          "artifacts",
+                          following,
+                          undefined,
+                          remaining,
+                        ),
+                    }
+                  : undefined
+              }
+              retry={(prior) =>
+                void inspect(
+                  cleanup.result.snapshot.mode,
+                  cleanup.result.snapshot.projects.map((p) => p.id),
+                  prior,
+                  cleanup.queue,
+                )
+              }
+              switchMode={(mode) => {
+                setCleanup(undefined);
+                void inspect(
+                  mode,
+                  cleanup.result.snapshot.projects.map((p) => p.id),
+                  undefined,
+                  cleanup.queue,
+                );
+              }}
+              stale={cleanup.token !== epoch.current}
               close={() => setCleanup(undefined)}
               refresh={refresh}
             />
@@ -2046,10 +2798,16 @@ function App() {
               <span>
                 {active.root.path}
                 <small>
-                  {active.root.folders
-                    ? "Folder projects included"
-                    : "Git only"}{" "}
-                  · {active.root.nested ? "Nested enabled" : "Nested disabled"}{" "}
+                  {active.root.single
+                    ? "Single project · No nested discovery"
+                    : [
+                        active.root.folders
+                          ? "Folder projects included"
+                          : "Git only",
+                        active.root.nested
+                          ? "Nested enabled"
+                          : "Nested disabled",
+                      ].join(" · ")}{" "}
                   · {active.last.outcome} {active.last.message}
                 </small>
               </span>
@@ -2058,22 +2816,35 @@ function App() {
                   Retry
                 </button>
               )}
+              {active.root.single ? (
+                <button
+                  data-testid="relink-project"
+                  disabled={busy}
+                  onClick={() => chooseRelink(active.root.id)}
+                >
+                  Relink
+                </button>
+              ) : (
+                <button
+                  data-testid="root-options"
+                  disabled={busy}
+                  onClick={() => {
+                    setFolders(active.root.folders);
+                    setNested(active.root.nested);
+                    optionsDialog.current?.showModal();
+                  }}
+                >
+                  Root settings
+                </button>
+              )}
               <button
-                data-testid="root-options"
-                disabled={busy}
-                onClick={() => {
-                  setFolders(active.root.folders);
-                  setNested(active.root.nested);
-                  optionsDialog.current?.showModal();
-                }}
-              >
-                Root settings
-              </button>
-              <button
+                data-testid={
+                  active.root.single ? "forget-project" : "forget-root"
+                }
                 disabled={busy}
                 onClick={() => forgetDialog.current?.showModal()}
               >
-                Forget root
+                {active.root.single ? "Forget project" : "Forget root"}
               </button>
             </div>
           )}
@@ -2084,33 +2855,78 @@ function App() {
                 {ready ? "Add your first project folder" : "Opening library…"}
               </h1>
               <p>
-                Choose a folder to discover Git projects and search their
-                READMEs. Your files stay on this device.
+                Add a root to discover Git projects inside it, or add one
+                non-Git folder as a project. No README required.
               </p>
-              <button
-                className="primary"
-                onClick={choose}
-                disabled={!ready || busy}
-              >
-                <FolderPlus />
-                Add a root
-              </button>
+              <div className="add-locations">
+                <button
+                  className="primary"
+                  onClick={() => choose("add")}
+                  disabled={!ready || busy}
+                >
+                  <FolderPlus />
+                  Add a root
+                </button>
+                <button
+                  data-testid="add-project-empty"
+                  onClick={() => choose("add_project")}
+                  disabled={!ready || busy}
+                >
+                  <Folder />
+                  Add project
+                </button>
+              </div>
             </div>
           ) : (
             <div className="columns">
-              <section className="results">
+              <section className="results" ref={resultsRef}>
                 {" "}
                 {(comparing || browsingOlder) && (
                   <div className="library-title">
                     <div>
                       <h2>{comparing ? "Duplicates" : "Older projects"}</h2>
-                      <span>{comparing
-                        ? rows.length+" checkouts · "+comparisons.length+(comparisons.length===1?" origin":" origins")
-                        : rows.length+(rows.length===1?" project":" projects")+" · Oldest first"}</span>
+                      <span>
+                        {comparing
+                          ? rows.length +
+                            (rows.length === 1
+                              ? " checkout · "
+                              : " checkouts · ") +
+                            comparisons.length +
+                            (comparisons.length === 1 ? " origin" : " origins")
+                          : rows.length +
+                            (rows.length === 1 ? " project" : " projects") +
+                            (output.ranked
+                              ? " · Largest output first"
+                              : " · Oldest first")}
+                      </span>
                     </div>
-                    {comparing ? <button data-testid="older-only" aria-pressed={olderOnly} onClick={()=>showView("duplicates",olderOnly ? "" : "older")}><Clock3/>Older only</button>
-                      : <button onClick={()=>setSettings(true)} title="Change age threshold"><Clock3/>{months}+ {months===1?"month":"months"}</button>}
-                    <small>{comparing ? "Shared origins in these results. Contents may differ." : "Ordered by the latest file write or commit. Copies can change dates."}</small>
+                    {comparing ? (
+                      <button
+                        data-testid="older-only"
+                        aria-pressed={olderOnly}
+                        onClick={() =>
+                          showView("duplicates", olderOnly ? "" : "older")
+                        }
+                      >
+                        <Clock3 />
+                        Older only
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => setSettings(true)}
+                        title="Change age threshold"
+                      >
+                        <Clock3 />
+                        {months}+ {months === 1 ? "month" : "months"}
+                      </button>
+                    )}
+                    <small>
+                      {output.ranked
+                        ? "Apparent build folder sizes include protected files. No savings assumed."
+                        : comparing
+                          ? "Shared origins in these results. Contents may differ."
+                          : "Latest write or commit, oldest first. Folder dates are estimates."}
+                    </small>
                   </div>
                 )}
                 <div className="review selection">
@@ -2118,23 +2934,41 @@ function App() {
                     data-testid="select-all"
                     disabled={
                       locked ||
-                      !selectable.length ||
-                      selectable.every((r) => batch[r.candidate.id])
+                      !saved ||
+                      !bulk.length ||
+                      bulk.every((r) => batch[r.candidate.id])
                     }
                     onClick={() => {
                       setPart(0);
                       setBatch(
                         Object.fromEntries(
-                          selectable.map((r) => [
-                            r.candidate.id,
-                            r.candidate.path,
-                          ]),
+                          bulk.map((r) => [r.candidate.id, r.candidate.path]),
                         ),
                       );
                     }}
                   >
-                    Select all ({selectable.length})
+                    Select all ({bulk.length})
                   </button>
+                  {output.controls(rows, locked)}
+                  {!!dropped && (
+                    <button
+                      className="selection-change"
+                      data-testid="selection-change"
+                      aria-live="polite"
+                      onClick={() => setDropped(0)}
+                    >
+                      {dropped} {dropped === 1 ? "selection" : "selections"}{" "}
+                      removed · Changed, unavailable or outside results ×
+                    </button>
+                  )}
+                  {rechecking &&
+                    (paused ? (
+                      <button onClick={() => setPaused(false)}>
+                        Resume checks
+                      </button>
+                    ) : (
+                      <small>Rechecking previous results…</small>
+                    ))}
                   {ids.length > 0 ? (
                     <>
                       <span data-testid="selected-count">
@@ -2143,7 +2977,7 @@ function App() {
                       <button disabled={!!job} onClick={() => setBatch({})}>
                         Clear
                       </button>
-                      {ids.length > 32 && (
+                      {!includesSingle && ids.length > 32 && (
                         <select
                           aria-label="Cleanup review group"
                           value={group}
@@ -2160,21 +2994,20 @@ function App() {
                           )}
                         </select>
                       )}
-                      <button
-                        data-testid="batch-cleanup"
-                        disabled={locked || !subset.length}
-                        onClick={() =>
-                          review(
-                            subset,
-                            subset.map((key) => batch[key]),
-                          )
-                        }
-                      >
-                        Review cleanup…
-                      </button>
+                      {!includesSingle && (
+                        <button
+                          data-testid="batch-cleanup"
+                          disabled={batchLocked || !subset.length}
+                          onClick={() =>
+                            inspect("artifacts", subset, undefined, ids)
+                          }
+                        >
+                          Review cleanup…
+                        </button>
+                      )}
                       <button
                         data-testid="batch-archive"
-                        disabled={locked}
+                        disabled={batchLocked}
                         onClick={() =>
                           setQueue(
                             ids.map((key) => ({ id: key, path: batch[key] })),
@@ -2187,52 +3020,189 @@ function App() {
                     </>
                   ) : (
                     <small>
-                      {rows.length > selectable.length
-                        ? "Stale projects excluded"
-                        : "Select projects to review cleanup or archives"}
+                      {active?.root.single
+                        ? "Select this project to review an archive"
+                        : bulk.length < selectable.length
+                          ? "Keepers excluded from bulk selection"
+                          : rows.length > selectable.length
+                            ? "Stale projects excluded"
+                            : "Select projects to review cleanup or archives"}
                     </small>
                   )}
                 </div>
-                {(comparing || browsingOlder) && !rows.length ? (
+                {!locked &&
+                !results.length &&
+                active &&
+                !active.root.single &&
+                !text &&
+                !license &&
+                !finding &&
+                !rating ? (
                   <div className="library-empty">
-                    {comparing ? <Copy/> : <Clock3/>}
-                    <h3>{busy || background ? "Checking projects…" : olderOnly ? "No older copies found" : comparing ? "No shared origins found" : "No older projects found"}</h3>
-                    <p>{comparing ? "A group needs two checked projects with the same origin in these results." : "Only dated, dormant projects appear here."} {checkedCount < results.length && "Some projects are still unchecked."}</p>
-                    <button onClick={()=> olderOnly ? showView("duplicates") : showView("")}>{olderOnly ? "Show all copies" : "Back to grid"}</button>
+                    {active.last.outcome === "complete" ? (
+                      <>
+                        <Folder />
+                        <h3>
+                          {active.root.folders
+                            ? "No projects found"
+                            : "No Git projects found"}
+                        </h3>
+                        <p>
+                          Add a single non-Git folder here without changing how
+                          this root is scanned.
+                        </p>
+                        <button
+                          data-testid="add-from-root"
+                          onClick={() => choose("add_project", active.root.id)}
+                        >
+                          <FolderPlus /> Add project
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <CircleAlert />
+                        <h3>Scan incomplete</h3>
+                        <p>Check the location and choose Retry above.</p>
+                      </>
+                    )}
+                  </div>
+                ) : (comparing || browsingOlder) && !rows.length ? (
+                  <div className="library-empty">
+                    {comparing ? <Copy /> : <Clock3 />}
+                    <h3>
+                      {busy || background
+                        ? "Checking projects…"
+                        : olderOnly
+                          ? "No older copies found"
+                          : comparing
+                            ? "No shared origins found"
+                            : "No older projects found"}
+                    </h3>
+                    <p>
+                      {comparing
+                        ? "A group needs two checked projects with the same origin in these results."
+                        : results.length
+                          ? "Only dated projects beyond the age threshold appear here."
+                          : "No projects match the current search or location."}{" "}
+                      {checkedCount < results.length &&
+                        "Some projects are still unchecked."}
+                    </p>
+                    <button
+                      data-testid={browsingOlder ? "clear-age" : undefined}
+                      onClick={() =>
+                        olderOnly ? showView("duplicates") : showView("")
+                      }
+                    >
+                      {olderOnly
+                        ? "Show all copies"
+                        : browsingOlder
+                          ? "Clear age filter"
+                          : "Back to grid"}
+                    </button>
                   </div>
                 ) : comparing ? (
-                  <DuplicateList groups={comparisons} observed={observed} selected={id} batch={batch} locked={locked} checkbox={checkbox}
-                    onOpen={row=>{select(row.candidate.id);setInspector(true);}}
-                    onGroup={members=>{
-                      if(locked) return;
-                      const next={...batch};
-                      const remove=members.every(r=>batch[r.candidate.id]);
-                      for(const r of members) {
-                        if(remove) delete next[r.candidate.id];
-                        else if(visible.has(r.candidate.id)) next[r.candidate.id]=r.candidate.path;
+                  <DuplicateList
+                    groups={comparisons}
+                    outputLabel={output.label}
+                    keeperIds={keeperIds}
+                    canDesignate={canDesignate}
+                    onChoose={chooseKeeper}
+                    observed={observed}
+                    selected={id}
+                    batch={batch}
+                    locked={locked || !saved}
+                    checkbox={checkbox}
+                    onOpen={(row) => {
+                      select(row.candidate.id);
+                      setInspector(true);
+                    }}
+                    onGroup={(members) => {
+                      if (locked) return;
+                      const next = { ...batch };
+                      const remove = members.every(
+                        (r) => batch[r.candidate.id],
+                      );
+                      for (const r of members) {
+                        if (remove) delete next[r.candidate.id];
+                        else if (visible.has(r.candidate.id))
+                          next[r.candidate.id] = r.candidate.path;
                       }
-                      setBatch(next); setPart(0);
-                    }}/>
+                      setBatch(next);
+                      setPart(0);
+                    }}
+                  />
                 ) : browsingOlder ? (
-                  <div className="age-list" key={queryKey}>
-                    {rows.map(row=>{
-                      const key=row.candidate.id;
-                      const item=observed[key];
-                      const a=item.activity;
-                      const latest=lastSignal(a);
-                      const copies=groups.get(item.git.origin ?? "");
-                      return <div className="age-row" key={key}>
-                        {checkbox(row)}
-                        <button className="card" data-checkout={key} aria-pressed={id===key} onClick={()=>{select(key);setInspector(true);}} title={row.candidate.path}>
-                          <span className="age-name"><strong>{name(row.candidate.path)}</strong>
-                          {item.protected && <ShieldCheck aria-label="Protected"/>}
-                          {localWork(item) && <em>{matches(row,"changes")?"Changes":"Local work"}</em>}</span>
-                          <span className="age-date">{date(latest)}</span>
-                          <span className="age-path">{row.candidate.path}</span>
-                          <span className="age-source">{latest===a.last_write?"File write":"Commit"}</span>
-                        </button>
-                        {copies && <button className="age-compare" title="Compare all matching checkouts" onClick={()=>{showView(item.git.origin!);select(key);}}><Copy/>{copies.length} copies</button>}
-                      </div>;
+                  <div className="age-list">
+                    {rows.map((row) => {
+                      const key = row.candidate.id;
+                      const item = observed[key];
+                      const a = item.activity;
+                      const latest = ageSignal(a);
+                      const copies = groups.get(item.git.origin ?? "");
+                      return (
+                        <div className="age-row" data-folder-id={key} key={key}>
+                          {checkbox(row)}
+                          <button
+                            className="card"
+                            data-checkout={key}
+                            aria-pressed={id === key}
+                            onClick={() => {
+                              select(key);
+                              setInspector(true);
+                            }}
+                            title={row.candidate.path}
+                          >
+                            <span className="age-name">
+                              <strong>{name(row.candidate.path)}</strong>
+                              {keeperIds.has(key) && (
+                                <span className="keeper-tag">Keeper</span>
+                              )}
+                              {item.protected && (
+                                <ShieldCheck aria-label="Protected" />
+                              )}
+                              {localWork(item) && (
+                                <em>
+                                  {matches(row, "changes")
+                                    ? "Changes"
+                                    : item.git.stashes
+                                      ? "Stash"
+                                      : item.git.local_commits
+                                        ? "Local commits"
+                                        : "No upstream"}
+                                </em>
+                              )}
+                            </span>
+                            <span className="age-date">
+                              {output.label(key) ?? activityAge(a)}
+                            </span>
+                            <span className="age-path">
+                              {row.candidate.path}
+                            </span>
+                            <span className="age-source">
+                              {!lastSignal(a)
+                                ? "Folder estimate"
+                                : latest === a.last_write
+                                  ? "Write"
+                                  : "Commit"}{" "}
+                              · {date(latest)}
+                            </span>
+                          </button>
+                          {copies && (
+                            <button
+                              className="age-compare"
+                              data-testid="older-compare"
+                              title="Compare all matching checkouts"
+                              onClick={() => {
+                                showView(item.git.origin!);
+                                select(key);
+                              }}
+                            >
+                              <Copy />
+                              {copies.length} copies
+                            </button>
+                          )}
+                        </div>
+                      );
                     })}
                   </div>
                 ) : notice ? (
@@ -2256,7 +3226,11 @@ function App() {
                     {rows.map((row) => {
                       const item = observed[row.candidate.id];
                       return (
-                        <div className="compare-row" key={item.id}>
+                        <div
+                          className="compare-row"
+                          data-folder-id={item.id}
+                          key={item.id}
+                        >
                           {checkbox(row)}
                           <button
                             data-testid="compare-copy"
@@ -2266,8 +3240,16 @@ function App() {
                               setInspector(true);
                             }}
                           >
-                            <strong>{name(row.candidate.path)}</strong>
-                            <code>{row.candidate.path}</code>
+                            <strong>
+                              <bdi>{name(row.candidate.path)}</bdi>{" "}
+                              {keeperIds.has(item.id) && (
+                                <span className="keeper-tag">Keeper</span>
+                              )}
+                            </strong>
+                            {output.label(item.id)}
+                            <code>
+                              <bdi>{row.candidate.path}</bdi>
+                            </code>
                             <span>
                               Last write · {date(item.activity.last_write)}
                             </span>
@@ -2299,7 +3281,11 @@ function App() {
                 ) : (
                   <div className={"list size" + size}>
                     {rows.map((row) => (
-                      <div className="choice" key={row.candidate.id}>
+                      <div
+                        className="choice"
+                        data-folder-id={row.candidate.id}
+                        key={row.candidate.id}
+                      >
                         {checkbox(row)}
                         <button
                           className="card"
@@ -2311,8 +3297,9 @@ function App() {
                           onDoubleClick={() => setInspector(true)}
                         >
                           <ProjectTile project={row} />
-                          {groups.has(observed[row.candidate.id]?.git.origin ?? "") && (
-                            <span className="copy-count" title="Checkouts with this origin"><Copy/>{groups.get(observed[row.candidate.id]?.git.origin ?? "")?.length}</span>
+                          {output.label(row.candidate.id)}
+                          {keeperIds.has(row.candidate.id) && (
+                            <span className="keeper-tag">Keeper</span>
                           )}
                           <strong>{name(row.candidate.path)}</strong>
                           <span className="meta">
@@ -2332,7 +3319,10 @@ function App() {
                               {reports[row.candidate.id].rating} ·{" "}
                               {lastSignal(reports[row.candidate.id])
                                 ? date(lastSignal(reports[row.candidate.id]))
-                                : "No dated signal"}
+                                : ageSignal(reports[row.candidate.id])
+                                  ? "Folder estimate · " +
+                                    date(ageSignal(reports[row.candidate.id]))
+                                  : "No dated signal"}
                               {matches(row, "changes") && " · Local changes?"}
                             </span>
                           )}
@@ -2342,6 +3332,29 @@ function App() {
                             </span>
                           )}
                         </button>
+                        {groups.has(
+                          observed[row.candidate.id]?.git.origin ?? "",
+                        ) && (
+                          <button
+                            className="copy-count"
+                            data-testid="compare-badge"
+                            title="Compare checkouts with this origin"
+                            aria-label={
+                              "Compare copies of " + name(row.candidate.path)
+                            }
+                            onClick={() => {
+                              showView(observed[row.candidate.id].git.origin!);
+                              select(row.candidate.id);
+                            }}
+                          >
+                            <Copy />
+                            {
+                              groups.get(
+                                observed[row.candidate.id].git.origin ?? "",
+                              )?.length
+                            }
+                          </button>
+                        )}
                       </div>
                     ))}
                     {!rows.length && (
@@ -2405,9 +3418,7 @@ function App() {
                                 : "notice-" + n.key
                             }
                             onClick={() => {
-                              setRating("");
-                              setFinding(finding === n.key ? "" : n.key);
-                              setBatch({});
+                              showView(finding === n.key ? "" : n.key);
                               setInspector(true);
                             }}
                           >
@@ -2441,7 +3452,7 @@ function App() {
                     )}
                   </section>
                   {p ? (
-                    <article ref={inspectorRef}>
+                    <article data-folder-id={id} ref={inspectorRef}>
                       <div className="bar">
                         <b>{kind(p)}</b>
                         <button
@@ -2456,19 +3467,36 @@ function App() {
                       </div>
                       <h1>{p.title || name(p.candidate.path)}</h1>
                       <code>{p.candidate.path}</code>
+                      {canDesignate(p) && (
+                        <div className="keeper-action">
+                          <KeeperButton
+                            row={p}
+                            active={keeperIds.has(id)}
+                            onChoose={chooseKeeper}
+                            disabled={locked || !saved}
+                          />
+                          {keeperIds.has(id)
+                            ? "Protected from checkout removal"
+                            : preferred
+                              ? "A keeper is already designated"
+                              : "Choose a keeper for this origin"}
+                        </div>
+                      )}
                       <div className="review-actions">
-                        <button
-                          disabled={
-                            busy ||
-                            !!job ||
-                            p.stale ||
-                            !!observed[id]?.protected
-                          }
-                          data-testid="review-cleanup"
-                          onClick={() => review([id], [p.candidate.path])}
-                        >
-                          Review cleanup…
-                        </button>
+                        {!individual(p) && (
+                          <button
+                            disabled={
+                              busy ||
+                              !!job ||
+                              p.stale ||
+                              !!observed[id]?.protected
+                            }
+                            data-testid="review-cleanup"
+                            onClick={() => inspect("artifacts", [id])}
+                          >
+                            Review cleanup…
+                          </button>
+                        )}
                         <button
                           className="archive-start"
                           data-testid="archive-start"
@@ -2479,7 +3507,7 @@ function App() {
                           Archive…
                         </button>
                       </div>
-                      {canCompare && (
+                      {canCompare && !keeperIds.has(id) && !!saved && (
                         <button
                           className="review-removal"
                           data-testid="removal-start"
@@ -2491,7 +3519,9 @@ function App() {
                           Review checkout removal…
                         </button>
                       )}
-                      {observed[id] && <GitEvidence item={observed[id]} />}
+                      {!p.stale && fresh[id] && (
+                        <GitEvidence item={fresh[id]} />
+                      )}
                       <div className="activity">
                         <b>Activity</b>
                         <span>
@@ -2500,9 +3530,9 @@ function App() {
                             : "Choose 1–120 months"}
                         </span>
                       </div>
-                      {reports[id] && !busy && (
+                      {!p.stale && fresh[id] && !busy && (
                         <Evidence
-                          report={reports[id]}
+                          report={fresh[id].activity}
                           folder={p.candidate.kind === "folder"}
                         />
                       )}
@@ -2524,7 +3554,7 @@ function App() {
                           {new Date(p.checked * 1000).toLocaleString()}{" "}
                           {p.stale && <em>Stale</em>}
                         </dd>
-                        <dt>Roots</dt>
+                        <dt>Locations</dt>
                         <dd>
                           {roots
                             .filter((s) => p.roots.includes(s.root.id))
@@ -2574,6 +3604,23 @@ function App() {
           )}
         </main>
       </div>
+      {choice && (
+        <KeeperDialog
+          choice={choice}
+          close={() => setChoice(undefined)}
+          changed={() => {
+            if (!choice.clear && batch[choice.id]) {
+              const next = { ...batch };
+              delete next[choice.id];
+              updateBatch(next);
+              setDropped((n) => n + 1);
+            }
+            setChoice(undefined);
+            setSaved(undefined);
+            reloadKeepers((n) => n + 1);
+          }}
+        />
+      )}
       {removal && (
         <Removal
           {...removal}
@@ -2586,7 +3633,11 @@ function App() {
           value={preferences}
           close={() => setSettings(false)}
           save={(next) => {
-            if (next.months !== months) invalidate();
+            if (next.months !== months) {
+              invalidate();
+              setChecks({ fresh: {}, previous: {} });
+              setBatch({});
+            }
             setPreferences(next);
             setSettings(false);
           }}
@@ -2605,7 +3656,7 @@ function App() {
             Settings
           </button>
           {rows.length} {rows.length === 1 ? "project" : "projects"} ·{" "}
-          {roots.length} {roots.length === 1 ? "root" : "roots"}
+          {roots.length} {roots.length === 1 ? "location" : "locations"}
         </span>
         <span>
           <ShieldCheck /> Local catalog
@@ -2626,11 +3677,7 @@ function App() {
                 </>
               ) : (
                 <>
-                  <button
-                    disabled={!roots.length}
-
-                    onClick={() => scan(root)}
-                  >
+                  <button disabled={!roots.length} onClick={() => scan(root)}>
                     <RefreshCw />
                     Refresh
                   </button>
@@ -2647,6 +3694,9 @@ function App() {
           )}
         </div>
       </footer>
+      {cleanupHistory && (
+        <CleanupHistory close={() => setCleanupHistory(false)} />
+      )}
       {queue && (
         <ArchiveQueue
           items={queue}
@@ -2669,7 +3719,8 @@ function App() {
             checked={folders}
             onChange={(e) => setFolders(e.target.checked)}
           />
-          Include standalone README folders
+          Include standalone folder projects (README, manifests, Eclipse or
+          Python markers)
         </label>
         <label>
           <input
@@ -2692,16 +3743,20 @@ function App() {
         </div>
       </dialog>
       <dialog ref={forgetDialog}>
-        <h2>Forget this root?</h2>
+        <h2>
+          {active?.root.single ? "Forget this project?" : "Forget this root?"}
+        </h2>
         <code>{active?.root.path}</code>
         <p>
-          Projects exclusive to this root will disappear from the catalog. All
-          files remain in place.
+          {active?.root.single
+            ? "The project stays in the catalog if another root includes it."
+            : "Projects exclusive to this root will disappear from the catalog."}{" "}
+          All files remain in place.
         </p>
         <div className="bar">
           <button onClick={() => forgetDialog.current?.close()}>Cancel</button>
           <button className="primary" onClick={forget}>
-            Forget root
+            {active?.root.single ? "Forget project" : "Forget root"}
           </button>
         </div>
       </dialog>

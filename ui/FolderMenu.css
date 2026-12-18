@@ -1,0 +1,40 @@
+.folder-menu {
+  position: fixed;
+  z-index: 100;
+  width: min(250px, calc(100vw - 12px));
+  max-height: calc(100vh - 12px);
+  overflow: auto;
+  padding: 5px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  box-shadow: 0 10px 30px #0006;
+}
+.folder-menu-path {
+  padding: 5px 9px 9px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  font-size: 12px;
+}
+.folder-menu button {
+  justify-content: flex-start;
+  width: 100%;
+  padding: 8px 9px;
+  gap: 10px;
+  background: transparent;
+  border: 0;
+}
+.folder-menu button:focus-visible,
+.folder-menu button:hover:enabled {
+  background: var(--soft);
+  color: var(--accent);
+}
+.folder-menu [role="alert"] {
+  padding: 8px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}

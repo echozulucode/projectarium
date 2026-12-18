@@ -247,3 +247,59 @@ fn artifact_junction_blocks_without_following() {
     assert_eq!(item(&report, "node_modules/link").decision, "blocked");
     assert!(!report.items.iter().any(|i| i.path.contains("invisible")));
 }
+
+#[test]
+fn large_dependency_tree_keeps_totals_and_protection() {
+    let f = Fixture::new();
+    f.add("package.json", "{}");
+    f.add(".gitignore", "node_modules/\n");
+    for n in 0..5001 {
+        f.add(&format!("node_modules/demo/{n}.js"), "1234");
+    }
+    let view = f.run(PreviewMode::Artifacts);
+    assert!(view.blockers.is_empty(), "{:?}", view.blockers);
+    assert_eq!(item(&view, "node_modules").bytes, Some(20004));
+    assert_eq!(view.items.len(), 1);
+    f.add("node_modules/demo/.env", "private");
+    let blocked = f.run(PreviewMode::Artifacts);
+    assert_eq!(item(&blocked, "node_modules").decision, "blocked");
+}
+
+#[cfg(windows)]
+#[test]
+fn only_links_contained_in_target_can_reach_cargo_verification() {
+    let f = Fixture::new();
+    f.add("Cargo.toml", "[package]");
+    f.add(".gitignore", "target/\n");
+    f.add("target/debug/deps/output.exe", "fixture");
+    let file = f.c.path.join("target/debug/deps/output.exe");
+    fs::hard_link(&file, f.c.path.join("target/debug/output.exe")).unwrap();
+    let local = f.run(PreviewMode::Artifacts);
+    assert_eq!(item(&local, "target").decision, "review");
+    fs::hard_link(&file, f._temp.path().join("external.exe")).unwrap();
+    let shared = f.run(PreviewMode::Artifacts);
+    assert_eq!(item(&shared, "target").decision, "blocked");
+}
+
+#[test]
+fn size_check_counts_nested_outputs_once_and_rejects_partial_results() {
+    let f = Fixture::new();
+    let measure = || preview::output_bytes(&f.c, &|| false);
+    f.add("src/input", "not build output");
+    assert_eq!(measure().unwrap(), 0);
+    f.add("pkg/package.json", "{}");
+    f.add("pkg/node_modules/sub/package.json", "{}");
+    f.add("pkg/node_modules/sub/node_modules/code", "abc");
+    f.add("Cargo.toml", "");
+    f.add("target/debug/file", "1234");
+    assert_eq!(measure().unwrap(), 9);
+    let count = std::cell::Cell::new(0);
+    assert!(preview::output_bytes(&f.c, &|| {
+        count.set(count.get() + 1);
+        count.get() > 4
+    })
+    .unwrap_err()
+    .contains("canceled"));
+    f.add("target/other/.git/config", "");
+    assert!(measure().is_err());
+}

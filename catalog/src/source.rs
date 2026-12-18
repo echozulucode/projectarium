@@ -305,7 +305,7 @@ fn historical_attributes(root: &Path, objects: &str, tick: &dyn Fn() -> Res<()>)
 
 fn evidence(root: &Path, files: &[Member], tick: &dyn Fn() -> Res<()>) -> Res<String> {
     let entries: HashMap<_, _> = files.iter().map(|f| (f.path.as_str(), f)).collect();
-    for name in [".git/config", ".git/HEAD", ".git/index"] {
+    for name in [".git/config", ".git/HEAD"] {
         if entries.get(name).is_none_or(|m| m.directory) {
             return Err("Missing Git metadata".into());
         }
@@ -338,15 +338,46 @@ fn evidence(root: &Path, files: &[Member], tick: &dyn Fn() -> Res<()>) -> Res<St
     {
         return Err("Not an ordinary complete Git checkout".into());
     }
-    let head = run(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
     let refs = run(&["for-each-ref", "--format=%(objectname) %(refname)"])?;
-    historical_attributes(
-        root,
-        &run(&["rev-list", "--objects", "--all", "HEAD", "--"])?,
-        tick,
-    )?;
+    let unborn = refs.is_empty() && policy::initial(root);
+    let (head, tree, expected_notices) = if unborn {
+        let head = run(&["symbolic-ref", "--quiet", "HEAD"])?;
+        let branch = head
+            .strip_prefix("refs/heads/")
+            .and_then(|s| s.strip_suffix('\n'))
+            .ok_or("Invalid initial branch")?;
+        if entries[".git/HEAD"].sha256 != format!("{:x}", Sha256::digest(format!("ref: {head}"))) {
+            return Err("Initial Git branch changed".into());
+        }
+        let notices = format!(
+            "notice: HEAD points to an unborn branch ({branch})\nnotice: No default references\n"
+        );
+        (head, String::new(), notices)
+    } else {
+        if entries.get(".git/index").is_none_or(|m| m.directory) {
+            return Err("Invalid Git index".into());
+        }
+        let head = run(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
+        historical_attributes(
+            root,
+            &run(&["rev-list", "--objects", "--all", "HEAD", "--"])?,
+            tick,
+        )?;
+        (head, run(&["ls-tree", "-rz", "HEAD", "--"])?, String::new())
+    };
     let index = run(&["ls-files", "--stage", "-z"])?;
-    let tree = run(&["ls-tree", "-rz", "HEAD", "--"])?;
+    if unborn && !index.is_empty() {
+        let mut staged = String::new();
+        for row in index.split_terminator('\0') {
+            let (header, path) = row.split_once('\t').ok_or("Malformed index")?;
+            let oid = header.split(' ').nth(1).ok_or("Missing staged object")?;
+            if path.contains(['\n', '\r']) {
+                return Err("Invalid staged name".into());
+            }
+            staged.push_str(&format!("{oid} {path}\n"));
+        }
+        historical_attributes(root, &staged, tick)?;
+    }
     let flags = run(&["ls-files", "-v", "-z"])?;
     if flags.split_terminator('\0').any(|r| !r.starts_with("H ")) {
         return Err("Unmerged, sparse or hidden index entries".into());
@@ -382,9 +413,15 @@ fn evidence(root: &Path, files: &[Member], tick: &dyn Fn() -> Res<()>) -> Res<St
         }
     }
     hash.update(others.as_bytes());
-    if !run(&["fsck", "--full", "--no-dangling", "--no-progress"])?
-        .trim()
-        .is_empty()
+    tick()?;
+    let fsck = discovery::plumbing(
+        root,
+        &["fsck", "--full", "--no-dangling", "--no-progress"],
+        None,
+    )?;
+    if !fsck.status.success()
+        || !fsck.stdout.is_empty()
+        || fsck.stderr != expected_notices.as_bytes()
     {
         return Err("Incomplete Git object graph".into());
     }
@@ -538,6 +575,22 @@ mod tests {
         fs::remove_file(t.path().join("outside")).unwrap();
         checkout(&dir.join("nested"));
         assert!(inspect(&dir, false, &|| Ok(())).is_err());
+    }
+
+    #[test]
+    fn unborn_checkout_rejects_non_branch_head_and_unreachable_blob() {
+        let t = tempfile::tempdir_in(model::fixture_base()).unwrap();
+        let root = t.path().join("new");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let head = root.join(".git/HEAD");
+        fs::write(&head, "ref: refs/tags/new\n").unwrap();
+        assert!(inspect(&root, true, &|| Ok(())).is_err());
+        fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        fs::write(root.join("new.txt"), "untracked").unwrap();
+        git(&root, &["hash-object", "-w", "--", "new.txt"]);
+        assert!(!root.join(".git/index").exists());
+        assert!(inspect(&root, true, &|| Ok(())).is_err());
     }
 
     #[test]

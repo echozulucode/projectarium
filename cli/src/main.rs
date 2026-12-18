@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 
 const HELP: &str = "projectarium commands (JSON output)
   add PATH [--folders] [--nested]    configure or update a root
+  add-project PATH                   include one non-Git folder without discovering children
   roots                              show root IDs and scan status
   scan [--force] [ROOT_ID]           update the catalog
   search [TEXT] [--root ID] [--license VALUE] [--since UNIX] [--until UNIX]
@@ -38,9 +39,8 @@ fn run(mut args: VecDeque<String>) -> Res<String> {
         "observations" | "archive-summary" | "archives" | "verify-archive" => {
             Catalog::open_existing()?
         }
-        "roots" | "detail" | "assess" | "preview" | "forget" | "add" | "scan" | "search" => {
-            Catalog::open()?
-        }
+        "roots" | "detail" | "assess" | "preview" | "forget" | "add" | "add-project" | "scan"
+        | "search" => Catalog::open()?,
         _ => return Err(HELP.into()),
     };
     let usage = || HELP.to_string();
@@ -92,6 +92,9 @@ fn run(mut args: VecDeque<String>) -> Res<String> {
             json(cat.preview(args.into(), mode)?)
         }
         "forget" if args.len() == 1 => json(cat.forget(&args[0])?),
+        "add-project" if args.len() == 1 && !args[0].starts_with("--") => {
+            json(cat.add_project(args[0].clone().into())?)
+        }
         "add" => {
             let path = args.pop_front().ok_or_else(usage)?;
             if path.starts_with("--") || args.iter().any(|a| a != "--folders" && a != "--nested") {

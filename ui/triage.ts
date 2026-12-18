@@ -4,9 +4,31 @@ export function lastSignal(a: Assessment | undefined): number | null {
   return Math.max(a?.last_write ?? 0, a?.last_commit ?? 0) || null;
 }
 
+export function ageSignal(a: Assessment | undefined): number | null {
+  const date = lastSignal(a);
+  if (date !== null) return date;
+  // The backend supplies a folder estimate only after a complete path check.
+  // Never treat it as a source write or let it override a real signal.
+  if (
+    !a ||
+    a.recent_paths !== 0 ||
+    a.rating === "unknown" ||
+    a.confidence === "unknown"
+  )
+    return null;
+  return a.folder_modified ?? null;
+}
+
 export function isOlder(a: Assessment | undefined): boolean {
-  const latest = lastSignal(a);
-  return a?.rating === "dormant" && latest !== null && latest < a.since;
+  if (
+    !a ||
+    a.recent_paths !== 0 ||
+    a.confidence === "unknown" ||
+    (a.rating !== "dormant" && a.rating !== "review")
+  )
+    return false;
+  const latest = ageSignal(a);
+  return latest !== null && latest < a.since;
 }
 
 type Group = { key: string; items: Project[]; total: number };
@@ -38,7 +60,8 @@ export function duplicateGroups(
       observation?.id !== id ||
       observation.activity.id !== id ||
       observation.git.remote !== "origin"
-    ) continue;
+    )
+      continue;
     const key = observation.git.origin;
     // Only the opaque HMAC returned by discovery can be used as a group key.
     if (!key || !/^[0-9a-f]{64}$/.test(key)) continue;
@@ -59,8 +82,8 @@ export function duplicateGroups(
     const right = observed[b.candidate.id];
     const tier = priority(left) - priority(right);
     if (tier) return tier;
-    const first = lastSignal(left.activity) ?? Infinity;
-    const second = lastSignal(right.activity) ?? Infinity;
+    const first = ageSignal(left.activity) ?? Infinity;
+    const second = ageSignal(right.activity) ?? Infinity;
     if (first !== second) return first - second;
     return (
       compareText(a.candidate.path, b.candidate.path) ||

@@ -341,7 +341,6 @@ async function desktop() {
       "two selected",
     );
     await press("batch-cleanup");
-    await press("preview-artifacts");
     await until(
       "document.querySelectorAll('[data-testid=preview-report] .inspection').length===2",
       "two cleanup inspections",

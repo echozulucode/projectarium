@@ -1,10 +1,10 @@
-//! Handle-bound renames. Ordinary cleanup moves individual files only.
+//! Handle-bound renames for files and separately verified artifact directories.
 //! Checkout quarantine and return use a separate reviewed directory operation.
 //! Never follow links, overwrite, copy or delete as a fallback.
 use model::Res;
 use std::path::Path;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Stamp {
     pub(super) bytes: u64,
     #[cfg(windows)]
@@ -66,6 +66,28 @@ impl Pinned {
     }
 }
 
+impl Pinned {
+    pub(super) fn delete(self) -> Res<u64> {
+        #[cfg(windows)]
+        {
+            self.source.delete()
+        }
+        #[cfg(not(windows))]
+        {
+            Err("Requires Windows NTFS".into())
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn deletion_handle(path: &Path, directory: bool, links: u32) -> Res<std::fs::File> {
+    nt::deletion_handle(path, directory, links)
+}
+#[cfg(windows)]
+pub(super) fn dispose(file: std::fs::File) -> Res<u64> {
+    nt::dispose(file)
+}
+
 #[cfg(windows)]
 mod nt {
     use super::*;
@@ -85,7 +107,7 @@ mod nt {
         Win32::System::IO::IO_STATUS_BLOCK,
     };
     type Id = (u64, [u8; 16]);
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub(super) struct Details {
         id: Id,
         parents: Vec<Id>,
@@ -121,6 +143,52 @@ mod nt {
             })?;
             value
         }};
+    }
+
+    // The caller holds the ancestor chain. Deny writers and renames until
+    // disposition is set on the exact handle whose contents were checked.
+    pub(super) fn deletion_handle(path: &Path, directory: bool, links: u32) -> Res<File> {
+        let access = DELETE
+            | if directory {
+                FILE_LIST_DIRECTORY
+            } else {
+                FILE_GENERIC_READ
+            };
+        let f = open_checked(path, directory, access, FILE_SHARE_READ)?;
+        let status = info!(f, FileStandardInfo, FILE_STANDARD_INFO);
+        if !directory && (links == 0 || status.NumberOfLinks != links) {
+            return Err("Shared output cannot be permanently deleted".into());
+        }
+        if directory {
+            directory_streams(&f)?;
+        } else {
+            streams(&f)?;
+        }
+        Ok(f)
+    }
+
+    pub(super) fn dispose(file: File) -> Res<u64> {
+        let status = info!(file, FileStandardInfo, FILE_STANDARD_INFO);
+        // Count only file data allocation on the final link. Directory
+        // overhead, resident data and concurrent drive traffic can differ.
+        let allocation = if !status.Directory && status.NumberOfLinks == 1 {
+            u64::try_from(status.AllocationSize).map_err(|_| "Unknown allocation")?
+        } else {
+            0
+        };
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: live handle and matching Windows SDK type and length.
+        // Windows refuses disposition of a nonempty directory.
+        check(unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                ptr::from_ref(&disposition).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        })
+        .map_err(|e| format!("Cannot delete verified output: {e}"))?;
+        Ok(allocation)
     }
 
     fn id(f: &File) -> Res<Id> {
@@ -329,18 +397,31 @@ mod nt {
         }
         let path = root.join(relative);
         let _chain = Chain::build(path.parent().ok_or("No parent")?, false, true)?;
-        let f = open(&path, false, false, true)?;
+        let (file, links) = checked_member(&path, false)?;
+        if links != 1 {
+            return Err("Shared archive file".into());
+        }
+        Ok(file)
+    }
+
+    // Caller holds the ancestor chain (including the artifact boundary).
+    pub(super) fn checked_member(path: &Path, directory: bool) -> Res<(File, u32)> {
+        let f = open(path, directory, false, true)?;
         let status = info!(f, FileStandardInfo, FILE_STANDARD_INFO);
         let basic = info!(f, FileBasicInfo, FILE_BASIC_INFO);
-        if status.NumberOfLinks != 1
+        if (!directory && status.NumberOfLinks == 0)
             || basic.FileAttributes
                 & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_COMPRESSED)
                 != 0
         {
             return Err("Shared or unsupported archive file".into());
         }
-        streams(&f)?;
-        Ok(f)
+        if directory {
+            directory_streams(&f)?;
+        } else {
+            streams(&f)?;
+        }
+        Ok((f, status.NumberOfLinks))
     }
 
     pub(super) fn archive_directory(path: &Path) -> Res<Chain> {
@@ -428,6 +509,11 @@ mod nt {
                 return Err("File changed while pinned".into());
             }
             Ok(now)
+        }
+
+        pub(super) fn delete(self) -> Res<u64> {
+            self.snapshot()?;
+            dispose(self.file)
         }
 
         pub(super) fn rename(self, destination: &Path) -> Res<()> {
@@ -577,6 +663,10 @@ mod nt {
     }
 }
 
+#[cfg(windows)]
+pub(super) fn checked_member(path: &Path, directory: bool) -> Res<(std::fs::File, u32)> {
+    nt::checked_member(path, directory)
+}
 #[cfg(windows)]
 pub(super) fn read_file(root: &Path, relative: &str) -> Res<std::fs::File> {
     nt::read_file(root, relative)

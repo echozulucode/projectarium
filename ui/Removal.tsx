@@ -21,6 +21,7 @@ type Receipt = Scope & {
   state: "quarantined" | "restored" | "pending" | "unavailable";
 };
 type Props = {
+  preferred?: string;
   source?: Checkout;
   keepers: Checkout[];
   close: () => void;
@@ -82,9 +83,9 @@ function Result({ item }: { item: Receipt }) {
   );
 }
 
-export function Removal({ source, keepers, close, refresh }: Props) {
+export function Removal({ source, keepers, close, refresh, preferred }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [keeper, setKeeper] = useState("");
+  const [keeper, setKeeper] = useState(preferred ?? "");
   const [plan, setPlan] = useState<Plan>();
   const [confirmation, setConfirmation] = useState("");
   const [expired, setExpired] = useState(false);
@@ -93,6 +94,7 @@ export function Removal({ source, keepers, close, refresh }: Props) {
   const [receipt, setReceipt] = useState<Receipt>();
   const [stage, setStage] = useState(source ? "" : "Reading checkout history…");
   const [error, setError] = useState("");
+  const [openError, setOpenError] = useState("");
   const selected = keepers.find((k) => k.id === keeper && k.id !== source?.id);
 
   useEffect(() => {
@@ -199,6 +201,22 @@ export function Removal({ source, keepers, close, refresh }: Props) {
         </button>
       </div>
       {error && <p role="alert">{error}</p>}
+      {source && error && !plan && !stage && (
+        <div>
+          <button
+            data-testid="inspect-original"
+            onClick={() => {
+              setOpenError("");
+              invoke("open_folder", { id: source.id }).catch((e) =>
+                setOpenError(String(e)),
+              );
+            }}
+          >
+            Open original folder
+          </button>
+          {openError && <p role="alert">{openError}</p>}
+        </div>
+      )}
       {stage ? (
         <div className="job" role="status">
           <progress />
@@ -281,10 +299,12 @@ export function Removal({ source, keepers, close, refresh }: Props) {
         </>
       ) : source ? (
         <>
-          <p>
-            First use Archive… to create a verified full ZIP of this checkout.
-            Include all files. If the project has changed, create a fresh ZIP.
-          </p>
+          {!error && (
+            <p>
+              Moving a checkout requires a verified full ZIP with all files.
+              Checking the two copies leaves both in place.
+            </p>
+          )}
           <dl>
             <dt>Move from</dt>
             <dd>
@@ -294,12 +314,13 @@ export function Removal({ source, keepers, close, refresh }: Props) {
             </dd>
           </dl>
           <label>
-            Checkout to keep
+            {preferred ? "Designated keeper" : "Checkout to keep"}
             <select
               data-testid="removal-keeper"
               value={keeper}
               onChange={(e) => {
                 setError("");
+                setOpenError("");
                 setKeeper(e.target.value);
               }}
             >

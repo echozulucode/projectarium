@@ -4,6 +4,71 @@ use catalog::{ArchivePlan, ArchiveReceipt, Catalog};
 use model::*;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
+mod space;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+#[derive(Default)]
+struct SizeCheck(Arc<AtomicU64>);
+
+#[tauri::command]
+fn begin_sizes(state: State<'_, SizeCheck>) -> u64 {
+    state.0.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+#[tauri::command]
+fn cancel_sizes(state: State<'_, SizeCheck>, run: u64) {
+    let _ = state
+        .0
+        .compare_exchange(run, run.wrapping_add(1), Ordering::SeqCst, Ordering::SeqCst);
+}
+
+#[tauri::command]
+async fn output_bytes(
+    cat: State<'_, Catalog>,
+    state: State<'_, SizeCheck>,
+    run: u64,
+    id: CheckoutId,
+) -> Res<u64> {
+    let cat = cat.inner().clone();
+    let current = state.0.clone();
+    blocking(move || {
+        let canceled = || current.load(Ordering::SeqCst) != run;
+        if canceled() {
+            return Err("Size check canceled".into());
+        }
+        cat.output_bytes(&id, canceled)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn space_sample(cat: State<'_, Catalog>) -> Res<Option<space::SpaceSample>> {
+    let cat = cat.inner().clone();
+    blocking(move || Ok(space::sample(cat.home_path()))).await
+}
+
+#[tauri::command]
+async fn keepers(cat: State<'_, Catalog>) -> Res<std::collections::BTreeMap<String, String>> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.keepers()).await
+}
+
+#[tauri::command]
+async fn set_keeper(
+    cat: State<'_, Catalog>,
+    id: CheckoutId,
+    peer: CheckoutId,
+    expected: Option<CheckoutId>,
+) -> Res<()> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.set_keeper(&id, &peer, expected)).await
+}
+
+#[tauri::command]
+async fn clear_keeper(cat: State<'_, Catalog>, id: CheckoutId) -> Res<()> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.clear_keeper(&id)).await
+}
 
 async fn blocking<T: Send + 'static>(task: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
     tauri::async_runtime::spawn_blocking(task)
@@ -15,6 +80,42 @@ async fn blocking<T: Send + 'static>(task: impl FnOnce() -> Res<T> + Send + 'sta
 async fn roots(cat: State<'_, Catalog>) -> Res<Vec<RootState>> {
     let cat = cat.inner().clone();
     blocking(move || cat.roots()).await
+}
+
+#[tauri::command]
+async fn review_relink(cat: State<'_, Catalog>, id: RootId) -> Res<Option<catalog::RelinkPlan>> {
+    let cat = cat.inner().clone();
+    blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("Locate moved project folder")
+            .pick_folder()
+            .map(|path| cat.review_relink(&id, path))
+            .transpose()
+    })
+    .await
+}
+
+#[tauri::command]
+async fn apply_relink(cat: State<'_, Catalog>, token: String) -> Res<Root> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.apply_relink(&token)).await
+}
+
+#[tauri::command]
+async fn add_project(cat: State<'_, Catalog>, start_root: Option<RootId>) -> Res<Option<Root>> {
+    let cat = cat.inner().clone();
+    blocking(move || {
+        let mut picker = rfd::FileDialog::new();
+        if let Some(id) = start_root {
+            picker = picker.set_directory(cat.root_folder(&id)?);
+        }
+        picker
+            .set_title("Choose one non-Git project folder")
+            .pick_folder()
+            .map(|path| cat.add_project(path))
+            .transpose()
+    })
+    .await
 }
 
 #[tauri::command]
@@ -31,6 +132,9 @@ async fn add(cat: State<'_, Catalog>) -> Res<Option<Root>> {
                 }
                 let normalized = plain_path(&path)?;
                 if let Some(r) = cat.roots()?.into_iter().find(|r| r.root.path == normalized) {
+                    if r.root.single {
+                        return Err("Already an individual project. Forget it before adding it as a scan root.".into());
+                    }
                     if identity(&normalized)? != r.root.id {
                         return Err("Root changed. Forget it before adding again.".into());
                     }
@@ -104,6 +208,29 @@ async fn restore_archive(
     })
     .await
 }
+#[tauri::command]
+async fn cleanup_history(cat: State<'_, Catalog>) -> Res<catalog::CleanupHistory> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.cleanup_history()).await
+}
+
+#[tauri::command]
+async fn open_cleanup_folder(
+    cat: State<'_, Catalog>,
+    operation_id: String,
+    id: String,
+    object_id: String,
+) -> Res<()> {
+    let cat = cat.inner().clone();
+    blocking(move || reveal(cat.cleanup_folder(&operation_id, &id, &object_id)?)).await
+}
+
+#[tauri::command]
+async fn open_archive_folder(cat: State<'_, Catalog>, id: String, sha256: String) -> Res<()> {
+    let cat = cat.inner().clone();
+    blocking(move || reveal(cat.archive_folder(&id, &sha256)?)).await
+}
+
 #[tauri::command]
 async fn archives(cat: State<'_, Catalog>) -> Res<catalog::ArchiveHistory> {
     let cat = cat.inner().clone();
@@ -181,14 +308,79 @@ async fn preview(
     .await
 }
 
+#[derive(serde::Serialize)]
+struct CleanupInspection {
+    #[serde(flatten)]
+    options: CleanupOptions,
+    snapshot: PreviewPlan,
+}
+
 #[tauri::command]
 async fn cleanup_options(
+    app: AppHandle,
     cat: State<'_, Catalog>,
     ids: Vec<CheckoutId>,
     mode: PreviewMode,
-) -> Res<CleanupOptions> {
+) -> Res<CleanupInspection> {
     let cat = cat.inner().clone();
-    blocking(move || cat.cleanup_options(ids, mode)).await
+    blocking(move || {
+        let (options, snapshot) = cat.cleanup_inspection(ids, mode, |ordinal, total, id| {
+            let _ = app.emit("inspecting", (ordinal, total, id));
+        })?;
+        Ok(CleanupInspection { options, snapshot })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn review_deletion(
+    cat: State<'_, Catalog>,
+    operation_id: String,
+    selected: Vec<String>,
+) -> Res<CleanupReview> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.review_deletion(operation_id, selected)).await
+}
+
+#[tauri::command]
+async fn delete_artifacts(
+    app: AppHandle,
+    cat: State<'_, Catalog>,
+    operation_id: String,
+    selected: Vec<String>,
+    confirmed: bool,
+    confirmation: Option<String>,
+) -> Res<ActionReceipt> {
+    let cat = cat.inner().clone();
+    blocking(move || {
+        cat.delete_artifacts(
+            operation_id,
+            selected,
+            confirmed,
+            confirmation,
+            |ordinal, total, id| {
+                let _ = app.emit("cleanup-progress", (ordinal, total, id));
+            },
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn confirm_artifacts(
+    app: AppHandle,
+    cat: State<'_, Catalog>,
+    operation_id: String,
+    selected: Vec<String>,
+    confirmed: bool,
+) -> Res<ActionReceipt> {
+    let cat = cat.inner().clone();
+    blocking(move || {
+        cat.confirm_artifacts(operation_id, selected, confirmed, |ordinal, total, id| {
+            let _ = app.emit("cleanup-progress", (ordinal, total, id));
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -218,28 +410,46 @@ async fn apply_cleanup(
 }
 
 #[tauri::command]
-async fn open_folder(cat: State<'_, Catalog>, id: CheckoutId) -> Res<()> {
+async fn open_tracked_folder(
+    cat: State<'_, Catalog>,
+    operation_id: String,
+    id: CheckoutId,
+) -> Res<()> {
+    let cat = cat.inner().clone();
+    blocking(move || reveal(cat.tracked_folder(&operation_id, &id)?)).await
+}
+
+#[tauri::command]
+async fn open_folder(cat: State<'_, Catalog>, id: CheckoutId, location: Option<bool>) -> Res<()> {
     let cat = cat.inner().clone();
     blocking(move || {
-        let path = cat.folder(&id)?;
-        #[cfg(windows)]
-        let executable =
-            std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing SystemRoot")?)
-                .join("explorer.exe");
-        #[cfg(target_os = "macos")]
-        let executable = "/usr/bin/open";
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let executable = "/usr/bin/xdg-open";
-        let mut child = std::process::Command::new(executable)
-            .arg(path)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
+        let path = if location == Some(true) {
+            cat.root_folder(&id)?
+        } else {
+            cat.folder(&id)?
+        };
+        reveal(path)
     })
     .await
+}
+
+fn reveal(path: std::path::PathBuf) -> Res<()> {
+    #[cfg(windows)]
+    let executable =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing SystemRoot")?)
+            .join("explorer.exe");
+    #[cfg(target_os = "macos")]
+    let executable = "/usr/bin/open";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let executable = "/usr/bin/xdg-open";
+    let mut child = std::process::Command::new(executable)
+        .arg(path)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -287,6 +497,7 @@ async fn recover_checkout(cat: State<'_, Catalog>, id: String) -> Res<catalog::R
 }
 fn main() {
     tauri::Builder::default()
+        .manage(SizeCheck::default())
         .setup(|app| {
             app.manage(Catalog::open().map_err(std::io::Error::other)?);
             let mut window =
@@ -306,8 +517,18 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             roots,
+            keepers,
+            set_keeper,
+            clear_keeper,
+            space_sample,
+            begin_sizes,
+            cancel_sizes,
+            output_bytes,
             add,
             root_options,
+            add_project,
+            review_relink,
+            apply_relink,
             removal_review,
             removal_apply,
             removals,
@@ -315,6 +536,9 @@ fn main() {
             archive_plan,
             archive_apply,
             archives,
+            cleanup_history,
+            open_cleanup_folder,
+            open_archive_folder,
             archive_location,
             restore_archive,
             cancel_archive,
@@ -327,9 +551,13 @@ fn main() {
             assess,
             preview,
             cleanup_options,
+            confirm_artifacts,
+            review_deletion,
+            delete_artifacts,
             review_cleanup,
             apply_cleanup,
             open_folder,
+            open_tracked_folder,
             watch
         ])
         .run(tauri::generate_context!())

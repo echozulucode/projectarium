@@ -15,8 +15,8 @@ Feature: Assessing project activity
     And no recent human activity is inferred
 
   Scenario: Sparse edits
-    Given a project has a few recent source changes and old commits
-    When the developer assesses the chosen window
+    Given a project has two source files edited last month and old commits
+    When the developer reviews activity for the past six months
     Then the project appears under low activity
 
   Scenario: Incomplete history

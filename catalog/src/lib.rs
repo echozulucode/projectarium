@@ -10,10 +10,16 @@ use std::{
 };
 
 mod actions;
+mod history;
+pub use history::{CleanupHistory, CleanupMove};
 mod archive;
 mod codec;
+mod keepers;
+mod relink;
 mod source;
+mod trees;
 pub use archive::*;
+pub use relink::RelinkPlan;
 mod evidence;
 mod policy;
 mod quarantine;
@@ -34,6 +40,7 @@ pub struct Catalog {
     preservation: Arc<archive::Session>,
     actions: Arc<actions::Session>,
     removal: Arc<removal::Session>,
+    relink: Arc<relink::Session>,
 }
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -58,6 +65,9 @@ fn checked_directory(path: &Path) -> Res<String> {
 }
 
 impl Catalog {
+    pub fn home_path(&self) -> &Path {
+        &self.home
+    }
     pub fn open() -> Res<Self> {
         Self::at(Self::default_home()?)
     }
@@ -110,6 +120,7 @@ impl Catalog {
             preservation: Arc::default(),
             actions: Arc::default(),
             removal: Arc::default(),
+            relink: Arc::default(),
         })
     }
     fn writer(&self) -> Res<File> {
@@ -144,6 +155,12 @@ impl Catalog {
         index::states(&self.db, &roots)
     }
     pub fn add(&self, path: PathBuf, folders: bool, nested: bool) -> Res<Root> {
+        self.configure(path, folders, nested, false)
+    }
+    pub fn add_project(&self, path: PathBuf) -> Res<Root> {
+        self.configure(path, false, false, true)
+    }
+    fn selected_directory(&self, path: PathBuf) -> Res<(PathBuf, String)> {
         let path = std::path::absolute(path).map_err(err)?;
         locations::refresh();
         if locations::blocked(&path) {
@@ -158,28 +175,64 @@ impl Catalog {
         if path.starts_with(&self.home) || self.home.starts_with(&path) {
             return Err("Choose a root separate from catalog storage".into());
         }
+        Ok((path, id))
+    }
+    fn check_individual(path: &Path, id: &str) -> Res<()> {
+        if SharedPaths::configured().contains(path) {
+            return Err("Choose a project outside shared build and cache folders.".into());
+        }
+        discovery::revalidate_single(&Candidate {
+            id: id.to_owned(),
+            path: path.to_owned(),
+            kind: DiscoveryKind::Folder,
+            ..Default::default()
+        })
+    }
+    fn configure(&self, path: PathBuf, folders: bool, nested: bool, single: bool) -> Res<Root> {
+        let (path, id) = self.selected_directory(path)?;
         let _guard = self.writer()?;
         let mut roots = self.configured()?;
         if roots.iter().any(|r| r.path == path && r.id != id) {
             return Err("Root identity changed. Forget the old root first.".into());
+        }
+        if roots.iter().any(|r| r.id == id && r.single != single) {
+            return Err(if single {
+                "Already a scan root. Forget that root before adding it as one project."
+            } else {
+                "Already an individual project. Forget it before adding it as a scan root."
+            }
+            .into());
+        }
+        if single {
+            if roots.iter().any(|r| r.id == id && r.path != path) {
+                return Err(
+                    "This individual project has moved. Use Relink to review the new location."
+                        .into(),
+                );
+            }
+            Self::check_individual(&path, &id)?;
         }
         let root = Root {
             id,
             path,
             folders,
             nested,
+            single,
         };
         roots.retain(|r| r.id != root.id);
         roots.push(root.clone());
+        self.save_stale(&roots, &root.id)?;
+        Ok(root)
+    }
+    fn save_stale(&self, roots: &[Root], id: &str) -> Res<()> {
         index::mark(
             &self.db,
             &ScanEvent {
-                root: root.id.clone(),
+                root: id.to_owned(),
                 ..Default::default()
             },
         )?;
-        self.save(&roots)?;
-        Ok(root)
+        self.save(roots)
     }
     pub fn forget(&self, id: &str) -> Res<()> {
         let _guard = self.writer()?;
@@ -216,11 +269,31 @@ impl Catalog {
     }
     fn visible(p: &mut ProjectSummary, roots: &[Root]) -> bool {
         p.roots.retain(|id| {
-            roots
-                .iter()
-                .any(|r| r.id == *id && p.candidate.path.starts_with(&r.path))
+            roots.iter().any(|r| {
+                r.id == *id
+                    && if r.single {
+                        p.candidate.kind == DiscoveryKind::Folder
+                            && p.candidate.id == r.id
+                            && p.candidate.path == r.path
+                    } else {
+                        p.candidate.path.starts_with(&r.path)
+                    }
+            })
         });
         !p.roots.is_empty() && !locations::blocked(&p.candidate.path)
+    }
+    pub fn root_folder(&self, id: &str) -> Res<PathBuf> {
+        locations::refresh();
+        let state = self
+            .roots()?
+            .into_iter()
+            .find(|s| s.root.id == id && s.last.outcome == ScanOutcome::Complete)
+            .ok_or("Location unavailable. Refresh first.")?;
+        let path = state.root.path;
+        if checked_directory(&path)? != id || plain_path(&path)? != path {
+            return Err("Location changed. Refresh first.".into());
+        }
+        Ok(path)
     }
     pub fn folder(&self, id: &str) -> Res<PathBuf> {
         let p = self.detail(id)?.project;
@@ -272,9 +345,11 @@ impl Catalog {
                     event,
                     ..Default::default()
                 }
-            } else if checked_directory(&root.path).as_ref() != Ok(&root.id) {
+            } else if checked_directory(&root.path).as_ref() != Ok(&root.id)
+                || (root.single && SharedPaths::configured().contains(&root.path))
+            {
                 event.outcome = ScanOutcome::Unavailable;
-                event.message = "Root missing, linked or replaced".into();
+                event.message = "Root missing, linked, shared or replaced".into();
                 Batch {
                     event,
                     ..Default::default()

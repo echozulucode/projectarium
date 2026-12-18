@@ -1,8 +1,10 @@
 Feature: Review older projects and duplicate checkouts
   Scenario: Find the oldest dated projects
-    Given a library contains old, recent and undated projects
-    When a developer chooses older projects
-    Then only dated dormant projects beyond the configured threshold appear
+    Given the latest known activity dates are five months, seven months and three years ago
+    And one project last changed exactly at the six-month cutoff
+    And another project has no usable date
+    When a developer filters for projects older than six months
+    Then only the three-year-old and seven-month-old projects appear
     And the oldest observed activity comes first
 
   Scenario: Compare related checkouts

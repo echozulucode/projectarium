@@ -82,6 +82,20 @@ struct Fixture {
     _temp: tempfile::TempDir,
 }
 impl Fixture {
+    fn shared_origin() -> Self {
+        let f = Self::new();
+        for path in [&f.source, &f.keeper] {
+            git(
+                path,
+                &[
+                    "config",
+                    "remote.origin.url",
+                    "https://example.invalid/sample/copies.git",
+                ],
+            );
+        }
+        f
+    }
     fn new() -> Self {
         let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
         let base = model::plain_path(temp.path()).unwrap();
@@ -148,6 +162,135 @@ impl Fixture {
         let receipt = self.cat.archive_apply(&draft.id, vec![], &|_| {}).unwrap();
         assert!(receipt.excluded.is_empty());
         receipt.destination
+    }
+}
+
+#[test]
+fn keeper_selection_is_private_persistent_and_compare_and_set() {
+    let f = Fixture::shared_origin();
+    let root = f.source.parent().unwrap();
+    let before = snapshot(root);
+    let group = f.cat.observe(&f.id, 6).unwrap().git.origin.unwrap();
+    assert!(f.cat.keepers().unwrap().is_empty());
+    assert!(f.cat.set_keeper(&f.id, &f.id, None).is_err());
+    f.cat.set_keeper(&f.id, &f.other, None).unwrap();
+    let reopened = Catalog::at(f.home.clone()).unwrap();
+    assert_eq!(
+        reopened.keepers().unwrap(),
+        BTreeMap::from([(group.clone(), f.id.clone())])
+    );
+    assert!(reopened.set_keeper(&f.other, &f.id, None).is_err());
+    assert!(reopened.clear_keeper(&f.other).is_err());
+    reopened
+        .set_keeper(&f.other, &f.id, Some(f.id.clone()))
+        .unwrap();
+    assert_eq!(f.cat.keepers().unwrap()[&group], f.other);
+    assert!(f.cat.clear_keeper(&f.id).is_err());
+    let stored = fs::read_to_string(f.home.join("Keepers/keepers.json")).unwrap();
+    assert!(!stored.contains("example.invalid") && !stored.contains("copy2"));
+    assert_eq!(snapshot(root), before);
+    fs::rename(&f.source, root.join("moved")).unwrap();
+    assert!(f
+        .cat
+        .set_keeper(&f.id, &f.other, Some(f.other.clone()))
+        .is_err());
+    f.cat.clear_keeper(&f.other).unwrap();
+    assert!(reopened.keepers().unwrap().is_empty());
+}
+
+#[test]
+fn keeper_change_vetoes_pending_move_across_clients() {
+    let f = Fixture::shared_origin();
+    f.backup();
+    let before = snapshot(f.source.parent().unwrap());
+    let draft = f.cat.removal_review(&f.id, &f.other).unwrap();
+    let client = Catalog::at(f.home.clone()).unwrap();
+    client.set_keeper(&f.id, &f.other, None).unwrap();
+    let reason = f.cat.removal_apply(&draft.id, &draft.phrase).unwrap_err();
+    assert!(reason.contains("keeper"), "{reason}");
+    assert!(f
+        .cat
+        .removal_review(&f.id, &f.other)
+        .unwrap_err()
+        .contains("keeper"));
+    assert!(!draft.destination.exists());
+    client
+        .set_keeper(&f.other, &f.id, Some(f.id.clone()))
+        .unwrap();
+    let plan = f.cat.removal_review(&f.id, &f.other).unwrap();
+    client.clear_keeper(&f.other).unwrap();
+    assert!(f.cat.removal_apply(&plan.id, &plan.phrase).is_err());
+    assert_eq!(snapshot(f.source.parent().unwrap()), before);
+}
+
+#[test]
+fn keeper_must_match_live_origin_and_conflicting_survivor_is_blocked() {
+    let f = Fixture::new();
+    assert!(f.cat.set_keeper(&f.id, &f.other, None).is_err());
+    let third = f.source.with_file_name("copy3");
+    git(
+        f.home.parent().unwrap(),
+        &[
+            "clone",
+            "--no-hardlinks",
+            "-q",
+            "origin.git",
+            third.to_str().unwrap(),
+        ],
+    );
+    f.cat.scan(None, false, &|_| {}).unwrap();
+    let third_id = model::identity(&third).unwrap();
+    for path in [&f.source, &f.keeper, &third] {
+        git(
+            path,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://example.invalid/test/copies.git",
+            ],
+        );
+    }
+    f.cat.set_keeper(&third_id, &f.other, None).unwrap();
+    let reason = f.cat.removal_review(&f.id, &f.other).unwrap_err();
+    assert!(reason.contains("keeper"), "{reason}");
+    git(
+        &third,
+        &[
+            "config",
+            "remote.origin.url",
+            "https://example.invalid/different.git",
+        ],
+    );
+    assert!(f
+        .cat
+        .set_keeper(&f.id, &third_id, Some(third_id.clone()))
+        .is_err());
+    assert!(f
+        .cat
+        .removal_review(&third_id, &f.other)
+        .unwrap_err()
+        .contains("keeper"));
+}
+
+#[test]
+fn corrupt_or_missing_keeper_record_never_implicitly_clears_a_veto() {
+    let f = Fixture::shared_origin();
+    f.cat.set_keeper(&f.id, &f.other, None).unwrap();
+    let store = f.home.join("Keepers/keepers.json");
+    let original = fs::read_to_string(&store).unwrap();
+    fs::write(&store, original.replace(&f.id, &f.other)).unwrap();
+    for _ in 0..2 {
+        assert!(f.cat.keepers().is_err());
+        assert!(f.cat.set_keeper(&f.other, &f.id, None).is_err());
+        assert!(f.cat.clear_keeper(&f.id).is_err());
+        assert!(f
+            .cat
+            .removal_review(&f.id, &f.other)
+            .unwrap_err()
+            .contains("Keeper"));
+        if store.exists() {
+            fs::rename(&store, f.home.join("missing")).unwrap();
+        }
     }
 }
 

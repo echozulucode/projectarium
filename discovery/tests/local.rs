@@ -51,6 +51,7 @@ fn read(p: &Path, nested: bool, folders: bool) -> Vec<Candidate> {
         id: "r".into(),
         path: p.into(),
         nested,
+        single: false,
         folders,
     };
     let result = scan(&r, &[], &AtomicBool::new(false), &|_| {});
@@ -61,6 +62,39 @@ fn read(p: &Path, nested: bool, folders: bool) -> Vec<Candidate> {
         result.event
     );
     result.projects
+}
+
+#[test]
+fn opt_in_folder_conventions_are_shallow_and_revalidated() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let root = temp.path();
+    for (name, files) in [
+        ("model", &[".project", ".classpath"][..]),
+        ("script", &["convert.py", "requirements.txt"]),
+        ("tool", &["main.py", "test.py", "notes.md"]),
+        ("crate", &["Cargo.toml"]),
+        ("art", &["image.png", "notes.md"]),
+        ("scratch", &["once.py"]),
+        ("data", &["requirements.txt"]),
+        ("vendor/ignored", &["package.json"]),
+        ("parent/deep", &["go.mod"]),
+    ] {
+        let path = root.join(name);
+        fs::create_dir_all(&path).unwrap();
+        for file in files {
+            fs::write(path.join(file), "").unwrap();
+        }
+    }
+    assert!(read(root, false, false).is_empty());
+    let found = read(root, false, true);
+    assert_eq!(found.len(), 4);
+    for c in &found {
+        assert_eq!(c.kind, DiscoveryKind::Folder);
+        discovery::revalidate(c).unwrap();
+    }
+    let script = found.iter().find(|c| c.path.ends_with("script")).unwrap();
+    fs::remove_file(script.path.join("requirements.txt")).unwrap();
+    assert!(discovery::revalidate(script).is_err());
 }
 
 #[test]
@@ -123,6 +157,7 @@ fn uncertain_marker_and_cancel_are_incomplete() {
         path: tmp.path().into(),
         folders: true,
         nested: true,
+        single: false,
     };
     fs::write(tmp.path().join(".git"), "malformed").unwrap();
     fs::write(tmp.path().join("README.md"), "Unsafe").unwrap();
@@ -146,6 +181,9 @@ fn junction_does_not_import_external_project() {
     assert!(status.success());
     assert!(read(&root, true, true).is_empty());
     assert!(external.join("README.md").is_file());
+    let mut linked = single(&external);
+    linked.path = root.join("link");
+    rejected(&linked);
 }
 
 #[test]
@@ -171,6 +209,7 @@ fn invalid_marker_keeps_valid_sibling_in_partial_batch() {
         path: tmp.path().into(),
         folders: true,
         nested: true,
+        single: false,
     };
     let batch = scan(&root, &[], &AtomicBool::new(false), &|_| {});
     assert_eq!(batch.event.outcome, ScanOutcome::Partial);
@@ -192,6 +231,7 @@ fn linked_marker_never_executes_git() {
         path: root,
         folders: true,
         nested: true,
+        single: false,
     };
     let batch = scan(&root, &[], &AtomicBool::new(false), &|_| {});
     assert_eq!(batch.event.outcome, ScanOutcome::Partial);
@@ -277,4 +317,87 @@ fn missing_object_or_ref_cannot_reuse_a_previous_date() {
     assert_eq!(time_and_calls(&path), (Some(1_600_000_000), 1));
     fs::rename(branch, temp.path().join("missing-ref")).unwrap();
     assert_eq!(time_and_calls(&path).0, None);
+}
+
+fn single(path: &Path) -> Root {
+    Root {
+        id: identity(path).unwrap(),
+        path: path.into(),
+        single: true,
+        ..Default::default()
+    }
+}
+
+fn rejected(root: &Root) {
+    let batch = scan(root, &[], &AtomicBool::new(false), &|_| {});
+    assert_ne!(batch.event.outcome, ScanOutcome::Complete);
+    assert!(batch.projects.is_empty());
+    assert!(discovery::revalidate_single(&Candidate {
+        id: root.id.clone(),
+        path: root.path.clone(),
+        kind: DiscoveryKind::Folder,
+        ..Default::default()
+    })
+    .is_err());
+}
+
+#[test]
+fn single_keeps_only_selected_markerless_directory_and_checks_identity() {
+    let tmp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let path = tmp.path().join("Sketches 漢");
+    repo(&path.join("child"));
+    fs::write(path.join("art.png"), "sample").unwrap();
+    let root = single(&path);
+    let batch = scan(&root, &[], &AtomicBool::new(false), &|_| {});
+    assert_eq!(batch.event.outcome, ScanOutcome::Complete);
+    assert_eq!(batch.event.counters.git, 0);
+    assert_eq!(batch.projects.len(), 1);
+    let c = &batch.projects[0];
+    assert_eq!(c.kind, DiscoveryKind::Folder);
+    assert_eq!(c.id, root.id);
+    assert_eq!(c.path, path);
+    discovery::revalidate_single(c).unwrap();
+    assert!(discovery::revalidate(c).is_err());
+    let excluded = scan(
+        &root,
+        &[tmp.path().into()],
+        &AtomicBool::new(false),
+        &|_| {},
+    );
+    assert_ne!(excluded.event.outcome, ScanOutcome::Complete);
+    assert!(excluded.projects.is_empty());
+    fs::rename(&path, tmp.path().join("original")).unwrap();
+    rejected(&root);
+    fs::create_dir(&path).unwrap();
+    rejected(&root);
+}
+
+#[test]
+fn single_refuses_generated_and_git_boundaries_even_after_selection() {
+    let tmp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let parent = tmp.path().join("checkout");
+    for name in ["notes", "ignored", "target/art"] {
+        let path = parent.join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("README.md"), "fixture").unwrap();
+    }
+    rejected(&single(&parent.join("target/art")));
+    let root = single(&parent.join("notes"));
+    assert_eq!(
+        scan(&root, &[], &AtomicBool::new(false), &|_| {})
+            .event
+            .outcome,
+        ScanOutcome::Complete
+    );
+    repo(&parent);
+    fs::write(parent.join(".gitignore"), "ignored/\n").unwrap();
+    rejected(&root);
+    rejected(&single(&parent));
+    rejected(&single(&parent.join("ignored")));
+    git(tmp.path(), &["init", "-q", "--bare", "bare.git"]);
+    rejected(&single(&tmp.path().join("bare.git")));
+    let malformed = tmp.path().join("malformed");
+    fs::create_dir(&malformed).unwrap();
+    fs::write(malformed.join(".git"), "broken").unwrap();
+    rejected(&single(&malformed));
 }

@@ -22,3 +22,15 @@
 .queue-summary li:has(small) > span {
   color: var(--accent);
 }
+
+.queue-summary li > span button {
+  display: block;
+  margin-top: 6px;
+}
+.history-search {
+  width: 100%;
+  margin: 10px 0;
+}
+.archive .inspection details {
+  margin-bottom: 12px;
+}

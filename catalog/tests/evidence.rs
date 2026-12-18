@@ -161,6 +161,11 @@ mod quarantine_tests {
             fs::read_to_string(path.join("target/personal.txt")).unwrap(),
             "unique"
         );
+        let e = &result.items[0].entry;
+        assert_eq!(
+            c.cleanup_folder(&op, &e.id, &e.object_id).unwrap(),
+            result.receipt_path.parent().unwrap()
+        );
         let ledger = fs::read_to_string(result.receipt_path).unwrap();
         assert_eq!(ledger.lines().count(), 3);
         assert!(ledger.contains("quarantined"));
@@ -232,6 +237,10 @@ mod quarantine_tests {
             .unwrap();
         assert_eq!(receipt.items[0].status, "quarantined");
         assert_eq!(receipt.items[1].status, "blocked");
+        assert_eq!(c.cleanup_history().unwrap().moves.len(), 1);
+        assert!(c
+            .cleanup_folder(&receipt.operation_id, &second.id, &second.object_id)
+            .is_err());
         assert!(second.source.exists());
         assert_eq!(fs::read_to_string(&second.destination).unwrap(), "keep");
     }
@@ -427,5 +436,562 @@ mod squeaky_tests {
         assert_eq!(receipt.items[1].status, "blocked");
         assert!(second.source.exists());
         assert!(!second.destination.exists());
+    }
+}
+
+#[cfg(windows)]
+mod folder_cleanup {
+    use super::*;
+    fn fixture(committed: bool) -> (tempfile::TempDir, Catalog, String, std::path::PathBuf) {
+        let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+        let path = temp.path().join("Studio λ");
+        fs::create_dir_all(path.join("node_modules/demo")).unwrap();
+        fs::create_dir_all(path.join(".venv/Scripts")).unwrap();
+        fs::create_dir_all(path.join(".venv/Lib/site-packages")).unwrap();
+        fs::write(
+            path.join(".venv/pyvenv.cfg"),
+            "home = C:\\Python312\ninclude-system-site-packages = false\nversion = 3.12.1\n",
+        )
+        .unwrap();
+        fs::write(path.join(".venv/Scripts/python.exe"), b"MZfixture").unwrap();
+        fs::write(
+            path.join("package.json"),
+            r#"{"name":"studio","dependencies":{"demo":"1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(path.join("node_modules/.package-lock.json"),r#"{"name":"studio","requires":true,"lockfileVersion":3,"packages":{"node_modules/demo":{"version":"1.0.0"}}}"#).unwrap();
+        fs::write(
+            path.join("node_modules/demo/package.json"),
+            r#"{"name":"demo","version":"1.0.0","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(path.join("node_modules/demo/index.js"), "export default 1").unwrap();
+        fs::write(
+            path.join(".gitignore"),
+            "/node_modules/\n/.venv/\n/target/\n",
+        )
+        .unwrap();
+        fs::write(path.join("draft.txt"), "work").unwrap();
+        git(&path, &["init", "-q", "-b", "main"]);
+        if committed {
+            git(&path, &["add", "package.json", ".gitignore"]);
+            git(&path, &["commit", "-qm", "baseline"]);
+        }
+        let cat = Catalog::at(temp.path().join("state")).unwrap();
+        let id = cat.add(path.clone(), false, false).unwrap().id;
+        cat.scan(None, false, &|_| {}).unwrap();
+        (temp, cat, id, path)
+    }
+    #[test]
+    fn permanent_cleanup_requires_exact_fresh_confirmation_and_protects_the_project() {
+        let (_temp, cat, id, path) = fixture(false);
+        let draft = cat
+            .cleanup_options(vec![id.clone()], PreviewMode::Artifacts)
+            .unwrap();
+        let entry = draft
+            .entries
+            .iter()
+            .find(|e| e.source.ends_with("node_modules"))
+            .unwrap();
+        let submit = |ids, confirmed| {
+            cat.delete_artifacts(
+                draft.operation_id.clone(),
+                ids,
+                confirmed,
+                None,
+                |_, _, _| {},
+            )
+        };
+        let selected = vec![entry.id.clone()];
+        assert!(submit(selected.clone(), false).is_err());
+        assert!(submit(vec![id.clone()], true).is_err());
+        assert!(submit(vec![entry.id.clone(), entry.id.clone()], true).is_err());
+        assert!(entry.source.exists());
+        let receipt = submit(selected.clone(), true).unwrap();
+        assert_eq!(receipt.items[0].status, "deleted", "{receipt:?}");
+        assert_eq!(receipt.items[0].deleted_bytes, entry.bytes);
+        assert!(!entry.source.exists() && !entry.destination.exists());
+        assert!(path.join(".git").is_dir() && path.join(".venv").exists());
+        assert!(submit(selected, true).is_err());
+        let next = cat
+            .cleanup_options(vec![id], PreviewMode::Artifacts)
+            .unwrap();
+        fs::write(path.join(".venv/personal.txt"), "keep").unwrap();
+        assert!(cat
+            .delete_artifacts(
+                next.operation_id,
+                vec![next.entries[0].id.clone()],
+                true,
+                None,
+                |_, _, _| {}
+            )
+            .is_err());
+        assert!(path.join(".venv/personal.txt").exists());
+    }
+
+    #[test]
+    fn permanent_cleanup_stops_on_late_tracking_and_shared_or_replaced_members() {
+        for change in ["tracked", "hardlink", "replacement", "locked"] {
+            use std::os::windows::fs::OpenOptionsExt;
+            let (_temp, cat, id, path) = fixture(true);
+            let plan = cat
+                .cleanup_options(vec![id], PreviewMode::Artifacts)
+                .unwrap();
+            let selected = plan.entries.iter().map(|e| e.id.clone()).collect();
+            let relative = if plan.entries[0].source.ends_with("node_modules") {
+                "node_modules/demo/index.js"
+            } else {
+                ".venv/Scripts/python.exe"
+            };
+            let file = path.join(relative);
+            let lock = std::cell::RefCell::new(None);
+            let receipt = cat
+                .delete_artifacts(plan.operation_id, selected, true, None, |n, _, _| {
+                    if n != 1 {
+                        return;
+                    }
+                    match change {
+                        "tracked" => git(&path, &["add", "-f", relative]),
+                        "hardlink" => fs::hard_link(&file, path.join("outside")).unwrap(),
+                        "locked" => {
+                            *lock.borrow_mut() = Some(
+                                fs::File::options()
+                                    .read(true)
+                                    .share_mode(0)
+                                    .open(&file)
+                                    .unwrap(),
+                            )
+                        }
+                        _ => {
+                            let old = path.join("old");
+                            fs::rename(&file, &old).unwrap();
+                            fs::copy(old, &file).unwrap();
+                        }
+                    }
+                })
+                .unwrap();
+            assert_eq!(receipt.items[0].status, "blocked", "{change}: {receipt:?}");
+            assert_eq!(receipt.items[1].status, "skipped");
+            assert!(receipt
+                .items
+                .iter()
+                .all(|i| i.deleted_bytes == 0 && i.reclaimed_bytes == 0));
+            assert!(file.exists() && path.join(".venv/Scripts/python.exe").exists());
+        }
+    }
+
+    #[test]
+    fn permanent_cleanup_receipt_counts_only_finished_outputs_after_a_late_veto() {
+        let (_temp, cat, id, path) = fixture(true);
+        let plan = cat
+            .cleanup_options(vec![id], PreviewMode::Artifacts)
+            .unwrap();
+        assert!(plan.direct_confirmation);
+        let selected = plan.entries.iter().map(|e| e.id.clone()).collect();
+        let receipt = cat
+            .delete_artifacts(plan.operation_id, selected, true, None, |n, _, _| {
+                if n == 2 {
+                    fs::write(path.join(".projectarium-keep"), "").unwrap();
+                }
+            })
+            .unwrap();
+        let first = &receipt.items[0];
+        let second = &receipt.items[1];
+        assert!(receipt.permanent);
+        assert_eq!(first.status, "deleted", "{receipt:?}");
+        assert!(!first.entry.source.exists());
+        assert_eq!(first.deleted_bytes, first.entry.bytes);
+        assert_eq!(second.status, "blocked");
+        assert_eq!((second.deleted_bytes, second.reclaimed_bytes), (0, 0));
+        assert!(second.entry.source.exists());
+        assert_eq!(fs::read_to_string(path.join("draft.txt")).unwrap(), "work");
+        let ledger = fs::read_to_string(receipt.receipt_path).unwrap();
+        assert_eq!(ledger.lines().count(), 4);
+        assert!(!ledger.contains("destination"));
+    }
+
+    #[test]
+    fn permanent_review_cannot_reuse_quarantine_approval_or_bypass_late_keep() {
+        let (_temp, cat, id, path) = fixture(true);
+        for deleting in [false, true] {
+            let draft = cat
+                .cleanup_options(vec![id.clone()], PreviewMode::Artifacts)
+                .unwrap();
+            let selected = vec![draft.entries[0].id.clone()];
+            let r = if deleting {
+                cat.review_deletion(draft.operation_id, selected)
+            } else {
+                cat.review_cleanup(draft.operation_id, selected)
+            }
+            .unwrap();
+            let op = r.plan.operation_id;
+            let receipt = cat.delete_artifacts(op, vec![], true, Some(r.phrase), |_, _, _| {
+                fs::write(path.join(".projectarium-keep"), "").unwrap();
+            });
+            if deleting {
+                assert_eq!(receipt.unwrap().items[0].status, "blocked");
+            } else {
+                assert!(receipt.is_err());
+            }
+            assert!(path.join(".venv").exists() && path.join("node_modules").exists());
+        }
+    }
+
+    #[test]
+    fn direct_confirmation_is_exact_one_use_and_requires_a_clean_draft() {
+        let (_temp, cat, id, path) = fixture(false);
+        let options = |mode| cat.cleanup_options(vec![id.clone()], mode).unwrap();
+        let draft = options(PreviewMode::Artifacts);
+        assert!(
+            draft.direct_confirmation
+                && draft.entries.len() == 2
+                && draft.entries.iter().all(|e| e.recommended)
+        );
+        let chosen = draft
+            .entries
+            .iter()
+            .find(|e| e.source.ends_with("node_modules"))
+            .unwrap()
+            .id
+            .clone();
+        let submit = |ids, confirmed| {
+            cat.confirm_artifacts(draft.operation_id.clone(), ids, confirmed, |_, _, _| {})
+        };
+        assert!(submit(vec![], true).is_err());
+        assert!(submit(vec![chosen.clone()], false).is_err());
+        assert!(submit(vec!["foreign".into()], true).is_err());
+        assert!(submit(vec![chosen.clone(), chosen.clone()], true).is_err());
+        assert!(path.join("node_modules").exists());
+        let receipt = submit(vec![chosen.clone()], true).unwrap();
+        assert_eq!(receipt.items.len(), 1);
+        assert_eq!(receipt.items[0].status, "quarantined");
+        assert!(submit(vec![chosen], true).is_err());
+        assert!(path.join(".venv").is_dir());
+        let next = options(PreviewMode::Artifacts);
+        fs::write(path.join(".venv/notes.txt"), "new work").unwrap();
+        assert!(cat
+            .confirm_artifacts(
+                next.operation_id,
+                vec![next.entries[0].id.clone()],
+                true,
+                |_, _, _| {}
+            )
+            .is_err());
+        assert!(path.join(".venv/notes.txt").exists());
+    }
+    #[test]
+    fn changed_v2_lock_stops_the_entire_recommended_batch() {
+        let (_temp, cat, id, path) = fixture(true);
+        fs::remove_file(path.join("node_modules/.package-lock.json")).unwrap();
+        let manifest = serde_json::json!({"name":"studio","dependencies":{"demo":"1.0.0"}});
+        let demo = serde_json::json!({"version":"1.0.0","integrity":format!("sha512-{}==","A".repeat(86))});
+        let lock = serde_json::json!({"name":"studio","requires":true,"lockfileVersion":2,
+            "packages":{"":manifest,"node_modules/demo":demo},"dependencies":{"demo":demo}})
+        .to_string();
+        let file = path.join("package-lock.json");
+        fs::write(&file, format!("{lock} ")).unwrap();
+        let draft = || {
+            cat.cleanup_options(vec![id.clone()], PreviewMode::Artifacts)
+                .unwrap()
+        };
+        let confirm = |plan: CleanupOptions| {
+            assert!(
+                plan.direct_confirmation && plan.entries.len() == 2,
+                "{plan:?}"
+            );
+            cat.confirm_artifacts(
+                plan.operation_id,
+                plan.entries.into_iter().map(|e| e.id).collect(),
+                true,
+                |_, _, _| {},
+            )
+        };
+        let first = draft();
+        fs::write(&file, format!("{lock}\n")).unwrap();
+        assert!(confirm(first).is_err());
+        assert!(path.join(".venv").is_dir() && path.join("node_modules").is_dir());
+        let result = confirm(draft()).unwrap();
+        assert_eq!(result.items.len(), 2);
+        assert!(result.items.iter().all(|item| item.status == "quarantined"));
+        assert_eq!(fs::read_to_string(file).unwrap(), format!("{lock}\n"));
+    }
+
+    #[test]
+    fn warnings_and_squeaky_cannot_skip_typed_confirmation() {
+        let (_temp, cat, id, path) = fixture(true);
+        for mode in [PreviewMode::Squeaky, PreviewMode::Artifacts] {
+            if mode == PreviewMode::Artifacts {
+                fs::write(path.join(".venv/notes.txt"), "keep").unwrap();
+            }
+            let plan = cat.cleanup_options(vec![id.clone()], mode).unwrap();
+            assert!(!plan.direct_confirmation);
+            let entry = plan
+                .entries
+                .iter()
+                .find(|e| e.source.ends_with("node_modules"))
+                .unwrap();
+            assert!(entry.recommended);
+            assert!(cat
+                .delete_artifacts(
+                    plan.operation_id.clone(),
+                    vec![entry.id.clone()],
+                    true,
+                    None,
+                    |_, _, _| {}
+                )
+                .is_err());
+            if mode == PreviewMode::Squeaky {
+                assert!(cat
+                    .review_deletion(plan.operation_id.clone(), vec![entry.id.clone()])
+                    .is_err());
+            }
+            assert!(cat
+                .confirm_artifacts(
+                    plan.operation_id,
+                    vec![entry.id.clone()],
+                    true,
+                    |_, _, _| {}
+                )
+                .is_err());
+            assert!(entry.source.exists());
+        }
+    }
+    fn review(cat: &Catalog, id: &str) -> CleanupReview {
+        let plan = cat
+            .cleanup_options(vec![id.to_owned()], PreviewMode::Artifacts)
+            .unwrap();
+        assert_eq!(plan.entries.len(), 2, "{plan:?}");
+        assert!(plan.entries.iter().all(|e| e.directory));
+        cat.review_cleanup(
+            plan.operation_id,
+            plan.entries.into_iter().map(|e| e.id).collect(),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn history_requires_the_original_object_and_a_complete_consistent_ledger() {
+        let (_temp, cat, id, _) = fixture(true);
+        let review = review(&cat, &id);
+        let receipt = cat
+            .apply_cleanup(review.plan.operation_id, review.phrase, |_, _, _| {})
+            .unwrap();
+        let e = &receipt.items[0].entry;
+        let op = &receipt.operation_id;
+        assert_eq!(
+            cat.cleanup_history().unwrap().moves.len(),
+            receipt.items.len()
+        );
+        assert_eq!(
+            cat.cleanup_folder(op, &e.id, &e.object_id).unwrap(),
+            e.destination
+        );
+        assert!(cat.cleanup_folder("../", &e.id, &e.object_id).is_err());
+        assert!(cat.cleanup_folder(op, &e.id, "different").is_err());
+        fs::rename(&e.destination, e.destination.with_extension("saved")).unwrap();
+        fs::create_dir(&e.destination).unwrap();
+        assert!(cat.cleanup_folder(op, &e.id, &e.object_id).is_err());
+        let text = fs::read_to_string(&receipt.receipt_path).unwrap();
+        let mut legacy = text.clone();
+        for row in &receipt.items {
+            legacy = legacy.replace(&format!(r#""object_id":"{}","#, row.entry.object_id), "");
+        }
+        assert!(!legacy.contains("object_id"));
+        fs::write(&receipt.receipt_path, legacy).unwrap();
+        let old = cat.cleanup_history().unwrap();
+        assert_eq!(old.moves.len(), receipt.items.len());
+        assert!(old.moves.iter().all(|row| !row.available));
+        assert!(cat.cleanup_folder(op, &e.id, "").is_err());
+        fs::write(
+            &receipt.receipt_path,
+            text.replace(".quarantined", ".different"),
+        )
+        .unwrap();
+        assert_eq!(cat.cleanup_history().unwrap().incomplete, 1);
+        fs::write(&receipt.receipt_path, text.lines().next().unwrap()).unwrap();
+        assert!(cat.cleanup_history().unwrap().moves.is_empty());
+    }
+
+    #[test]
+    fn committed_and_pristine_repos_quarantine_exact_verified_folders() {
+        for committed in [true, false] {
+            let (_temp, cat, id, path) = fixture(committed);
+            let review = review(&cat, &id);
+            assert!(cat
+                .apply_cleanup(review.plan.operation_id.clone(), "OK".into(), |_, _, _| {})
+                .is_err());
+            let receipt = cat
+                .apply_cleanup(review.plan.operation_id, review.phrase, |_, _, _| {})
+                .unwrap();
+            for item in &receipt.items {
+                assert_eq!(item.status, "quarantined", "{item:?}");
+                assert!(item.entry.destination.is_dir());
+                assert!(!item.entry.source.exists());
+                assert_eq!(item.entry.head.is_empty(), !committed);
+                let file = if item.entry.source.ends_with(".venv") {
+                    "Scripts/python.exe"
+                } else {
+                    "demo/index.js"
+                };
+                assert!(item.entry.destination.join(file).is_file());
+            }
+            assert_eq!(fs::read(path.join("draft.txt")).unwrap(), b"work");
+            if !committed {
+                assert!(!path.join(".git/index").exists());
+            }
+        }
+    }
+    #[test]
+    fn reject_late_file_keep_or_tracking_before_first_move() {
+        for change in ["new", "keep", "staged", "tracked", "rule"] {
+            let (_temp, cat, id, path) = fixture(true);
+            let approval = review(&cat, &id);
+            match change {
+                "new" => fs::write(path.join("node_modules/unexpected"), "draft").unwrap(),
+                "keep" => fs::write(path.join("node_modules/demo/.projectarium-keep"), "").unwrap(),
+                "rule" => fs::write(path.join(".gitignore"), ".venv/\n").unwrap(),
+                _ => {
+                    git(&path, &["add", "-f", "node_modules/demo/index.js"]);
+                    if change == "tracked" {
+                        git(&path, &["commit", "-qm", "tracked"]);
+                        git(&path, &["rm", "--cached", "node_modules/demo/index.js"]);
+                    }
+                }
+            }
+            assert!(cat
+                .apply_cleanup(approval.plan.operation_id, approval.phrase, |_, _, _| {})
+                .is_err());
+            assert!(path.join(".venv/Scripts/python.exe").is_file());
+            assert!(path.join("node_modules/demo/index.js").is_file());
+            let plan = cat
+                .cleanup_options(vec![id], PreviewMode::Artifacts)
+                .unwrap();
+            assert!(plan
+                .entries
+                .iter()
+                .all(|e| !e.source.starts_with(path.join("node_modules"))));
+        }
+    }
+    #[test]
+    fn ignored_folders_require_complete_scratch_evidence_and_fresh_confirmation() {
+        let (_temp, cat, id, path) = fixture(true);
+        fs::write(
+            path.join(".gitignore"),
+            "/generated/\n/mixed/\n/node_modules/\n/.venv/\n",
+        )
+        .unwrap();
+        for name in ["generated", "mixed"] {
+            fs::create_dir(path.join(name)).unwrap();
+            fs::write(path.join(name).join("build.log"), "log").unwrap();
+        }
+        fs::write(path.join("mixed/notes.txt"), "personal").unwrap();
+        let choose = || {
+            let plan = cat
+                .cleanup_options(vec![id.clone()], PreviewMode::Squeaky)
+                .unwrap();
+            assert!(!plan
+                .entries
+                .iter()
+                .any(|e| e.source.starts_with(path.join("mixed"))));
+            assert!(plan.exclusions.iter().any(|s| s.contains("mixed")));
+            assert!(!plan
+                .exclusions
+                .iter()
+                .any(|s| s.contains("notes.txt") || s.contains("build.log")));
+            let selected = plan
+                .entries
+                .iter()
+                .find(|e| e.source == path.join("generated") && e.directory)
+                .unwrap_or_else(|| panic!("{plan:?}"));
+            cat.review_cleanup(plan.operation_id, vec![selected.id.clone()])
+                .unwrap()
+        };
+        let review = choose();
+        fs::write(path.join("generated/build.log"), "new").unwrap();
+        assert!(cat
+            .apply_cleanup(review.plan.operation_id, review.phrase, |_, _, _| {})
+            .is_err());
+        let review = choose();
+        let receipt = cat
+            .apply_cleanup(review.plan.operation_id, review.phrase, |_, _, _| {})
+            .unwrap();
+        assert_eq!(receipt.items[0].status, "quarantined");
+        assert_eq!(
+            fs::read(receipt.items[0].entry.destination.join("build.log")).unwrap(),
+            b"new"
+        );
+        assert_eq!(fs::read(path.join("mixed/notes.txt")).unwrap(), b"personal");
+        assert!(path.join("mixed/build.log").is_file());
+    }
+
+    #[test]
+    fn explorer_rejects_replaced_root() {
+        let (_temp, cat, id, path) = fixture(true);
+        assert_eq!(cat.root_folder(&id).unwrap(), path);
+        fs::rename(&path, path.with_file_name("other")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(cat.root_folder(&id).is_err());
+    }
+
+    #[test]
+    fn tracked_navigation_is_bound_to_the_draft_and_directory_identity() {
+        let (_temp, cat, id, path) = fixture(true);
+        git(&path, &["add", "-f", "node_modules/demo/index.js"]);
+        let draft = cat
+            .cleanup_options(vec![id.clone()], PreviewMode::Artifacts)
+            .unwrap();
+        let dir = path.join("node_modules").join("demo");
+        let open = || cat.tracked_folder(&draft.operation_id, &id);
+        assert_eq!(open().unwrap().as_os_str(), dir.as_os_str());
+        assert!(cat.tracked_folder("wrong", &id).is_err());
+        assert!(cat.tracked_folder(&draft.operation_id, "wrong").is_err());
+        fs::rename(&dir, path.join("moved")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(open().is_err());
+    }
+
+    #[test]
+    fn initial_branch_keeps_staged_sources_and_blocks_staged_output() {
+        let (_temp, cat, id, path) = fixture(false);
+        git(&path, &["add", "draft.txt"]);
+        fs::write(path.join("draft.txt"), "newer local edit").unwrap();
+        let approved = review(&cat, &id);
+        git(&path, &["add", "-f", "node_modules/demo/index.js"]);
+        assert!(cat
+            .apply_cleanup(approved.plan.operation_id, approved.phrase, |_, _, _| {})
+            .is_err());
+        let plan = cat
+            .cleanup_options(vec![id], PreviewMode::Artifacts)
+            .unwrap();
+        assert_eq!(plan.entries.len(), 1, "{plan:?}");
+        assert!(plan.entries[0].source.ends_with(".venv"));
+        assert!(path.join("node_modules/demo/index.js").exists());
+        assert_eq!(
+            fs::read(path.join("draft.txt")).unwrap(),
+            b"newer local edit"
+        );
+    }
+
+    #[test]
+    fn no_history_does_not_authorize_squeaky_or_corrupt_repos() {
+        let (_temp, cat, id, path) = fixture(false);
+        let plan = cat
+            .cleanup_options(vec![id.clone()], PreviewMode::Squeaky)
+            .unwrap();
+        assert!(plan.entries.is_empty());
+        fs::create_dir_all(path.join("target/debug")).unwrap();
+        fs::write(path.join("target/debug/.cargo-lock"), "").unwrap();
+        fs::write(path.join("Cargo.toml"), "[package]\n").unwrap();
+        let plan = cat
+            .cleanup_options(vec![id.clone()], PreviewMode::Artifacts)
+            .unwrap();
+        assert!(plan
+            .entries
+            .iter()
+            .any(|e| e.directory && e.source.ends_with("target")));
+        git(&path, &["hash-object", "-w", "draft.txt"]);
+        let plan = cat
+            .cleanup_options(vec![id], PreviewMode::Artifacts)
+            .unwrap();
+        assert!(plan.entries.is_empty());
     }
 }

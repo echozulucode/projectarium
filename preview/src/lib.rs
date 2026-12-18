@@ -63,6 +63,43 @@ fn context(tree: &BTreeMap<String, Entry>, path: &str) -> Option<(&'static str, 
     }
 }
 
+/// Apparent bytes in recognized build folders. This metadata-only estimate
+/// includes tracked files and never grants cleanup permission.
+pub fn output_bytes(c: &Candidate, canceled: &dyn Fn() -> bool) -> Res<u64> {
+    if !matches!(c.kind, DiscoveryKind::Git | DiscoveryKind::Nested) || identity(&c.path)? != c.id {
+        return Err("Unsupported or replaced project".into());
+    }
+    let tree = walk::walk_cancelable(&c.path, canceled)?;
+    let mut outputs = BTreeSet::new();
+    let mut bytes = 0u64;
+    for (path, entry) in &tree {
+        if canceled() {
+            return Err("Size check canceled".into());
+        }
+        let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
+        if outputs.contains(parent) {
+            match entry {
+                Entry::Directory => {
+                    outputs.insert(path.as_str());
+                }
+                Entry::File(n) => bytes = bytes.checked_add(*n).ok_or("Size overflow")?,
+                _ => return Err("Incomplete output folder".into()),
+            }
+        } else if let Some((_, valid)) = context(&tree, path) {
+            match entry {
+                Entry::Directory if valid => {
+                    outputs.insert(path.as_str());
+                }
+                Entry::File(_) => (),
+                _ => return Err("Unrecognized or inaccessible output folder".into()),
+            }
+        } else if matches!(entry, Entry::Block(_)) {
+            return Err("Incomplete project inspection".into());
+        }
+    }
+    Ok(bytes)
+}
+
 fn sensitive(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     name.starts_with(".env")
@@ -132,6 +169,18 @@ fn inspect_tree(dir: &Path, mode: PreviewMode) -> Res<Inspection> {
     let rules = git::rules(dir, &paths)?;
     let mut result = Inspection::default();
     let mut artifacts: BTreeMap<String, PreviewItem> = BTreeMap::new();
+    let mut grouped = BTreeSet::new();
+    // Decide per folder so moving one approved folder cannot change another's report.
+    let compact: BTreeSet<_> = ["node_modules", "venv", ".venv", "target"]
+        .into_iter()
+        .filter(|name| {
+            let prefix = format!("{name}/");
+            tree.range(prefix.clone()..)
+                .take_while(|(p, _)| p.starts_with(&prefix))
+                .nth(MAX_ITEMS / 5)
+                .is_some()
+        })
+        .collect();
     let mut owners: BTreeMap<&str, &str> = BTreeMap::new();
     for (path, entry) in &tree {
         if result.items.len() + artifacts.len() > MAX_ITEMS {
@@ -211,7 +260,8 @@ fn inspect_tree(dir: &Path, mode: PreviewMode) -> Res<Inspection> {
                 "preserve",
                 "External exclusions are not repository rules",
             ),
-            _ if sensitive(path) && (owner.is_some() || rule.is_some()) => (
+            _ if sensitive(path) && (owner.is_some() || rule.is_some())
+                && !matches!(path.as_str(), ".venv/.gitignore"|"venv/.gitignore") => (
                 "protected",
                 "preserve",
                 "Potential local data or shared storage",
@@ -222,6 +272,11 @@ fn inspect_tree(dir: &Path, mode: PreviewMode) -> Res<Inspection> {
                 "Untracked artifact content. Verify individually, local edits and ownership unknown.",
             ),
             _ if owner.is_some() => continue,
+            Entry::Directory if rule.is_some() && mode==PreviewMode::Squeaky
+                && !path.match_indices('/').any(|(i,_)|grouped.contains(&path[..i])) => {
+                grouped.insert(path.as_str());
+                ("ignored_folder","review","Ignored folder. Only verified scratch output can move.")
+            }
             Entry::File(_) if rule.is_some() && mode == PreviewMode::Squeaky => (
                 "ignored",
                 "review",
@@ -244,6 +299,11 @@ fn inspect_tree(dir: &Path, mode: PreviewMode) -> Res<Inspection> {
         }
         if decision == "blocked" {
             result.blockers.push(format!("{path}: {reason}"));
+        }
+        // Large layouts are verified as a tree by the action engine. Keep all
+        // blockers and the aggregate size without overflowing the report.
+        if decision == "review" && owner.is_some_and(|p| compact.contains(p)) {
+            continue;
         }
         result.items.push(PreviewItem {
             path: path.clone(),

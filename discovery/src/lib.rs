@@ -144,6 +144,58 @@ fn skip(p: &Path) -> bool {
     )
 }
 
+// Inspect names and types only. Additional conventions are limited to a
+// selected root and its immediate children, outside Git boundaries.
+fn folder_marker(path: &Path, top_level: bool, cancel: &AtomicBool) -> Res<bool> {
+    let plain = |name: &str| -> Res<bool> {
+        Ok(metadata(&path.join(name))?.is_some_and(|m| m.is_file() && !linked(&m)))
+    };
+    if plain("README.md")? {
+        return Ok(true);
+    }
+    if !top_level {
+        return Ok(false);
+    }
+    if (plain(".project")? && plain(".classpath")?)
+        || plain("pyproject.toml")?
+        || plain("Cargo.toml")?
+        || plain("package.json")?
+        || plain("go.mod")?
+    {
+        return Ok(true);
+    }
+    let mut scripts = 0;
+    let mut docs = false;
+    let mut requirements = false;
+    for entry in fs::read_dir(path).map_err(|_| "Cannot check project markers")? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Scan canceled".into());
+        }
+        let entry = entry.map_err(|_| "Cannot inspect folder entry")?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !(name.ends_with(".py") || name.ends_with(".md") || name == "requirements.txt") {
+            continue;
+        }
+        if !entry
+            .file_type()
+            .map_err(|_| "Cannot inspect marker")?
+            .is_file()
+            || !metadata(&entry.path())?.is_some_and(|m| m.is_file() && !linked(&m))
+        {
+            continue;
+        }
+        if name.ends_with(".py") {
+            scripts += 1;
+        }
+        docs |= name.ends_with(".md");
+        requirements |= name == "requirements.txt";
+        if (scripts > 0 && requirements) || (scripts >= 2 && docs) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn relative(base: &Path, path: &Path) -> Res<String> {
     let rel = path
         .strip_prefix(base)
@@ -417,7 +469,7 @@ impl Scan<'_> {
         } else if parent.is_none()
             && self.root.folders
             && !self.root.path.ancestors().any(skip)
-            && metadata(&p.join("README.md"))?.is_some_and(|m| m.is_file() && !linked(&m))
+            && folder_marker(p, depth <= 1, self.cancel)?
         {
             self.batch.projects.push(Candidate {
                 id: identity(p)?,
@@ -500,6 +552,11 @@ impl Scan<'_> {
             {
                 return Ok(());
             }
+            // Explicit folders cannot cross any Git boundary, including an
+            // ignored path or a malformed pointer. Never follow that pointer.
+            if self.root.single && metadata(&p.join(".git"))?.is_some() {
+                return Err("Select a folder outside Git repositories".into());
+            }
             if let Some(repo) = &parent {
                 if self.ignored(&repo.path, &[p.into()])?.contains(p) {
                     return Ok(());
@@ -518,14 +575,20 @@ impl Scan<'_> {
         if only_root {
             let p = &self.root.path;
             if let Some(repo) = self.probe(p, parent.as_ref())? {
+                if self.root.single {
+                    return Err("Select a non-Git folder".into());
+                }
                 self.batch.projects.push(repo);
             } else if parent.is_none()
-                && self.root.folders
                 && !p.ancestors().any(skip)
-                && metadata(&p.join("README.md"))?.is_some_and(|m| m.is_file() && !linked(&m))
+                && (self.root.single || (self.root.folders && folder_marker(p, true, self.cancel)?))
             {
+                let id = identity(p)?;
+                if self.root.single && id != self.root.id {
+                    return Err("Selected folder identity changed".into());
+                }
                 self.batch.projects.push(Candidate {
-                    id: identity(p)?,
+                    id,
                     path: p.clone(),
                     kind: DiscoveryKind::Folder,
                     ..Default::default()
@@ -562,7 +625,11 @@ pub fn scan(
     (progress)(scan.batch.event.clone());
     let result = if locations::blocked(&root.path) {
         // No traversal even for a directly requested excluded subtree.
-        Ok(())
+        if root.single {
+            Err("Protected project root".into())
+        } else {
+            Ok(())
+        }
     } else if root.path.parent().is_none()
         || !root.path.is_absolute()
         || local_directory(&root.path).is_err()
@@ -571,7 +638,12 @@ pub fn scan(
         scan.batch.event.outcome = ScanOutcome::Unavailable;
         Err("Root unavailable".into())
     } else {
-        scan.run(false)
+        scan.run(root.single).and_then(|()| {
+            if root.single && scan.batch.projects.is_empty() {
+                return Err("Selected folder is excluded".into());
+            }
+            Ok(())
+        })
     };
     let event = &mut scan.batch.event;
     if let Err(message) = result {
@@ -590,6 +662,24 @@ pub fn scan(
     scan.batch
 }
 
+/// Reapply the explicit folder selection rules without enabling recursive discovery.
+pub fn revalidate_single(c: &Candidate) -> Res<()> {
+    if c.kind != DiscoveryKind::Folder || c.group.is_some() || c.parent.is_some() {
+        return Err("Expected an individual folder project".into());
+    }
+    let root = Root {
+        id: c.id.clone(),
+        path: c.path.clone(),
+        single: true,
+        ..Root::default()
+    };
+    let batch = scan(&root, &[], &AtomicBool::new(false), &|_| {});
+    if batch.event.outcome != ScanOutcome::Complete {
+        return Err(batch.event.message);
+    }
+    Ok(())
+}
+
 /// Internal, read-only Git adapter. Never expose arguments over IPC.
 pub fn plumbing(dir: &Path, args: &[&str], input: Option<Vec<u8>>) -> Res<Output> {
     if !matches!(
@@ -602,7 +692,7 @@ pub fn plumbing(dir: &Path, args: &[&str], input: Option<Vec<u8>>) -> Res<Output
             | [
                 "cat-file",
                 "--batch-all-objects",
-                "--batch-check=%(objectname)"
+                "--batch-check=%(objectname)" | "--batch-check=%(objecttype) %(objectname)"
             ]
             | ["rev-list", "--objects", "--no-object-names", "--all", "--"]
             | [
@@ -637,6 +727,13 @@ pub fn plumbing(dir: &Path, args: &[&str], input: Option<Vec<u8>>) -> Res<Output
             | ["ls-files", "--cached", "--stage", "--debug", "-z"]
             | ["rev-parse", "--verify", "--quiet", "HEAD"]
             | ["rev-parse", "--is-shallow-repository"]
+            | [
+                "rev-list",
+                "--timestamp",
+                "--max-count=100001",
+                "--branches",
+                "--"
+            ]
             | [
                 "rev-list",
                 "--timestamp",

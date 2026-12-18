@@ -159,6 +159,27 @@ fn folder_has_no_git_claims_and_months_clamp() {
 }
 
 #[test]
+fn individual_folder_dates_include_artwork_and_documents() {
+    let tmp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let c = Candidate {
+        id: identity(tmp.path()).unwrap(),
+        path: tmp.path().into(),
+        kind: DiscoveryKind::Folder,
+        ..Default::default()
+    };
+    write(tmp.path(), "canvas.xcf", "artwork", OLD);
+    assert_eq!(assess(&c, 6, NOW).unwrap().last_write, None);
+    let art = activity::assess_individual(&c, 6, NOW).unwrap();
+    assert_eq!(art.last_write, Some(OLD as i64));
+    assert_eq!(art.confidence, "limited");
+    assert_eq!(art.recent_paths, Some(0));
+    write(tmp.path(), "budget.xlsx", "workbook", NOW as u64 - 10);
+    let updated = activity::assess_individual(&c, 6, NOW).unwrap();
+    assert_eq!(updated.last_write, Some(NOW - 10));
+    assert_eq!(updated.recent_paths, Some(1));
+}
+
+#[test]
 fn ignored_reference_and_generated_noise_are_not_source_dates() {
     let (_t, c) = fixture();
     let d = &c.path;
@@ -254,4 +275,117 @@ fn compare_git_calls() {
         );
         assert!(end - mid < mid - start);
     }
+}
+
+fn unborn() -> (tempfile::TempDir, Candidate) {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    git(temp.path(), &["init", "-q", "-b", "new"], OLD);
+    let candidate = Candidate {
+        id: identity(temp.path()).unwrap(),
+        path: temp.path().to_owned(),
+        ..Default::default()
+    };
+    assert!(!candidate.path.join(".git/index").exists());
+    (temp, candidate)
+}
+
+fn set_folder_date(dir: &Path, seconds: u64) {
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+        fs::File::options()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .unwrap()
+    };
+    #[cfg(not(windows))]
+    let handle = fs::File::open(dir).unwrap();
+    handle
+        .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+        .unwrap();
+}
+
+#[test]
+fn empty_checkout_age_is_a_limited_estimate_not_a_write() {
+    let (_temp, c) = unborn();
+    set_folder_date(&c.path, OLD);
+    let (signals, a) = activity::observe(&c, 6, NOW, &[8; 32]).unwrap();
+    assert_eq!(a.folder_modified, Some(OLD as i64), "{a:?}");
+    assert_eq!(
+        (a.last_commit, a.last_write, a.recent_paths),
+        (None, None, Some(0))
+    );
+    assert_eq!(a.rating, "review");
+    assert_eq!(a.confidence, "limited");
+    assert_eq!(a.staged, Some(false));
+    assert_eq!(a.untracked, Some(false));
+    assert_eq!(signals.local_commits, Some(0));
+    assert!(a.notes.iter().any(|s| s.contains("limited age estimate")));
+    assert!(!c.path.join(".git/index").exists());
+    set_folder_date(&c.path, NOW as u64 + 100);
+    assert_eq!(assess(&c, 6, NOW).unwrap().folder_modified, None);
+}
+
+#[test]
+fn uncommitted_source_dates_take_precedence_even_without_an_index() {
+    let (_temp, c) = unborn();
+    write(&c.path, "first.rs", "old", OLD);
+    set_folder_date(&c.path, NOW as u64);
+    let a = assess(&c, 6, NOW).unwrap();
+    assert_eq!(a.last_write, Some(OLD as i64));
+    assert_eq!(a.last_commit, None);
+    assert_eq!(a.folder_modified, None);
+    assert_eq!(a.untracked, Some(true));
+    assert_eq!(a.recent_paths, Some(0));
+    assert_eq!(a.rating, "review");
+    assert!(!c.path.join(".git/index").exists());
+    git(&c.path, &["add", "first.rs"], OLD);
+    write(&c.path, "new.rs", "recent", NOW as u64);
+    set_folder_date(&c.path, OLD);
+    let a = assess(&c, 6, NOW).unwrap();
+    assert_eq!(a.staged, Some(true));
+    assert_eq!(a.last_write, Some(NOW));
+    assert_eq!(a.recent_paths, Some(1));
+    assert_eq!(a.folder_modified, None);
+    assert_eq!(a.rating, "review");
+}
+
+#[test]
+fn ignored_files_do_not_create_dates_and_partial_paths_cannot_use_folder_dates() {
+    let (_temp, c) = unborn();
+    write(&c.path, ".gitignore", "ignored.rs\n", OLD);
+    write(&c.path, "ignored.rs", "build", NOW as u64);
+    set_folder_date(&c.path, OLD);
+    let a = assess(&c, 6, NOW).unwrap();
+    assert_eq!(a.ignored, Some(true));
+    assert_eq!((a.last_write, a.folder_modified), (None, Some(OLD as i64)));
+    assert!(!c.path.join(".git/index").exists());
+    fs::create_dir(c.path.join("nested")).unwrap();
+    git(&c.path.join("nested"), &["init", "-q"], OLD);
+    set_folder_date(&c.path, OLD);
+    let a = assess(&c, 6, NOW).unwrap();
+    assert_eq!(a.recent_paths, None);
+    assert_eq!(a.folder_modified, None);
+    assert_eq!(a.rating, "unknown");
+}
+
+#[test]
+fn unborn_head_does_not_hide_recent_history_on_another_branch() {
+    let (_temp, c) = fixture();
+    git(
+        &c.path,
+        &["commit", "--allow-empty", "-qm", "newer"],
+        NOW as u64,
+    );
+    git(&c.path, &["symbolic-ref", "HEAD", "refs/heads/unborn"], OLD);
+    let a = assess(&c, 6, NOW).unwrap();
+    assert_eq!(a.last_commit, Some(NOW), "{a:?}");
+    assert_eq!(a.last_write, Some(OLD as i64));
+    assert_eq!(a.recent_paths, Some(0));
+    assert_eq!(a.folder_modified, None);
+    assert_eq!(a.rating, "review");
 }

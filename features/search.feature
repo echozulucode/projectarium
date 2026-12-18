@@ -20,7 +20,15 @@ Feature: Finding local projects
     Then the same checkout identities appear
     And project files remain unchanged
 
-  Scenario: Evidence filters
+  Scenario: Distinguish a copy from a commit
     Given a recently copied project has no known commit date
-    When the developer filters by recent commits
-    Then the copy date does not qualify
+    When the developer compares the project dates
+    Then the commit date remains unknown
+
+  @pa_7_1
+  Scenario: Recover a search hidden by an age filter
+    Given a recent project matches "lunar" in the selected root
+    And the Older filter leaves no matches
+    When the developer clears the age filter from the empty results
+    Then the matching project appears without retyping "lunar"
+    And the search stays in the selected root
