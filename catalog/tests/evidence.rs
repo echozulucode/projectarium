@@ -288,7 +288,7 @@ mod squeaky_tests {
         "nested/scratch.tmp",   // nested negation
         "nested/generated.tmp", // tracked in index
         "old/scratch.tmp",      // in HEAD, staged removal
-        "private/build.log",
+        "secrets/build.log",    // private-looking folder
         ".env",
         "references/copy/scratch.tmp",
     ];
@@ -298,7 +298,7 @@ mod squeaky_tests {
         let root = temp.path().join("Test & β");
         init(&root);
         init(&root.join("references/copy"));
-        for p in ["nested", "old", "private"] {
+        for p in ["nested", "old", "secrets"] {
             fs::create_dir(root.join(p)).unwrap();
         }
         let personal = temp.path().join("personal");
@@ -310,7 +310,7 @@ mod squeaky_tests {
         fs::write(root.join(".git/info/exclude"), "*.log\n").unwrap();
         fs::write(
             root.join(".gitignore"),
-            "/scratch.tmp\nnested/*.tmp\nold/*.tmp\nprivate/*.log\n.env\nreferences/\n",
+            "/scratch.tmp\nnested/*.tmp\nold/*.tmp\nsecrets/*.log\n.env\nreferences/\n",
         )
         .unwrap();
         fs::write(root.join("nested/.gitignore"), "!scratch.tmp\nbuild.log\n").unwrap();
@@ -717,43 +717,58 @@ mod folder_cleanup {
     }
 
     #[test]
-    fn warnings_and_squeaky_cannot_skip_typed_confirmation() {
+    fn unselected_warnings_allow_direct_cleanup_but_squeaky_never_deletes() {
         let (_temp, cat, id, path) = fixture(true);
         for mode in [PreviewMode::Squeaky, PreviewMode::Artifacts] {
             if mode == PreviewMode::Artifacts {
                 fs::write(path.join(".venv/notes.txt"), "keep").unwrap();
             }
             let plan = cat.cleanup_options(vec![id.clone()], mode).unwrap();
-            assert!(!plan.direct_confirmation);
+            // PA-8.1: only selectable entries decide how cleanup is confirmed.
+            assert_eq!(plan.direct_confirmation, mode == PreviewMode::Artifacts);
             let entry = plan
                 .entries
                 .iter()
                 .find(|e| e.source.ends_with("node_modules"))
                 .unwrap();
             assert!(entry.recommended);
-            assert!(cat
-                .delete_artifacts(
-                    plan.operation_id.clone(),
-                    vec![entry.id.clone()],
-                    true,
-                    None,
-                    |_, _, _| {}
-                )
-                .is_err());
             if mode == PreviewMode::Squeaky {
+                assert!(cat
+                    .delete_artifacts(
+                        plan.operation_id.clone(),
+                        vec![entry.id.clone()],
+                        true,
+                        None,
+                        |_, _, _| {}
+                    )
+                    .is_err());
                 assert!(cat
                     .review_deletion(plan.operation_id.clone(), vec![entry.id.clone()])
                     .is_err());
+                assert!(cat
+                    .confirm_artifacts(
+                        plan.operation_id,
+                        vec![entry.id.clone()],
+                        true,
+                        |_, _, _| {}
+                    )
+                    .is_err());
+                assert!(entry.source.exists());
+            } else {
+                assert!(!plan.warnings.is_empty());
+                let receipt = cat
+                    .delete_artifacts(
+                        plan.operation_id,
+                        vec![entry.id.clone()],
+                        true,
+                        None,
+                        |_, _, _| {},
+                    )
+                    .unwrap();
+                assert_eq!(receipt.items[0].status, "deleted", "{receipt:?}");
+                assert!(!entry.source.exists());
+                assert!(path.join(".venv/notes.txt").exists());
             }
-            assert!(cat
-                .confirm_artifacts(
-                    plan.operation_id,
-                    vec![entry.id.clone()],
-                    true,
-                    |_, _, _| {}
-                )
-                .is_err());
-            assert!(entry.source.exists());
         }
     }
     fn review(cat: &Catalog, id: &str) -> CleanupReview {
@@ -872,7 +887,7 @@ mod folder_cleanup {
         }
     }
     #[test]
-    fn ignored_folders_require_complete_scratch_evidence_and_fresh_confirmation() {
+    fn ignored_folders_require_complete_evidence_and_fresh_confirmation() {
         let (_temp, cat, id, path) = fixture(true);
         fs::write(
             path.join(".gitignore"),
@@ -888,15 +903,12 @@ mod folder_cleanup {
             let plan = cat
                 .cleanup_options(vec![id.clone()], PreviewMode::Squeaky)
                 .unwrap();
-            assert!(!plan
+            // Deep clean (2026-12-19): a folder the project ignores is
+            // offered whole, whatever its files are called.
+            assert!(plan
                 .entries
                 .iter()
-                .any(|e| e.source.starts_with(path.join("mixed"))));
-            assert!(plan.exclusions.iter().any(|s| s.contains("mixed")));
-            assert!(!plan
-                .exclusions
-                .iter()
-                .any(|s| s.contains("notes.txt") || s.contains("build.log")));
+                .any(|e| e.source == path.join("mixed") && e.directory));
             let selected = plan
                 .entries
                 .iter()
@@ -972,12 +984,12 @@ mod folder_cleanup {
     }
 
     #[test]
-    fn no_history_does_not_authorize_squeaky_or_corrupt_repos() {
+    fn no_history_allows_deep_clean_but_not_corrupt_repos() {
         let (_temp, cat, id, path) = fixture(false);
         let plan = cat
             .cleanup_options(vec![id.clone()], PreviewMode::Squeaky)
             .unwrap();
-        assert!(plan.entries.is_empty());
+        assert!(!plan.entries.is_empty(), "{plan:?}");
         fs::create_dir_all(path.join("target/debug")).unwrap();
         fs::write(path.join("target/debug/.cargo-lock"), "").unwrap();
         fs::write(path.join("Cargo.toml"), "[package]\n").unwrap();
@@ -989,9 +1001,9 @@ mod folder_cleanup {
             .iter()
             .any(|e| e.directory && e.source.ends_with("target")));
         git(&path, &["hash-object", "-w", "draft.txt"]);
-        let plan = cat
-            .cleanup_options(vec![id], PreviewMode::Artifacts)
-            .unwrap();
-        assert!(plan.entries.is_empty());
+        for mode in [PreviewMode::Artifacts, PreviewMode::Squeaky] {
+            let plan = cat.cleanup_options(vec![id.clone()], mode).unwrap();
+            assert!(plan.entries.is_empty());
+        }
     }
 }

@@ -1,31 +1,53 @@
-Feature: Squeaky Clean exceptions
+Feature: Deep clean
   As a developer
-  I want ignored files reviewed separately
-  So that personal and reference data remain protected
+  I want to delete everything my project's .gitignore matches in one step
+  So that I get the most space back without reviewing each file
 
   Scenario: Personal rules
     Given personal excludes hide local files
-    When the developer requests Squeaky Clean choices
+    When the developer requests Deep clean choices
     Then those files are excluded from the choices
 
   Scenario: Tracked content
     Given a repository ignore rule also matches tracked content
-    When the developer confirms a reviewed ignored file
+    When the developer runs Deep clean
     Then tracked content stays in place
 
   Scenario: Reference checkout
     Given a hidden reference checkout contains unique work
-    When the developer inspects Squeaky Clean choices
+    When the developer inspects Deep clean choices
     Then the reference checkout remains blocked
 
-  Scenario: One choice for an ignored scratch folder
-    Given a repository rule ignores a folder containing only verified scratch output
-    When I request Squeaky Clean
-    Then I can select the entire folder in one step
-    And no member is listed separately
+  @pa_8_1
+  Scenario: A project without a first commit
+    Given a project has ignore rules but no commits yet
+    When I run Deep clean
+    Then everything its ignore rules match is deleted
 
-  Scenario: Keep a mixed ignored folder intact
-    Given a repository rule ignores a folder containing a build log and personal notes
-    When I request Squeaky Clean
-    Then I see one reason why the folder is excluded
-    And neither the log nor the notes can move
+  @pa_8_1
+  Scenario: Any ignored folder is removed whole
+    Given a repository rule ignores a folder of generated files
+    When I run Deep clean
+    Then the whole folder is deleted in one step
+
+  @pa_8_1
+  Scenario: A mixed ignored folder keeps what must stay
+    Given an ignored folder also holds a tracked file and a private settings file
+    When I run Deep clean
+    Then the other files in that folder are deleted
+    And the tracked file and the private settings file stay
+
+  @pa_8_1
+  Scenario: Everything is selected and summarised
+    Given a project has files matched by its ignore rules
+    When I open Deep clean
+    Then every matched item is already selected
+    And I see the total to be removed without a list of files
+    And I can open the list in the details
+
+  @pa_8_1
+  Scenario: One click, no code
+    Given I opened Deep clean
+    When I confirm it
+    Then the items are deleted
+    And I am never asked to type a code

@@ -10,7 +10,7 @@ type Props = {
 };
 
 export function size(bytes: number, signed = false) {
-  const units = ["bytes", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  const units = ["bytes", "KB", "MB", "GB", "TB", "PB"];
   let unit = 0;
   while (Math.abs(bytes) >= 1024 && unit < units.length - 1) {
     bytes /= 1024;

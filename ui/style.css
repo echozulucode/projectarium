@@ -1246,3 +1246,19 @@ dialog.report.cleanup:has([data-testid="cleanup-success"][open]) {
 .changed-output {
   color: #f0b24a;
 }
+
+/* PA-8.1: one review, grouped by outcome */
+.cleanup h3.cleanup-group {
+  margin: 12px 0 4px;
+  font-size: 0.95rem;
+}
+.cleanup-skipped {
+  margin: 10px 0;
+}
+.cleanup-skipped summary {
+  cursor: pointer;
+  color: var(--muted, inherit);
+}
+.cleanup-skipped p {
+  margin: 4px 0 0 1rem;
+}

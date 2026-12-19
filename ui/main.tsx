@@ -1,10 +1,5 @@
 import { useOutputSizes } from "./OutputSizes";
-import {
-  completedProjects,
-  reconcile,
-  remainingQueue,
-  type Batch,
-} from "./continuity";
+import { completedProjects, reconcile, type Batch } from "./continuity";
 import { useReadingPosition } from "./useReadingPosition";
 import { FolderMenu } from "./FolderMenu";
 import { Removal } from "./Removal";
@@ -530,7 +525,6 @@ type CleanupOptions = {
   entries: CleanupEntry[];
   exclusions: string[];
 };
-type CleanupReview = { plan: CleanupOptions; phrase: string };
 type ActionReceipt = {
   permanent: boolean;
   version: number;
@@ -666,6 +660,8 @@ function CleanupResult({
   const success = deleting ? "deleted" : "quarantined";
   const moved = receipt.items.filter((item) => item.status === success);
   const failed = receipt.items.filter((item) => item.status !== success);
+  const cleanedProjects = new Set(moved.map((i) => i.entry.checkout_id)).size;
+  const failedProjects = new Set(failed.map((i) => i.entry.checkout_id)).size;
   const total = deleting
     ? receipt.items.reduce((n, i) => n + i.deleted_bytes, 0)
     : moved.reduce((n, i) => n + i.entry.bytes, 0);
@@ -675,12 +671,15 @@ function CleanupResult({
       : null;
   return (
     <section data-testid="cleanup-receipt">
-      <p className="cleanup-count">
+      <p className="cleanup-count" data-testid="cleanup-summary">
         <strong>
-          {moved.length} {success}
+          {deleting ? "Cleaned " : "Moved "}
+          {cleanedProjects} {cleanedProjects === 1 ? "project" : "projects"}
         </strong>{" "}
-        · {size(total)} {deleting ? "removed" : "moved"}
-        {failed.length > 0 && " · " + failed.length + " incomplete"}
+        · {size(deleting ? reclaimed || total : total)}{" "}
+        {deleting ? "reclaimed" : "moved to quarantine"}
+        {failed.length > 0 &&
+          " · " + failedProjects + " not cleaned, see below"}
       </p>
       {deleting && (
         <p data-testid="reclaimed">
@@ -728,11 +727,44 @@ function CleanupResult({
   );
 }
 
+// Matches catalog::CHANGED. The engine reports this when the evidence for a
+// selected item moved on; the dialog then inspects again and marks the rows.
+const CHANGED = "Something changed since this review opened.";
+
+// One project the review will not touch, and the plain reason why.
+type NotCleaned = { id: string; path: string; reason: string };
+function notCleaned(snapshot: Plan, plan?: CleanupOptions): NotCleaned[] {
+  const ready = new Set(plan?.entries.map((e) => e.checkout_id));
+  const rows: NotCleaned[] = [];
+  for (const project of snapshot.projects) {
+    const own = (plan?.warnings ?? [])
+      .filter((w) => w.startsWith(project.path))
+      .map((w) =>
+        w
+          .slice(project.path.length)
+          .replace(/^ (·|\/) /, "")
+          .trim(),
+      );
+    if (!ready.has(project.id)) {
+      rows.push({
+        id: project.id,
+        path: project.path,
+        reason:
+          project.inspection.blockers[0] ??
+          own.shift() ??
+          "Nothing recognised to clean",
+      });
+    }
+    for (const reason of own)
+      rows.push({ id: project.id + reason, path: project.path, reason });
+  }
+  return rows;
+}
+
 // Keep confirmation and receipt independent of watcher refreshes.
 function Cleanup({
   result: { options, snapshot, failure, prior },
   completed,
-  continuation,
   scopeChanged,
   retry,
   checking,
@@ -743,7 +775,6 @@ function Cleanup({
 }: {
   result: InspectionResult;
   completed: (ids: Set<string>) => void;
-  continuation?: { count: number; disabled: boolean; review: () => void };
   scopeChanged: boolean;
   retry: (prior: PriorOutput) => void;
   checking: boolean;
@@ -754,49 +785,51 @@ function Cleanup({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const mode = snapshot.mode;
-  const [recoverable, setRecoverable] = useState(
-    () => !!prior && [...prior.values()].some((v) => v.recoverable),
-  );
-  const deleting = mode === "artifacts" && !recoverable;
+  const deep = mode === "squeaky";
   const [selected, setSelected] = useState<string[]>(
     () =>
       options?.entries
-        .filter(
-          (e) => e.recommended && (!prior || prior.get(outputKey(e))?.checked),
+        .filter((e) =>
+          prior
+            ? !!prior.get(outputKey(e))?.checked
+            : e.recommended || snapshot.mode === "squeaky",
         )
         .map((e) => e.id) ?? [],
   );
-  const [review, setReview] = useState<CleanupReview>();
-  const [confirmation, setConfirmation] = useState("");
   const [receipt, setReceipt] = useState<ActionReceipt>();
   const [space, setSpace] = useState<Readings>();
   const [error, setError] = useState("");
   const [stage, setStage] = useState("");
-  const [expired, setExpired] = useState(false);
-  const plan = review?.plan ?? options;
-  const direct = !!options?.direct_confirmation && !review;
-  const applying = !!stage && (!!review || direct);
-  const invalid = expired || stale || scopeChanged || !!error || checking;
+  const plan = options;
+  const applying = !!stage;
+  const invalid = stale || scopeChanged || !!error || checking;
   const [openError, setOpenError] = useState("");
   const currentKeys = new Set(options?.entries.map(outputKey));
   const missing =
     prior && options ? [...prior].filter(([key]) => !currentKeys.has(key)) : [];
+  const changed =
+    !!prior &&
+    !!options?.entries.some(
+      (e) => prior.get(outputKey(e))?.hint !== e.revision_hint,
+    );
   function recheck() {
     const previous: PriorOutput = new Map(prior);
     for (const entry of options?.entries ?? []) {
+      // Keep earlier change marks until the user confirms again.
       previous.set(outputKey(entry), {
-        hint: entry.revision_hint,
-        recoverable,
+        hint: prior?.get(outputKey(entry))?.hint ?? entry.revision_hint,
+        recoverable: false,
         checked: selected.includes(entry.id),
         source: entry.source,
       });
     }
     retry(previous);
   }
-  const bytes = plan?.entries.reduce(
-    (sum, e) => sum + (review || selected.includes(e.id) ? e.bytes : 0),
-    0,
-  );
+  const chosen = plan?.entries.filter((e) => selected.includes(e.id)) ?? [];
+  const risky = chosen.filter((e) => !e.recommended);
+  const bytes = chosen.reduce((sum, e) => sum + e.bytes, 0);
+  const projects = new Set(chosen.map((e) => e.checkout_id)).size;
+  const skipped = notCleaned(snapshot, plan);
   const reject = (e: unknown) => {
     setError(String(e));
     setStage("");
@@ -808,7 +841,7 @@ function Cleanup({
       ({ payload: [n, total, id] }) => {
         setStage((s) =>
           s
-            ? "Processing " +
+            ? "Cleaning " +
               n +
               " of " +
               total +
@@ -825,73 +858,50 @@ function Cleanup({
   }, []);
   useEffect(() => {
     dialog.current?.scrollTo(0, 0);
-    if (receipt) return;
-    const timer = setTimeout(
-      () => setExpired(true),
-      Math.max(0, (plan ?? snapshot).expires * 1000 - Date.now()),
-    );
-    return () => clearTimeout(timer);
-  }, [plan, snapshot, receipt, error]);
-  async function prepare() {
-    if (!options || !selected.length || stage || invalid || review) return;
-    setStage("Preparing the selected items…");
-    try {
-      const result = await invoke<CleanupReview>(
-        deleting ? "review_deletion" : "review_cleanup",
-        {
-          operationId: options.operation_id,
-          selected,
-        },
-      );
-      setReview(result);
-      setStage("");
-    } catch (e) {
-      reject(e);
-    }
-  }
-  const canSelect =
-    selected.length > 0 && selected.length <= 128 && !stage && !invalid;
+  }, [receipt, error]);
   const canApply =
-    (direct
-      ? canSelect
-      : !!review && !!review.phrase && confirmation === review.phrase) &&
-    !stage &&
-    !invalid &&
-    !receipt;
+    chosen.length > 0 && !stage && !invalid && !receipt && !!plan;
   async function apply() {
     if (!canApply || !plan) return;
-    setStage("Revalidating selected items…");
+    setStage("Checking the selected items again…");
     dialog.current?.scrollTo(0, 0);
     try {
       const before = await sampleSpace();
-      const result = deleting
-        ? await invoke<ActionReceipt>("delete_artifacts", {
-            operationId: plan.operation_id,
-            selected: direct ? selected : [],
-            confirmed: true,
-            confirmation: direct ? null : confirmation,
-          })
-        : direct
-          ? await invoke<ActionReceipt>("confirm_artifacts", {
-              operationId: plan.operation_id,
-              selected,
-              confirmed: true,
-            })
-          : await invoke<ActionReceipt>("apply_cleanup", {
-              operationId: plan.operation_id,
-              confirmation,
-            });
+      const result = await invoke<ActionReceipt>("confirm_cleanup", {
+        operationId: plan.operation_id,
+        selected,
+        risky: risky.map((e) => e.id),
+      });
       setSpace({ before, after: await sampleSpace() });
       setReceipt(result);
-      if (options && mode === "artifacts")
-        completed(completedProjects(options.entries, result.items));
+      completed(completedProjects(plan.entries, result.items));
       setStage("");
+      refresh();
     } catch (e) {
+      if (String(e).startsWith(CHANGED)) {
+        // Inspect again for the same projects, keep the user's choices and
+        // mark what changed. Nothing was touched, so no catalog refresh.
+        setStage("");
+        recheck();
+        return;
+      }
       reject(e);
-    } finally {
       refresh();
     }
   }
+  const title = receipt
+    ? receipt.items.some((i) => !["deleted", "quarantined"].includes(i.status))
+      ? "Cleanup finished with problems"
+      : "Cleanup complete"
+    : deep
+      ? "Deep clean"
+      : snapshot.projects.length === 1
+        ? "Clean " + (name(snapshot.projects[0].path) || "project")
+        : "Clean " + snapshot.projects.length + " projects";
+  const action =
+    (deep ? "Deep clean " : "Clean ") +
+    (projects > 1 ? projects + " projects · " : "") +
+    size(bytes);
   return (
     <dialog
       className="report cleanup"
@@ -903,23 +913,9 @@ function Cleanup({
       }}
     >
       <div className="bar">
-        <h2>
-          {receipt
-            ? receipt.items.some(
-                (i) => !["deleted", "quarantined"].includes(i.status),
-              )
-              ? "Cleanup incomplete"
-              : "Cleanup complete"
-            : review
-              ? deleting
-                ? "Confirm permanent deletion"
-                : "Confirm quarantine"
-              : mode === "artifacts"
-                ? "Clean build output"
-                : "Squeaky Clean"}
-        </h2>
+        <h2>{title}</h2>
         <button
-          data-testid={review || receipt ? "cleanup-close" : "close-report"}
+          data-testid={receipt ? "cleanup-close" : "close-report"}
           disabled={applying || checking}
           onClick={close}
         >
@@ -940,53 +936,36 @@ function Cleanup({
       )}
 
       {receipt ? (
-        <>
-          <CleanupResult receipt={receipt} space={space} />
-          {continuation && receipt.mode === "artifacts" && (
-            <button
-              className="primary"
-              data-testid="continue-cleanup"
-              disabled={continuation.disabled}
-              onClick={continuation.review}
-            >
-              {continuation.disabled
-                ? "Checking remaining projects…"
-                : "Review next " +
-                  continuation.count +
-                  (continuation.count === 1 ? " project…" : " projects…")}
-            </button>
-          )}
-        </>
+        <CleanupResult receipt={receipt} space={space} />
       ) : (
         <>
           {failure && (
             <p className="blocked" role="alert">
-              Read-only review · {failure}
+              Nothing can be cleaned right now · {failure}
             </p>
           )}
           {scopeChanged && !applying && (
             <p role="alert">
-              The selection changed. Close this review and check the remaining
-              projects.
+              The selection changed. Close this and clean the projects again.
             </p>
           )}
-          {(expired || stale) && !scopeChanged && !applying && (
-            <p role="alert">
-              {stale ? "Catalog refreshed." : "Plan expired."} Recheck before
-              continuing.
+          {stale && !scopeChanged && !applying && (
+            <p role="alert">The catalog was refreshed. Check again first.</p>
+          )}
+          {changed && !applying && (
+            <p role="alert" data-testid="cleanup-changed">
+              {CHANGED} Changed items are marked. Nothing was cleaned yet.
             </p>
           )}
-          {(invalid || failure || !plan?.entries.length) &&
-            !scopeChanged &&
-            !stage && (
-              <button
-                data-testid="recheck-output"
-                disabled={checking}
-                onClick={recheck}
-              >
-                <RefreshCw /> {checking ? "Rechecking…" : "Recheck output"}
-              </button>
-            )}
+          {(stale || failure || !!error) && !scopeChanged && !stage && (
+            <button
+              data-testid="recheck-output"
+              disabled={checking}
+              onClick={recheck}
+            >
+              <RefreshCw /> {checking ? "Checking…" : "Check again"}
+            </button>
+          )}
           {!!missing.length && (
             <div className="cleanup-warnings">
               {missing.map(([key, item]) => (
@@ -996,10 +975,8 @@ function Cleanup({
               ))}
             </div>
           )}
-          <Warnings snapshot={snapshot} extra={plan?.warnings ?? []} />
-          {mode === "artifacts" &&
+          {!deep &&
             options &&
-            !review &&
             snapshot.projects.map((project) => {
               const file = project.inspection.items.find(
                 (i) => i.group === "protected" && i.reason === "Tracked by Git",
@@ -1010,7 +987,7 @@ function Cleanup({
                     <bdi>
                       {name(project.path)} / {file.path}
                     </bdi>{" "}
-                    is tracked by Git. Keep it in place.{" "}
+                    is tracked by Git and stays in place.{" "}
                     <button
                       data-testid="open-tracked"
                       disabled={invalid || !!stage}
@@ -1029,43 +1006,34 @@ function Cleanup({
               );
             })}
           {openError && <p role="alert">{openError}</p>}
-          {mode === "squeaky" && (
-            <p className="blocked">
-              Ignored files can include personal work. Leave anything you need
-              unchecked.
-            </p>
-          )}
+
           {plan && (
             <>
               {plan.entries.length ? (
                 <>
-                  <div className="cleanup-note" data-testid="move-impact">
-                    {deleting ? (
-                      <>
-                        <strong>{size(bytes ?? 0)} selected</strong> · Permanent
-                        deletion includes local edits. Cannot be undone.
-                      </>
-                    ) : (
-                      <>
-                        <strong>{size(bytes ?? 0)} to quarantine</strong> · No
-                        disk space is freed.
-                        <code dir="ltr">
-                          {plan.entries[0].destination.replace(
-                            /[\\/][^\\/]+$/,
-                            "",
-                          )}
-                        </code>
-                      </>
-                    )}
-                  </div>
-                  <div
-                    className="move-list"
-                    key={review ? "confirm" : "choose"}
+                  <p className="cleanup-note" data-testid="cleanup-ready">
+                    <strong>
+                      {size(bytes)} from {projects}{" "}
+                      {projects === 1 ? "project" : "projects"}
+                    </strong>
+                    {chosen.length < plan.entries.length &&
+                      " · " +
+                        (plan.entries.length - chosen.length) +
+                        " unticked in the list"}
+                  </p>
+                  <details
+                    className="cleanup-items"
+                    data-testid="cleanup-items"
+                    open={changed}
                   >
-                    {plan.entries.map((entry) => (
-                      <section key={entry.id}>
-                        <label className="output-row">
-                          {!review && (
+                    <summary>
+                      What will be deleted · {plan.entries.length}{" "}
+                      {plan.entries.length === 1 ? "item" : "items"}
+                    </summary>
+                    <div className="move-list">
+                      {plan.entries.map((entry) => (
+                        <section key={entry.id}>
+                          <label className="output-row">
                             <input
                               type="checkbox"
                               data-testid="cleanup-entry"
@@ -1080,154 +1048,113 @@ function Cleanup({
                                 )
                               }
                             />
-                          )}
-                          {entry.directory ? (
-                            <Folder size={17} />
-                          ) : (
-                            <FileText size={17} />
-                          )}
-                          <strong>
-                            <bdi>{name(entry.source)}</bdi>
-                            {prior &&
-                              prior.get(outputKey(entry))?.hint !==
-                                entry.revision_hint && (
-                                <small className="changed-output">
-                                  {" "}
-                                  {prior.has(outputKey(entry))
-                                    ? "Changed"
-                                    : "New"}{" "}
-                                  · Eligible
-                                </small>
-                              )}
-                          </strong>
-                          <span>
-                            {entry.directory ? "Entire folder" : "File"} ·{" "}
-                            {size(entry.bytes)}
-                          </span>
-                        </label>
-                        <small className="output-path">
-                          <bdi>{entry.source}</bdi>
-                        </small>
-                      </section>
-                    ))}
-                  </div>
-                  {!review && selected.length > 128 && (
-                    <p role="alert">Select up to 128 items at a time.</p>
-                  )}
-                  <div className="cleanup-controls">
-                    {plan.entries.length > 1 && (
-                      <strong>
-                        {review ? plan.entries.length : selected.length}{" "}
-                        selected
-                      </strong>
-                    )}
-                    {direct ? (
-                      <button
-                        data-testid="cleanup-apply"
-                        className="primary"
-                        disabled={!canApply}
-                        onClick={apply}
-                      >
-                        {deleting ? "Delete permanently" : "Move to quarantine"}
-                      </button>
-                    ) : !review ? (
-                      <button
-                        data-testid="cleanup-review"
-                        className="primary"
-                        disabled={!canSelect}
-                        onClick={prepare}
-                      >
-                        Review selection
-                      </button>
-                    ) : (
-                      <>
-                        {plan.entries.length > 1 && (
-                          <small>
-                            An interruption can leave cleanup incomplete.
+                            {entry.directory ? (
+                              <Folder size={17} />
+                            ) : (
+                              <FileText size={17} />
+                            )}
+                            <strong>
+                              <bdi>
+                                {snapshot.projects.length > 1 &&
+                                  (name(
+                                    snapshot.projects.find(
+                                      (p) => p.id === entry.checkout_id,
+                                    )?.path ?? "",
+                                  ) ?? "") + " / "}
+                                {name(entry.source)}
+                              </bdi>
+                              {prior &&
+                                prior.get(outputKey(entry))?.hint !==
+                                  entry.revision_hint && (
+                                  <small
+                                    className="changed-output"
+                                    data-testid="changed-output"
+                                  >
+                                    {" "}
+                                    {prior.has(outputKey(entry))
+                                      ? "Changed"
+                                      : "New"}
+                                  </small>
+                                )}
+                            </strong>
+                            <span>
+                              {entry.directory ? "Folder" : "File"} ·{" "}
+                              {size(entry.bytes)}
+                            </span>
+                          </label>
+                          <small className="output-path">
+                            <bdi>{entry.source}</bdi>
                           </small>
-                        )}
-                        <label>
-                          Type{" "}
-                          <strong data-testid="cleanup-phrase">
-                            {review.phrase}
-                          </strong>{" "}
-                          to confirm.
-                          <input
-                            data-testid="cleanup-confirm"
-                            autoComplete="off"
-                            spellCheck={false}
-                            value={confirmation}
-                            disabled={invalid || !!stage}
-                            onChange={(e) => setConfirmation(e.target.value)}
-                          />
-                        </label>
-                        <button
-                          className="quarantine"
-                          data-testid="cleanup-apply"
-                          disabled={!canApply}
-                          onClick={apply}
-                        >
-                          {deleting
-                            ? "Delete permanently"
-                            : "Move to quarantine"}
-                        </button>
-                      </>
-                    )}
+                        </section>
+                      ))}
+                    </div>
+                  </details>
+                  <div className="cleanup-controls">
+                    <small data-testid="move-impact">
+                      {deep
+                        ? "Deletes build folders and everything your .gitignore matches. Tracked files, nested repositories and files that look like keys or .env settings stay. This can't be undone."
+                        : "Build output is deleted and can be rebuilt. It isn't moved to the Recycle Bin."}
+                    </small>
+                    <button
+                      data-testid="cleanup-apply"
+                      className="primary"
+                      disabled={!canApply}
+                      onClick={apply}
+                    >
+                      {action}
+                    </button>
                   </div>
                 </>
               ) : (
-                <p>No items qualify for cleanup.</p>
+                <p>
+                  {deep
+                    ? "No ignored files can be removed."
+                    : "Nothing to clean."}
+                </p>
               )}
             </>
           )}
-          {!review && (
-            <button
-              type="button"
-              className="switch-cleanup"
-              data-testid={
-                mode === "artifacts" ? "preview-squeaky" : "preview-artifacts"
-              }
-              disabled={!!stage || stale || scopeChanged}
-              onClick={() =>
-                switchMode(mode === "artifacts" ? "squeaky" : "artifacts")
-              }
-            >
-              {mode === "artifacts" ? "Squeaky Clean…" : "Build output only…"}
-            </button>
+          {!!skipped.length && (
+            <details className="cleanup-skipped" data-testid="not-cleaned">
+              <summary>
+                Not cleaned · {skipped.length}{" "}
+                {skipped.length === 1 ? "item" : "items"}
+              </summary>
+              {skipped.map((row) => (
+                <p key={row.id}>
+                  <strong title={row.path}>
+                    <bdi>{name(row.path)}</bdi>
+                  </strong>{" "}
+                  · {row.reason}
+                </p>
+              ))}
+            </details>
           )}
-          <details
-            key={review ? "approved" : "draft"}
-            className="cleanup-evidence"
-            data-testid="cleanup-evidence"
+          <button
+            type="button"
+            className="switch-cleanup"
+            data-testid={deep ? "preview-artifacts" : "preview-squeaky"}
+            disabled={!!stage || stale || scopeChanged}
+            onClick={() => switchMode(deep ? "artifacts" : "squeaky")}
           >
+            {deep
+              ? "Back to Clean: build, package and cache folders only…"
+              : "Deep clean: also remove files matched by .gitignore…"}
+          </button>
+          <details className="cleanup-evidence" data-testid="cleanup-evidence">
             <summary>
               Details
               {plan?.exclusions.length
-                ? " · " + plan.exclusions.length + " excluded"
+                ? " · " + plan.exclusions.length + " kept"
                 : ""}
             </summary>
+            <p>Checked {when(snapshot.checked)}</p>
             <p>
-              Checked {when(snapshot.checked)} · Expires{" "}
-              {when((plan ?? snapshot).expires)}
-            </p>
-            {mode === "artifacts" && !review && !!plan?.entries.length && (
-              <label>
-                <input
-                  type="checkbox"
-                  data-testid="keep-output-copy"
-                  checked={recoverable}
-                  disabled={invalid || !!stage}
-                  onChange={(e) => setRecoverable(e.target.checked)}
-                />
-                Move to quarantine instead (frees no space)
-              </label>
-            )}
-            <p>
-              Sizes are logical file sizes. Whole folders include local edits.
-              Items are checked again before cleanup.
+              Sizes are file sizes. Every item is checked again right before it
+              is cleaned.
             </p>
             {plan?.entries.map((entry) => (
-              <FileMove key={entry.id} entry={entry} deleting={deleting} />
+              <FileMove key={entry.id} entry={entry} deleting={!deep} />
             ))}
             {plan && <Exclusions items={plan.exclusions} />}
             <code>
@@ -1819,7 +1746,6 @@ function App() {
   const [queue, setQueue] = useState<{ id: string; path: string }[]>();
   const [sort, setSort] = useState("priority");
   const [expanded, setExpanded] = useState(true);
-  const [part, setPart] = useState(0);
   const [loadedQuery, setLoadedQuery] = useState("");
   const [version, bump] = useState(0);
   useEffect(() => {
@@ -1877,7 +1803,6 @@ function App() {
   const showView = (next: string, filter = "") => {
     setFinding(next);
     setRating(filter);
-    setPart(0);
     setBatch({});
     select("");
   };
@@ -2130,7 +2055,6 @@ function App() {
     for (const key of removed) delete next[key];
     updateBatch(next);
     setDropped((count) => count + removed.length);
-    setPart(0);
   }, [batch, rows, busy, loadedQuery, queryKey]);
   const includesSingle = selectable.some(
     (row) => batch[row.candidate.id] && individual(row),
@@ -2140,17 +2064,6 @@ function App() {
     ? rechecking
     : !!rating && ids.some((key) => previous[key] && !fresh[key]);
   const batchLocked = locked || refreshingScope || !saved;
-  const group = Math.min(part, Math.max(0, Math.ceil(ids.length / 32) - 1));
-  const start = group * 32;
-  const subset = ids.slice(start, start + 32);
-  const remaining = cleanup?.queue
-    ? remainingQueue(
-        cleanup.queue,
-        ids,
-        cleanup.result.snapshot.projects.map((p) => p.id),
-      )
-    : [];
-  const following = remaining.slice(0, 32);
   const checkbox = (row: Project) => (
     <input
       type="checkbox"
@@ -2163,7 +2076,6 @@ function App() {
         const next = { ...batch };
         if (e.target.checked) next[row.candidate.id] = row.candidate.path;
         else delete next[row.candidate.id];
-        setPart(0);
         setBatch(next);
       }}
     />
@@ -2246,7 +2158,6 @@ function App() {
   useEffect(() => {
     setFinding((prev) => (prev === "duplicates" ? prev : ""));
     setBatch({});
-    setPart(0);
   }, [text, license, root]);
   async function inspect(
     mode: Mode,
@@ -2267,6 +2178,8 @@ function App() {
         result = { snapshot, options };
       } catch (e) {
         if (token !== epoch.current) return;
+        // The fallback snapshot is bounded; larger selections report the error.
+        if (targets.length > 32) throw e;
         const snapshot = await invoke<Plan>("preview", { ids: targets, mode });
         result = { snapshot, failure: String(e) };
       }
@@ -2544,7 +2457,20 @@ function App() {
         </button>
       </header>
       <div className="workspace">
-        <FolderMenu rows={rows} roots={roots} />
+        <FolderMenu
+          rows={rows}
+          roots={roots}
+          onClean={(key, mode) => inspect(mode, [key])}
+          cleanBlocked={(key) => {
+            const row = rows.find((r) => r.candidate.id === key);
+            if (!row) return "This project is no longer listed.";
+            if (busy || job) return "Wait for the current task to finish.";
+            if (row.stale) return "Refresh this location first.";
+            if (individual(row) || observed[key]?.protected)
+              return "This project is protected from cleanup.";
+            return undefined;
+          }}
+        />
         {facets && roots.length > 0 && (
           <aside>
             <div
@@ -2746,23 +2672,7 @@ function App() {
                     Object.entries(current).filter(([key]) => !done.has(key)),
                   ),
                 );
-                setPart(0);
               }}
-              continuation={
-                following.length
-                  ? {
-                      count: following.length,
-                      disabled: batchLocked || includesSingle,
-                      review: () =>
-                        void inspect(
-                          "artifacts",
-                          following,
-                          undefined,
-                          remaining,
-                        ),
-                    }
-                  : undefined
-              }
               retry={(prior) =>
                 void inspect(
                   cleanup.result.snapshot.mode,
@@ -2939,7 +2849,6 @@ function App() {
                       bulk.every((r) => batch[r.candidate.id])
                     }
                     onClick={() => {
-                      setPart(0);
                       setBatch(
                         Object.fromEntries(
                           bulk.map((r) => [r.candidate.id, r.candidate.path]),
@@ -2977,32 +2886,15 @@ function App() {
                       <button disabled={!!job} onClick={() => setBatch({})}>
                         Clear
                       </button>
-                      {!includesSingle && ids.length > 32 && (
-                        <select
-                          aria-label="Cleanup review group"
-                          value={group}
-                          onChange={(e) => setPart(Number(e.target.value))}
-                        >
-                          {Array.from(
-                            { length: Math.ceil(ids.length / 32) },
-                            (_, i) => (
-                              <option key={i} value={i}>
-                                Cleanup {i * 32 + 1}–
-                                {Math.min(ids.length, (i + 1) * 32)}
-                              </option>
-                            ),
-                          )}
-                        </select>
-                      )}
                       {!includesSingle && (
                         <button
                           data-testid="batch-cleanup"
-                          disabled={batchLocked || !subset.length}
+                          disabled={batchLocked || !ids.length}
                           onClick={() =>
-                            inspect("artifacts", subset, undefined, ids)
+                            inspect("artifacts", ids, undefined, ids)
                           }
                         >
-                          Review cleanup…
+                          Clean…
                         </button>
                       )}
                       <button
@@ -3026,7 +2918,7 @@ function App() {
                           ? "Keepers excluded from bulk selection"
                           : rows.length > selectable.length
                             ? "Stale projects excluded"
-                            : "Select projects to review cleanup or archives"}
+                            : "Select projects to clean or archive"}
                     </small>
                   )}
                 </div>
@@ -3128,7 +3020,6 @@ function App() {
                           next[r.candidate.id] = r.candidate.path;
                       }
                       setBatch(next);
-                      setPart(0);
                     }}
                   />
                 ) : browsingOlder ? (
@@ -3494,7 +3385,7 @@ function App() {
                             data-testid="review-cleanup"
                             onClick={() => inspect("artifacts", [id])}
                           >
-                            Review cleanup…
+                            Clean…
                           </button>
                         )}
                         <button

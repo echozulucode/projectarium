@@ -384,6 +384,23 @@ async fn confirm_artifacts(
 }
 
 #[tauri::command]
+async fn confirm_cleanup(
+    app: AppHandle,
+    cat: State<'_, Catalog>,
+    operation_id: String,
+    selected: Vec<String>,
+    risky: Vec<String>,
+) -> Res<ActionReceipt> {
+    let cat = cat.inner().clone();
+    blocking(move || {
+        cat.confirm_cleanup(operation_id, selected, risky, |ordinal, total, id| {
+            let _ = app.emit("cleanup-progress", (ordinal, total, id));
+        })
+    })
+    .await
+}
+
+#[tauri::command]
 async fn review_cleanup(
     cat: State<'_, Catalog>,
     operation_id: String,
@@ -552,6 +569,7 @@ fn main() {
             preview,
             cleanup_options,
             confirm_artifacts,
+            confirm_cleanup,
             review_deletion,
             delete_artifacts,
             review_cleanup,

@@ -8,6 +8,9 @@ use std::{
 
 const SNAPSHOT_SECONDS: i64 = 900;
 const MAX_BATCH: usize = 32;
+/// Cleanup inspects larger selections in chunks of `MAX_BATCH`. Each chunk is
+/// an ordinary bounded snapshot; the merged plan is only a container.
+pub(super) const MAX_CLEANUP: usize = 1000;
 
 pub(super) fn now() -> Res<i64> {
     Ok(SystemTime::now()
@@ -165,6 +168,49 @@ impl Catalog {
         );
         Ok(plan)
     }
+    /// One snapshot for any cleanup selection up to `MAX_CLEANUP` checkouts.
+    /// Progress counts across the whole selection, not per chunk.
+    pub(super) fn preview_chunks(
+        &self,
+        ids: Vec<String>,
+        mode: PreviewMode,
+        progress: impl Fn(usize, usize, &str),
+    ) -> Res<PreviewPlan> {
+        let mut seen = HashSet::new();
+        let ids = ids
+            .into_iter()
+            .filter(|id| seen.insert(id.clone()))
+            .collect::<Vec<_>>();
+        if ids.is_empty() || ids.len() > MAX_CLEANUP {
+            return Err(format!("Select 1 to {MAX_CLEANUP} checkouts"));
+        }
+        let total = ids.len();
+        let mut merged: Option<PreviewPlan> = None;
+        for (n, chunk) in ids.chunks(MAX_BATCH).enumerate() {
+            let offset = n * MAX_BATCH;
+            let part = self.preview_with_progress(chunk.to_vec(), mode, |i, _, id| {
+                progress(offset + i, total, id)
+            })?;
+            match &mut merged {
+                None => merged = Some(part),
+                Some(plan) => {
+                    plan.checked = plan.checked.min(part.checked);
+                    plan.expires = plan.expires.min(part.expires);
+                    plan.projects.extend(part.projects);
+                }
+            }
+        }
+        let mut plan = merged.ok_or("Nothing to inspect")?;
+        if total > MAX_BATCH {
+            plan.operation_id = String::new();
+            plan.operation_id = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&plan).map_err(err)?)
+            );
+        }
+        Ok(plan)
+    }
+
     fn inspect_live(&self, c: &Candidate, mode: PreviewMode) -> Res<(Revision, Inspection)> {
         if !matches!(c.kind, DiscoveryKind::Git | DiscoveryKind::Nested) {
             return Err("Preview requires an independent Git checkout. Folder projects, bare repositories, linked worktrees and submodules are protected.".into());
@@ -176,12 +222,10 @@ impl Catalog {
         if revision(&c.path)? != before {
             return Err("HEAD or tracked index changed during inspection. Retry.".into());
         }
-        if before.head.is_none() {
-            if !policy::initial(&c.path) {
-                report.blockers.push("Git history or staged files could not be verified. Check the repository for missing or unexpected objects.".into());
-            } else if mode == PreviewMode::Squeaky {
-                report.blockers.push("No first commit. Squeaky Clean needs a saved Git baseline to protect your work. Try ordinary artifact cleanup instead.".into());
-            }
+        // Both scopes work without a first commit; tracked and staged
+        // files are still taken from the index.
+        if before.head.is_none() && !policy::initial(&c.path) {
+            report.blockers.push("Git history or staged files could not be verified. Check the repository for missing or unexpected objects.".into());
         }
         match fs::symlink_metadata(c.path.join(".git/worktrees")) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),

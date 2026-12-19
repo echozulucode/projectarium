@@ -14,7 +14,16 @@ type Move = {
   available: boolean;
   directory: boolean;
 };
-type Results = { moves: Move[]; incomplete: number };
+type Deletion = {
+  id: string;
+  operation_id: string;
+  source: string;
+  finished: number;
+  bytes: number;
+  reclaimed: number;
+  directory: boolean;
+};
+type Results = { moves: Move[]; deletions?: Deletion[]; incomplete: number };
 
 export function OpenLocation({
   item,
@@ -107,6 +116,9 @@ export function CleanupHistory({ close }: { close: () => void }) {
       .catch((e) => setError(String(e)));
   }, []);
   const visible = result?.moves.filter((item) => matchesPath(query, item));
+  const deleted = (result?.deletions ?? []).filter((item) =>
+    matchesPath(query, { source: item.source, destination: "" }),
+  );
   return (
     <dialog
       className="report archive"
@@ -132,13 +144,32 @@ export function CleanupHistory({ close }: { close: () => void }) {
           Incomplete or unreadable receipts skipped ({result.incomplete})
         </p>
       )}
-      {visible?.length === 0 && (
+      {visible?.length === 0 && !deleted.length && (
         <p>
-          {result?.moves.length
-            ? "No matching moves."
-            : "No items moved to quarantine."}
+          {result?.moves.length || result?.deletions?.length
+            ? "No matching cleanups."
+            : "No cleanups yet."}
         </p>
       )}
+      {deleted.map((item) => (
+        <section
+          data-testid="cleanup-deletion"
+          className="inspection"
+          key={item.operation_id + item.id}
+        >
+          <h3>{item.source.split(/[\\/]/).slice(-2).join(" / ")}</h3>
+          <p>
+            Cleaned {new Date(item.finished * 1000).toLocaleString()} ·{" "}
+            {size(item.reclaimed || item.bytes)} reclaimed · Deleted permanently
+          </p>
+          <dl>
+            <dt>Original</dt>
+            <dd>
+              <code>{item.source}</code>
+            </dd>
+          </dl>
+        </section>
+      ))}
       {visible?.map((item) => (
         <section
           data-testid="cleanup-move"

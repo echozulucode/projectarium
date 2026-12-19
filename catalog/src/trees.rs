@@ -126,6 +126,8 @@ mod windows {
         handles: BTreeMap<String, File>,
         pending: BTreeSet<String>,
         shared: SharedPaths,
+        /// A Deep clean folder: any ordinary names, every file hashed.
+        generic: bool,
     }
 
     fn safe(path: &Path, shared: &SharedPaths) -> Res<fs::Metadata> {
@@ -164,7 +166,9 @@ mod windows {
                     || !name.is_ascii()
                     || !names.insert(name.to_ascii_lowercase())
                     || name.contains('~')
-                    || (name.starts_with('.')
+                    || (self.generic && crate::policy::private(&name))
+                    || (!self.generic
+                        && name.starts_with('.')
                         && !matches!(
                             name.as_str(),
                             ".package-lock.json"
@@ -276,6 +280,31 @@ mod windows {
             Ok(data)
         }
 
+        /// Like `claim`, but streams the digest so large files are not held
+        /// in memory.
+        fn claim_hash(&mut self, path: &str, limit: u64) -> Res<()> {
+            if !self.pending.remove(path) {
+                return Err(UNKNOWN.into());
+            }
+            let mut base = path;
+            while let Some((dir, _)) = base.rsplit_once('/') {
+                self.claim_dir(dir)?;
+                base = dir;
+            }
+            let mut h = self.handles.get(path).ok_or(UNKNOWN)?;
+            let meta = h.metadata().map_err(err)?;
+            if !meta.is_file() || meta.len() > limit {
+                return Err(UNKNOWN.into());
+            }
+            let mut digest = Sha256::new();
+            let read = std::io::copy(&mut (&mut h).take(limit + 1), &mut digest).map_err(err)?;
+            if read != meta.len() {
+                return Err(UNKNOWN.into());
+            }
+            self.tree.entries.get_mut(path).ok_or(UNKNOWN)?.2 = Some(digest.finalize().into());
+            Ok(())
+        }
+
         fn text(&mut self, path: &str) -> Res<String> {
             String::from_utf8(self.claim(path, 4 * 1024 * 1024)?).map_err(err)
         }
@@ -316,9 +345,10 @@ mod windows {
         check: &dyn Fn() -> Res<()>,
         removed: &mut Removed,
     ) -> Res<()> {
-        validate_name(relative)?;
-        if expected.scratch.is_some() {
-            return Err("Scratch deletion forbidden".into());
+        // A Deep clean folder has every member hashed and claimed; any
+        // other folder must be a recognised dependency layout.
+        if expected.scratch.is_none() {
+            validate_name(relative)?;
         }
         let _parents = quarantine::archive_directory(root)?;
         let dir = root.join(relative);
@@ -444,6 +474,7 @@ mod windows {
             handles: BTreeMap::new(),
             pending: BTreeSet::new(),
             shared,
+            generic: scratch.is_some(),
         };
         layout.collect(&dir, "")?;
         if layout.links.values().any(|(total, inside)| total != inside) {
@@ -451,7 +482,12 @@ mod windows {
         }
         if let Some(files) = scratch {
             for file in &files {
-                layout.claim(file, 16 * 1024 * 1024)?;
+                layout.claim_hash(file, 1024 * 1024 * 1024)?;
+            }
+            // Empty subfolders belong to the reviewed folder too.
+            let rest = layout.pending.iter().cloned().collect::<Vec<_>>();
+            for dir in rest {
+                layout.claim_dir(&dir)?;
             }
             layout.tree.scratch = Some(files);
         } else if relative == "target" {

@@ -1,13 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { Copy, FolderOpen } from "lucide-react";
+import { Copy, FolderOpen, Sparkles, Trash2 } from "lucide-react";
 import type { Project } from "./main";
 import "./FolderMenu.css";
 
 type Props = {
   rows: Project[];
   roots: { root: { id: string; path: string }; last: { outcome: string } }[];
+  /** Opens the Clean or Deep clean review for a project. */
+  onClean?: (id: string, mode: "artifacts" | "squeaky") => void;
+  /** Why a project can't be cleaned right now, or nothing when it can. */
+  cleanBlocked?: (id: string) => string | undefined;
 };
 type Target = {
   id: string;
@@ -20,7 +24,7 @@ type Target = {
 const selector =
   "[data-checkout],[data-include],[data-location],[data-folder-id]";
 
-export function FolderMenu({ rows, roots }: Props) {
+export function FolderMenu({ rows, roots, onClean, cleanBlocked }: Props) {
   const [target, setTarget] = useState<Target>();
   const [error, setError] = useState("");
   const menu = useRef<HTMLDivElement>(null);
@@ -188,6 +192,35 @@ export function FolderMenu({ rows, roots }: Props) {
       >
         <FolderOpen aria-hidden /> Open in Explorer
       </button>
+      {project && onClean && (
+        <>
+          <div className="folder-menu-separator" role="separator" />
+          {(
+            [
+              ["artifacts", "clean-folder", "Clean…", Sparkles],
+              ["squeaky", "deep-clean-folder", "Deep clean…", Trash2],
+            ] as const
+          ).map(([mode, test, label, Icon]) => {
+            const blocked = cleanBlocked?.(project.candidate.id);
+            return (
+              <button
+                key={mode}
+                role="menuitem"
+                tabIndex={-1}
+                data-testid={test}
+                disabled={!!blocked}
+                title={blocked}
+                onClick={() => {
+                  setTarget(undefined);
+                  onClean(project.candidate.id, mode);
+                }}
+              >
+                <Icon aria-hidden /> {label}
+              </button>
+            );
+          })}
+        </>
+      )}
       {error && <div role="alert">{error}</div>}
     </div>,
     document.body,

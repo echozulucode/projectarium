@@ -10,8 +10,9 @@ use std::{
 };
 
 mod actions;
+pub use actions::CHANGED;
 mod history;
-pub use history::{CleanupHistory, CleanupMove};
+pub use history::{CleanupDeletion, CleanupHistory, CleanupMove};
 mod archive;
 mod codec;
 mod keepers;

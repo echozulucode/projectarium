@@ -6,7 +6,46 @@ use std::{collections::HashSet, io::Read};
 #[derive(Serialize, Default)]
 pub struct CleanupHistory {
     pub moves: Vec<CleanupMove>,
+    /// Permanent cleanups. Shown for the record; nothing can be reopened.
+    pub deletions: Vec<CleanupDeletion>,
     pub incomplete: usize,
+}
+
+#[derive(Serialize)]
+pub struct CleanupDeletion {
+    pub operation_id: String,
+    pub finished: i64,
+    pub id: String,
+    pub source: PathBuf,
+    pub directory: bool,
+    pub bytes: u64,
+    pub reclaimed: u64,
+}
+
+#[derive(Deserialize)]
+struct DeletedEntry {
+    id: String,
+    source: PathBuf,
+    #[serde(default)]
+    directory: bool,
+}
+
+#[derive(Deserialize)]
+struct DeletedRow {
+    entry: DeletedEntry,
+    status: String,
+    deleted_bytes: u64,
+    reclaimed_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct DeletedSummary {
+    version: u32,
+    operation_id: String,
+    receipt_path: PathBuf,
+    finished: i64,
+    permanent: bool,
+    items: Vec<DeletedRow>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -79,6 +118,50 @@ fn matches_object(path: &Path, entry: &MovedEntry) -> bool {
 }
 
 impl Catalog {
+    /// Read the summary line of a permanent cleanup ledger. Rows are display
+    /// evidence only; no path from a ledger is ever opened.
+    fn completed_deletions(&self, op: &str) -> Res<Vec<CleanupDeletion>> {
+        if !valid(op) {
+            return Err("Invalid cleanup operation".into());
+        }
+        let base = self.home.join(format!("cleanup-{op}"));
+        checked_directory(&base)?;
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        source::open_file(&base, "receipt.jsonl")?
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(err)?;
+        let invalid = "Incomplete or inconsistent cleanup receipt";
+        if bytes.len() as u64 > LIMIT {
+            return Err(invalid.into());
+        }
+        let text = std::str::from_utf8(&bytes).map_err(err)?;
+        let summary: DeletedSummary =
+            serde_json::from_str(text.lines().next_back().ok_or(invalid)?).map_err(err)?;
+        if summary.version != 1
+            || !summary.permanent
+            || summary.operation_id != op
+            || summary.receipt_path != base.join("receipt.jsonl")
+        {
+            return Err(invalid.into());
+        }
+        Ok(summary
+            .items
+            .into_iter()
+            .filter(|row| matches!(row.status.as_str(), "deleted" | "partial"))
+            .map(|row| CleanupDeletion {
+                operation_id: op.into(),
+                finished: summary.finished,
+                id: row.entry.id,
+                source: row.entry.source,
+                directory: row.entry.directory,
+                bytes: row.deleted_bytes,
+                reclaimed: row.reclaimed_bytes,
+            })
+            .collect())
+    }
+
     fn completed_moves(&self, op: &str) -> Res<Vec<CleanupMove>> {
         if !valid(op) {
             return Err("Invalid cleanup operation".into());
@@ -156,9 +239,21 @@ impl Catalog {
                     Ok(rows) => history.moves.extend(rows),
                     Err(_) => history.incomplete += 1,
                 }
+            } else if let Some(op) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("cleanup-"))
+                .filter(|s| valid(s))
+            {
+                match self.completed_deletions(op) {
+                    Ok(rows) => history.deletions.extend(rows),
+                    Err(_) => history.incomplete += 1,
+                }
             }
         }
         history.moves.sort_by_key(|m| std::cmp::Reverse(m.finished));
+        history
+            .deletions
+            .sort_by_key(|d| std::cmp::Reverse(d.finished));
         Ok(history)
     }
 

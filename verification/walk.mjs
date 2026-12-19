@@ -507,6 +507,7 @@ async function folderMenuWalk(command, evaluate, until, native) {
   const project = "document.querySelector('.card[data-checkout]')";
   const rootId = run("roots").find((r) => r.root.path === a).root.id;
   const location = `document.querySelector('[data-location="${rootId}"]')`;
+  const el = (id) => "document.querySelector('[data-testid=" + id + "]')";
   const menu = "document.querySelector('[role=menu][data-testid=folder-menu]')";
   const item = (id) =>
     menu + "?.querySelector('[role=menuitem][data-testid=" + id + "]')";
@@ -575,8 +576,28 @@ async function folderMenuWalk(command, evaluate, until, native) {
   await evaluate(open + ".click()");
   native("-Fixture", a, "-Explorer");
   await until("!" + menu);
+  // Projects offer Clean and Deep clean; locations do not. Opening the
+  // review only inspects; nothing is cleaned here.
+  await rightClick(location);
+  assert(!(await evaluate("!!" + item("clean-folder"))));
+  await key("Escape", 27);
+  await until("!" + menu);
+  for (const [test, scope] of [
+    ["clean-folder", "preview-squeaky"],
+    ["deep-clean-folder", "preview-artifacts"],
+  ]) {
+    await rightClick(project);
+    await until(item(test) + "?.matches(':enabled')");
+    await evaluate(item(test) + ".click()");
+    await until(
+      "!" + menu + " && !!" + el(scope) + " && !" + el("cleanup-receipt"),
+    );
+    await evaluate(el("close-report") + ".click()");
+    await until("!document.querySelector('dialog[open]')");
+  }
+  assert(existsSync(repo));
   console.log(
-    "Project and root paths copied to mock, keyboard focus and native Explorer OK",
+    "Project and root paths copied to mock, keyboard focus, native Explorer, and Clean and Deep clean from the menu OK",
   );
 }
 
@@ -763,35 +784,29 @@ async function desktop(rows, assessment, reopened = false) {
           await press("archive-close");
           const cleanupStart = Date.now();
           await press("cleanup-history");
-          await count("cleanup-move", 1);
+          // PA-8.1: Clean deletes build output permanently and records it.
+          await count("cleanup-deletion", 1);
           await search("Skip");
-          await count("cleanup-move", 0);
+          await count("cleanup-deletion", 0);
           await search("TWIN");
-          await count("cleanup-move", 1);
-          const op = readdirSync(home).find((n) => n.startsWith("quarantine-"));
-          const moved = JSON.parse(
+          await count("cleanup-deletion", 1);
+          const op = readdirSync(home).find((n) => n.startsWith("cleanup-"));
+          const deleted = JSON.parse(
             readFileSync(join(home, op, "receipt.jsonl"), "utf8")
               .trim()
               .split("\n")
               .at(-1),
           ).items[0].entry;
-          assert.equal(moved.source, join(twins[0], "target"));
-          const text = await evaluate(el("cleanup-move") + ".innerText");
+          assert.equal(deleted.source, join(twins[0], "target"));
+          const text = await evaluate(el("cleanup-deletion") + ".innerText");
           assert(
-            text.includes(moved.source) && text.includes(moved.destination),
+            text.includes(deleted.source) && /Deleted permanently/.test(text),
           );
-          await press("open-cleanup");
-          await verifyExplorer(moved.destination);
+          assert(!(await evaluate("!!" + el("open-cleanup"))));
           console.log(
-            "Restarted Explorer checks (ms)",
+            "Restarted history checks (ms)",
             cleanupStart - started,
             Date.now() - cleanupStart,
-          );
-          renameSync(moved.destination, moved.destination + ".saved");
-          mkdirSync(moved.destination);
-          await press("open-cleanup");
-          await until(
-            "document.querySelector('dialog [role=alert]')?.innerText.includes('Cannot verify')",
           );
           await press("cleanup-history-close");
           return;
@@ -911,11 +926,8 @@ async function desktop(rows, assessment, reopened = false) {
         );
         await press("review-cleanup");
         await count("cleanup-evidence", 1);
-        await evaluate(el("cleanup-evidence") + ".open=true");
-        await press("keep-output-copy");
-        await until(
-          el("cleanup-apply") + ".innerText.includes('Move to quarantine')",
-        );
+        assert(!(await evaluate("!!" + el("keep-output-copy"))));
+        await until(el("cleanup-apply") + ".innerText.startsWith('Clean ')");
         await press("cleanup-apply");
         await count("cleanup-receipt", 1);
         await press("cleanup-close");
@@ -1046,49 +1058,28 @@ async function desktop(rows, assessment, reopened = false) {
           "document.querySelectorAll('[data-testid=cleanup-entry]:checked').length===" +
             n,
         );
-      await entries(32);
-      console.log("32 fresh choices");
-      await press("cleanup-apply");
-      await until("!!" + el("cleanup-receipt"));
-      assert.match(
-        await evaluate(el("cleanup-receipt") + ".innerText"),
-        /32 deleted/,
-      );
-      await count(3);
-      console.log("32 deleted");
-      await until(el("continue-cleanup") + "?.matches(':not(:disabled)')");
-      const remaining = rows.filter((r) =>
-        existsSync(join(r.candidate.path, "target")),
-      );
-      assert.equal(remaining.length, 3);
-      await evaluate(el("continue-cleanup") + ".focus()");
-      for (const type of ["rawKeyDown", "keyUp"])
-        await command("Input.dispatchKeyEvent", {
-          type,
-          key: " ",
-          code: "Space",
-          windowsVirtualKeyCode: 32,
-        });
-      await entries(3);
-      const paths = await evaluate(
-        "Array.from(document.querySelectorAll('.output-path'),p=>p.textContent)",
-      );
-      assert.deepEqual(
-        paths.sort(),
-        remaining.map((r) => join(r.candidate.path, "target")).sort(),
-      );
+      // PA-8.1: one review for the whole selection, no group selector.
+      await entries(35);
       assert(
-        remaining.every((r) => existsSync(join(r.candidate.path, "target"))),
+        !(await evaluate(
+          "!!document.querySelector('select[aria-label=\"Cleanup review group\"]')",
+        )),
       );
+      assert(!(await evaluate("!!" + el("cleanup-phrase"))));
+      const label = await evaluate(el("cleanup-apply") + ".innerText");
+      assert.match(label, /^Clean 35 projects · /);
+      console.log("35 fresh choices in one review");
       await press("cleanup-apply");
       await until("!!" + el("cleanup-receipt"));
       assert.match(
-        await evaluate(el("cleanup-receipt") + ".innerText"),
-        /3 deleted/,
+        await evaluate(el("cleanup-summary") + ".innerText"),
+        /^Cleaned 35 projects · .* reclaimed$/,
       );
+      assert(!(await evaluate("!!" + el("continue-cleanup"))));
+      assert(rows.every((r) => !existsSync(join(r.candidate.path, "target"))));
       assert(!(await evaluate("!!" + el("selected-count"))));
       console.log(
-        "35 selected once, separate confirmations for 32 and 3, keyboard continuation (ms)",
+        "35 selected once, one review, one confirmation, selection cleared (ms)",
         Math.round(performance.now() - started),
       );
       return;
@@ -1120,8 +1111,8 @@ async function desktop(rows, assessment, reopened = false) {
         "Array.from(document.querySelectorAll('.age-row .card'), c=>[c.querySelector('strong').innerText,c.querySelector('.output-size').innerText])",
       );
       assert.deepEqual(order, [
-        ["Big", "Output · 4 MiB"],
-        ["Small", "Output · 800 KiB"],
+        ["Big", "Output · 4 MB"],
+        ["Small", "Output · 800 KB"],
         ["Uncertain", "Output · Unknown"],
       ]);
       assert(
@@ -1287,11 +1278,16 @@ async function desktop(rows, assessment, reopened = false) {
         ),
       );
       await evaluate(el("cleanup-evidence") + ".open=false");
-      assert(body.includes(dependencyFolder));
+      // The review is a summary; the item list is only in the details.
+      assert(!body.includes(dependencyFolder));
+      assert.equal(await evaluate(el("cleanup-items") + ".open"), false);
       assert(
-        body.includes("Delete permanently") &&
-          body.includes("Cannot be undone"),
+        (await evaluate(el("cleanup-items") + ".textContent")).includes(
+          dependencyFolder,
+        ),
       );
+      assert(body.includes("deleted and can be rebuilt"));
+      assert(!(await evaluate("!!" + el("keep-output-copy"))));
       assert(!body.includes("quarantine-"));
       if (process.env.PA_CLEANUP_CAPTURE === "1")
         await captureFixture(command, evaluate, "build-review", true);
@@ -1309,19 +1305,27 @@ async function desktop(rows, assessment, reopened = false) {
       }
       if (recommended) {
         const impact = await evaluate(el("move-impact") + ".innerText");
-        assert(impact.includes("Permanent deletion"));
+        assert(impact.includes("deleted"));
         const changed = join(repo, dependencyFolder, dependencyFile);
         const earlier = new Date(Date.now() - 60000);
         utimesSync(changed, earlier, earlier);
         await press("cleanup-apply");
-        await until("!!" + el("recheck-output"));
+        // The engine refuses the changed folder; the dialog inspects again
+        // by itself, keeps target unchecked and marks the change.
+        await until(
+          "!!document.querySelector('.changed-output') || !!" +
+            el("recheck-output"),
+        );
         assert(existsSync(changed));
-        await press("recheck-output");
-        await until("!!document.querySelector('.changed-output')");
-        if (await evaluate("!!" + el("recheck-output"))) {
-          await press("recheck-output");
-          await until(el("cleanup-apply") + "?.matches(':enabled')");
-        }
+        // The dialog may recheck by itself; press Check again only while it
+        // is offered, and finish once the change is marked and ready.
+        await until(
+          "(()=>{const b=" +
+            el("recheck-output") +
+            ";if(b){if(!b.disabled)b.click();return false}return !!document.querySelector('.changed-output') && !!" +
+            el("cleanup-apply") +
+            "?.matches(':enabled')})()",
+        );
         assert.equal(
           await evaluate(
             "document.querySelector('.changed-output').closest('label').querySelector('strong bdi').textContent",
@@ -1943,7 +1947,7 @@ async function desktop(rows, assessment, reopened = false) {
         await ready("cleanup-entry");
         if (mode === "artifacts") {
           const warning = await evaluate(
-            "document.querySelector('[data-testid=cleanup-warning]')?.innerText",
+            "document.querySelector('[data-testid=not-cleaned]')?.textContent",
           );
           assert.match(warning, /target.*cannot be cleaned as a whole/i);
           assert(
@@ -1952,59 +1956,48 @@ async function desktop(rows, assessment, reopened = false) {
             )),
           );
         }
-        assert.equal(
+        const entries = await evaluate(
+          "document.querySelectorAll('[data-testid=cleanup-entry]').length",
+        );
+        if (mode === "artifacts") assert.equal(entries, 1);
+        else assert(entries >= 1);
+        // Everything offered starts ticked, Deep clean included.
+        assert(
           await evaluate(
-            "document.querySelectorAll('[data-testid=cleanup-entry]').length",
+            "[...document.querySelectorAll('[data-testid=cleanup-entry]')].every(i=>i.checked)",
           ),
-          1,
         );
         assert.equal(
           await evaluate(
-            "document.querySelector('[data-testid=cleanup-entry]').checked",
-          ),
-          mode === "artifacts",
-        );
-        assert.equal(
-          await evaluate(
-            "!!document.querySelector('[data-testid=cleanup-apply]')",
+            "document.querySelector('[data-testid=cleanup-apply]').disabled",
           ),
           false,
         );
-        if (mode === "squeaky") await button("cleanup-entry");
-        await ready("cleanup-review");
-        await button("cleanup-review");
-        await ready("cleanup-phrase");
         const review = await evaluate(
           "document.querySelector('dialog.cleanup').textContent",
         );
         assert(
           review.includes(repo) &&
             (mode === "artifacts"
-              ? review.includes("Delete permanently")
-              : review.includes(env.PROJECTARIUM_HOME)) &&
+              ? review.includes("deleted and can be rebuilt")
+              : review.includes("everything your .gitignore matches")) &&
             review.includes(source.split("/").at(-1)),
         );
-        const phrase = await evaluate(
-          "document.querySelector('[data-testid=cleanup-phrase]').textContent",
-        );
-        await filter("[data-testid=cleanup-confirm]", "YES");
         assert(
-          await evaluate(
-            "document.querySelector('[data-testid=cleanup-apply]').disabled",
-          ),
+          !(await evaluate(
+            "!!document.querySelector('[data-testid=cleanup-phrase],[data-testid=cleanup-confirm]')",
+          )),
         );
-        assert(existsSync(join(repo, source)));
-        await filter("[data-testid=cleanup-confirm]", phrase);
         await ready("cleanup-apply");
         await button("cleanup-apply");
         await ready("cleanup-receipt");
-        await checkSpace(mode === "artifacts");
+        await checkSpace(true);
         assert(
           (
             await evaluate(
-              "document.querySelector('[data-testid=cleanup-receipt]').textContent",
+              "document.querySelector('[data-testid=cleanup-summary]').textContent",
             )
-          ).includes(mode === "artifacts" ? "deleted" : "quarantined"),
+          ).includes("reclaimed"),
         );
         assert(!existsSync(join(repo, source)));
         await button("cleanup-close");
@@ -2183,7 +2176,7 @@ async function desktop(rows, assessment, reopened = false) {
       "scratch.tmp",
       ".env.local",
       "reference/secret",
-      "Sizes are apparent",
+      "Sizes are file sizes",
       "blocked",
       "preserve",
     ])
@@ -2343,7 +2336,7 @@ try {
       const receipts = readdirSync(env.PROJECTARIUM_HOME).filter((n) =>
         n.startsWith("cleanup-"),
       );
-      assert.equal(receipts.length, 2);
+      assert.equal(receipts.length, 1);
       const moved = receipts.flatMap(
         (n) =>
           JSON.parse(

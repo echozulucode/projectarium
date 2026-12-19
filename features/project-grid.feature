@@ -37,3 +37,21 @@ Feature: Browse project tiles
     Given another directory has replaced a catalog location
     When I choose Open in Explorer
     Then the replacement stays closed
+
+  @pa_8_1
+  Scenario Outline: Clean a project from its folder menu
+    Given a project in the catalog can be cleaned
+    When I right-click the project and choose <action>
+    Then the <action> review opens for that project alone
+    And nothing is cleaned until I confirm
+
+    Examples:
+      | action     |
+      | Clean      |
+      | Deep clean |
+
+  @pa_8_1
+  Scenario: Locations do not offer cleanup
+    Given a catalog location is listed
+    When I right-click the location
+    Then neither Clean nor Deep clean is offered

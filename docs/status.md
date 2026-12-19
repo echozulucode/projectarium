@@ -3,7 +3,7 @@ type: status
 ---
 # Projectarium status
 
-M1–M5, PA-6.1 through PA-6.7 and PA-7.1 through PA-7.5 are integrated on Windows. Verified ZIP and restore are available for supported projects. See [run instructions](../README.md) and the latest fixture results below. Desktop file quarantine and whole-checkout quarantine each require separate confirmation. CLI and MCP remain read-only. See [PA-7.5](#pa-75-permanent-build-cleanup) and the [productivity review](#productivity-review-for-pa-7).
+M1–M5, PA-6.1 through PA-6.7, PA-7.1 through PA-7.5 and [PA-8.1](#pa-81-cleanup-without-typed-codes) are integrated on Windows. Verified ZIP and restore are available for supported projects. See [run instructions](../README.md) and the latest fixture results below. Desktop file quarantine and whole-checkout quarantine each require separate confirmation. CLI and MCP remain read-only. See [PA-7.5](#pa-75-permanent-build-cleanup) and the [productivity review](#productivity-review-for-pa-7).
 
 ## M1 catalog
 
@@ -363,3 +363,35 @@ Windows build 26300, disposable independent Git projects and private catalog sto
 The 35-project desktop walkthrough passed. One selection, separate approvals for 32 and 3, keyboard continuation, 35 deletion results across two logs and unchanged source and Git hashes. Reviews through completion took 201.9 seconds on the debug build with other fixtures running. No paired performance baseline. The follow-up safety cases included late tracking, sharing, locks, replacement and a partial batch stopped by a keep marker. Passed 63 catalog library tests and 26 evidence tests across runs, four disk-space tests, three selection tests, workspace Clippy, formatting and documentation validation. Compiled 162 scenarios and outlines into 194 cases across 27 feature files for syntax validation.
 
 No installer, upgrade, signing, full workspace test suite, real project access or power-loss rehearsal. Next decision is whether to repeat unsigned upgrade verification with old recovery data and new cleanup receipts.
+
+## PA-8.1 Cleanup without typed codes
+
+Owner decisions on 2026-12-19: no typed codes, and Squeaky Clean renamed Deep clean. Clean and Deep clean stay as two scopes. Plan: [07](reviews/ui-ux/07-work-package-pa-8.1.md). Contract: [PA-8.1](contract.md#pa-81--cleanup-without-typed-codes). Acceptance: [clean_many_projects](../features/clean_many_projects.feature) and two new Deep clean scenarios in [squeaky](../features/squeaky.feature).
+
+What changed: only selected entries decide how cleanup is confirmed. Clean is one button; Deep clean's ignored files are confirmed as one named batch through `confirm_cleanup`. One review covers up to 1,000 projects, inspected in snapshots of 32. Expired reviews rebuild silently for unchanged selections, and a changed selection is marked with nothing touched. A failure stops only the rest of its project. Permanent cleanups appear in Cleanup history. Sizes read KB/MB/GB. The keep-a-copy quarantine option, group selector and Review next continuation are gone from Clean.
+
+What ran on Windows build 26300 with disposable fixtures only:
+- `cargo fmt --check`, workspace Clippy with `-D warnings`, and `cargo test --workspace`: all passed. New `catalog/tests/cleanup_flow.rs` has 4 tests: unselected warnings with direct deletion and history, Deep clean named batch without a phrase, expired review rebuilt or refused on change, and 41 projects in one review with a locked file failing only its own project (39 of 40 deleted). One earlier evidence test was rewritten for the selected-only rule.
+- Desktop walks against a separately built debug exe (`PA_FIXTURE_BIN`): continuity, recommended, cargo, python and dependency cleanup, actions, history, retry-root, output sizes and the space tests all passed. Continuity cleaned 35 projects with one review and one confirmation in 96.6 s including inspection, against 201.9 s for 32 plus 3 in PA-7.5 on a busier machine. Not a paired benchmark.
+- Source and Git hashes of every fixture were unchanged where walks check them.
+
+Not run: `verification/scale.mjs` (edited to expect no group selector), the archive and removal walks, installer, upgrade, real projects. Coverage change: the history walk checks a permanent cleanup record; opening a legacy quarantine location is covered only by the Rust history test now. To build beside a running app, pass `--target-dir` rather than setting `CARGO_TARGET_DIR`: Projectarium reads that variable as shared cache configuration, and two policy unit tests fail under it.
+
+### Deep clean rework after owner feedback (2026-12-19)
+
+Owner feedback: Deep clean refused a project with no first commit, offered only a few file names, and listed every item in the review. Changes, recorded in the [contract](contract.md#deep-clean-scope-owner-decision-2026-12-19-second-round):
+- No first commit is needed for either scope. Damaged Git metadata still blocks.
+- Deep clean offers build output plus every untracked item the project's own `.gitignore` files match, any name and depth. Ignored folders go whole when every member qualifies, otherwise file by file. Everything starts selected and is deleted permanently (no quarantine) with the same revalidation and handle-bound deletion as Clean.
+- Still kept: tracked or staged files, personal and `info/exclude` rules, negated rules, nested repositories, links, keep markers, shared locations and private-looking names such as `.env*` and key files.
+- The review shows the total and one button; the list and checkboxes are under "What will be deleted". The separate risky-item confirmation step is gone.
+
+What ran: fmt, workspace Clippy `-D warnings` and `cargo test --workspace` all passed, including new tests for a repository with no commit (folder, nested and root files deleted; `.env` kept) and for a mixed ignored folder (tracked and `.env.local` kept). Four existing tests were updated to the wider scope. All nine desktop walks and the space tests passed against a separate debug build. The recommended walk failed once on a timing race between the automatic recheck and the Check again button; the step was made order-independent and then passed six runs in a row, with one further 15 s timeout seen once and not reproduced. Not run: `scale.mjs`, archive and removal walks, installer, real projects.
+
+Remaining risk: Deep clean now deletes anything the repository's own rules ignore, including hand-written notes that happen to match a rule. The only safeguards are the exclusions above and the details list. A Recycle Bin option is PA-8.4.
+
+### Clean and Deep clean in the folder menu (2026-12-19)
+
+Owner request: right-clicking a project now offers Clean… and Deep clean… below Copy folder path and Open in Explorer. Each opens the same review as the project's Clean button, for that project only, and nothing runs until it is confirmed. The items are disabled, with a reason, while another task runs, for a stale project and for a project protected from cleanup. Locations don't offer them. Scenarios are in [project-grid](../features/project-grid.feature). `walk.mjs --desktop --native` passed with the new menu step. It opens both reviews and closes them without cleaning. A stale "Sizes are apparent" check in that walk was updated to the current wording; this walk had not been run earlier in PA-8.1.
+
+Next gate: owner review of PA-8.1 in the app, then PA-8.2 (background reclaimable space) or PA-8.4 (Recycle Bin).
+

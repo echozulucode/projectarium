@@ -90,6 +90,33 @@ fn index(root: &Path) -> Res<BTreeSet<String>> {
     Ok(tracked)
 }
 
+/// Names that suggest keys or credentials stay in place even in Deep clean.
+pub(super) fn private(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with(".env")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.ends_with(".pfx")
+        || name.ends_with(".p12")
+        || matches!(
+            name.as_str(),
+            "keys" | "secrets" | "secrets.json" | "credentials" | ".ssh" | ".git"
+        )
+}
+
+/// An ordinary folder name: ASCII letters, digits, `_`, `-` and `.`, not a
+/// relative component.
+fn folder_name(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.ends_with('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 fn identifier(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
@@ -184,20 +211,20 @@ fn python(root: &Path, relative: &str, parts: &[&str], config: &str) -> Option<(
     (u64::from(u32::from_le_bytes(header[8..12].try_into().ok()?)) == time).then_some(())
 }
 
-// Only a few scratch names are offered for explicit, individual disposition.
-// An ignored extension by itself is never sufficient. The Git adapter has
-// already resolved precedence with and without global excludes. Confirm that
-// the reported rule belongs to an actual, ordinary ancestor .gitignore.
+// Deep clean (PA-8.1, owner decision 2026-12-19) offers every untracked file
+// that the project's own .gitignore rules match, whatever its name. The Git
+// adapter has already resolved precedence with and without global excludes;
+// personal and global excludes never qualify. Confirm that the reported rule
+// belongs to an actual, ordinary ancestor .gitignore. Private-looking names
+// are excluded earlier by the inspection and below.
 fn scratch(root: &Path, item: &PreviewItem, items: &BTreeMap<&str, &PreviewItem>) -> Option<()> {
     if item.group != "ignored" || item.decision != "review" || item.bytes.is_none() {
         return None;
     }
     let path = &item.path;
     let mut parts = path.split('/');
-    if !matches!(
-        parts.next_back()?,
-        "scratch.tmp" | "generated.tmp" | "build.log" | "compiler.log"
-    ) {
+    let file = parts.next_back()?;
+    if file.is_empty() || private(file) {
         return None;
     }
     let (source, rest) = item.rule.as_ref()?.split_once(':')?;
@@ -214,20 +241,11 @@ fn scratch(root: &Path, item: &PreviewItem, items: &BTreeMap<&str, &PreviewItem>
     }
     let mut parent = String::new();
     for part in parts {
-        if !identifier(part)
+        if !folder_name(part)
+            || private(part)
             || matches!(
                 part.to_ascii_lowercase().as_str(),
-                "private"
-                    | "personal"
-                    | "data"
-                    | "keys"
-                    | "secrets"
-                    | "credentials"
-                    | "config"
-                    | "backup"
-                    | "backups"
-                    | "recordings"
-                    | "registry"
+                "registry"
                     | "vendor"
                     | "shared"
                     | "store"
@@ -432,7 +450,7 @@ pub(super) fn eligible(
         || c.id != report.id
         || report.path != *root
         || identity(root)? != c.id
-        || (report.head.is_none() && (mode != PreviewMode::Artifacts || !initial(root)))
+        || (report.head.is_none() && !initial(root))
         || report.index_stamp.is_none()
         || [".git", ".git/refs", ".git/objects"]
             .iter()
@@ -659,8 +677,11 @@ mod tests {
         let report = f.full_report();
         assert_eq!(
             eligible(&f.c, &report, PreviewMode::Squeaky).unwrap(),
+            // Deep clean (2026-12-19): any name the repository's own rules
+            // match. Personal and info/exclude rules still never qualify.
             [
                 "nested/build.log",
+                "nested/notes.tmp",
                 "scratch.tmp",
                 "target/debug/.cargo-lock"
             ]
@@ -697,7 +718,12 @@ mod tests {
             f._temp.path().join("external-data"),
         )
         .unwrap();
-        assert_eq!(f.squeaky(), ["cache/generated.tmp"]);
+        // References, .ssh, vendor, shared storage, external rules and
+        // hard-linked data stay excluded. Ordinary names now qualify.
+        assert_eq!(
+            f.squeaky(),
+            ["cache/generated.tmp", "personal.log", "private/build.log"]
+        );
     }
     #[test]
     fn cargo_and_node_require_context_and_recognized_content() {

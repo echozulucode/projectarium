@@ -5,12 +5,20 @@ use crate::{
     quarantine::{self, Stamp},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Mutex,
 };
 use uuid::Uuid;
 
-const MAX_FILES: usize = 128;
+const MAX_FILES: usize = 4096;
+/// How long a draft is used as-is. After that, confirming rebuilds it
+/// silently; the user is asked again only if a selected item changed.
+const DRAFT_SECONDS: i64 = 300;
+/// Bound for one confirmed run once every selected item was revalidated.
+/// Each item is still revalidated again immediately before it is touched.
+const APPLY_SECONDS: i64 = 3600;
+/// Prefix for errors that mean "inspect again and show what changed".
+pub const CHANGED: &str = "Something changed since this review opened.";
 // A persistent, user-owned veto, independent of Git, ignore rules and the index.
 // Never open marker contents or follow a marker link.
 pub(super) fn check_keep(directory: &Path) -> Res<()> {
@@ -291,7 +299,7 @@ impl Catalog {
         }
         let _guard = self.writer()?;
         self.storage_check()?;
-        let snapshot = self.preview_with_progress(ids, mode, progress)?;
+        let snapshot = self.preview_chunks(ids, mode, progress)?;
         let operation_id = nonce();
         let directory = self.home.join(format!("quarantine-{operation_id}"));
         let mut pending = Pending {
@@ -300,7 +308,7 @@ impl Catalog {
                 warnings: vec![],
                 version: 1,
                 operation_id,
-                expires: snapshot.checked + 300,
+                expires: now()? + DRAFT_SECONDS,
                 mode,
                 entries: vec![],
                 exclusions: vec![],
@@ -348,8 +356,10 @@ impl Catalog {
                     }
                     let prefix = format!("{}/", item.path);
                     let choice = self.directory_choice(report, &item.path, &eligible);
-                    // A mixed target may still have independently proven Cargo metadata.
-                    if item.path != "target" || choice.is_ok() {
+                    // A mixed target may still have independently proven Cargo
+                    // metadata. In a mixed ignored folder, Deep clean still
+                    // offers each ignored file that qualifies on its own.
+                    if (item.path != "target" && item.group != "ignored_folder") || choice.is_ok() {
                         eligible.retain(|p| !p.starts_with(&prefix));
                     }
                     match choice {
@@ -449,15 +459,11 @@ impl Catalog {
             pending.reports.insert(report.id.clone(), report.clone());
         }
         expiration(&pending.plan)?;
+        // Only what can be selected decides how it is confirmed. Warnings,
+        // exclusions and blocked projects are never part of the plan.
         pending.plan.direct_confirmation = mode == PreviewMode::Artifacts
             && !pending.plan.entries.is_empty()
-            && pending.plan.entries.iter().all(|e| e.recommended)
-            && pending.plan.warnings.is_empty()
-            && pending.plan.exclusions.is_empty()
-            && snapshot
-                .projects
-                .iter()
-                .all(|r| r.inspection.blockers.is_empty());
+            && pending.plan.entries.iter().all(|e| e.recommended);
         let result = pending.plan.clone();
         *self.actions.0.lock().map_err(|_| "Review unavailable")? = Some(pending);
         Ok((result, snapshot))
@@ -474,7 +480,10 @@ impl Catalog {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        for report in self.preview(ids, p.plan.mode)?.projects {
+        for report in self
+            .preview_chunks(ids, p.plan.mode, |_, _, _| {})?
+            .projects
+        {
             let expected = p.reports.get(&report.id).ok_or("Unexpected checkout")?;
             if serde_json::to_vec(&report).map_err(err)?
                 != serde_json::to_vec(expected).map_err(err)?
@@ -556,6 +565,132 @@ impl Catalog {
         self.execute_cleanup(pending, progress)
     }
 
+    /// The one confirmation for Clean and Deep clean. Nothing is typed.
+    /// `risky` must name exactly the selected entries that are not verified
+    /// build output, so they are always confirmed as an explicit batch.
+    /// Clean deletes verified output permanently. Deep clean moves the
+    /// selected ignored files to quarantine.
+    pub fn confirm_cleanup(
+        &self,
+        operation_id: String,
+        selected: Vec<String>,
+        risky: Vec<String>,
+        progress: impl Fn(usize, usize, &str),
+    ) -> Res<ActionReceipt> {
+        let (operation_id, selected, risky) = self.refresh_draft(operation_id, selected, risky)?;
+        let _guard = self.writer()?;
+        let mut pending = {
+            let mut slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
+            let p = slot
+                .as_ref()
+                .filter(|p| p.plan.operation_id == operation_id && p.phrase.is_none())
+                .ok_or("No current draft")?;
+            let chosen: HashSet<&String> = selected.iter().collect();
+            let named: HashSet<&String> = risky.iter().collect();
+            let expected: HashSet<&String> = p
+                .plan
+                .entries
+                .iter()
+                .filter(|e| !e.recommended && chosen.contains(&e.id))
+                .map(|e| &e.id)
+                .collect();
+            if named.len() != risky.len() || named != expected {
+                return Err("Confirm the items the app couldn't verify".into());
+            }
+            let artifacts = p.plan.mode == PreviewMode::Artifacts;
+            Self::select_cleanup(&mut slot, &operation_id, &selected, artifacts)?
+        };
+        self.bind_deletion(&mut pending, true)?;
+        self.execute_cleanup(pending, progress)
+    }
+
+    /// Test seam: age the current draft past its window, as if the dialog
+    /// had been left open. Never reachable from the desktop.
+    #[doc(hidden)]
+    pub fn expire_cleanup_review(&self) {
+        if let Ok(mut slot) = self.actions.0.lock() {
+            if let Some(p) = slot.as_mut() {
+                p.plan.expires = 0;
+            }
+        }
+    }
+
+    /// Rebuild an expired draft for the selected projects. Selections carry
+    /// over by checkout, path and evidence; any difference is reported as a
+    /// change and nothing is touched.
+    fn refresh_draft(
+        &self,
+        operation_id: String,
+        selected: Vec<String>,
+        risky: Vec<String>,
+    ) -> Res<(String, Vec<String>, Vec<String>)> {
+        type Key = (CheckoutId, PathBuf, bool, String);
+        let (ids, mode, keys) = {
+            let slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
+            let p = slot
+                .as_ref()
+                .filter(|p| p.plan.operation_id == operation_id && p.phrase.is_none())
+                .ok_or("No current draft")?;
+            if now()? < p.plan.expires {
+                return Ok((operation_id, selected, risky));
+            }
+            let keys: HashMap<String, Key> = p
+                .plan
+                .entries
+                .iter()
+                .map(|e| {
+                    let key = (
+                        e.checkout_id.clone(),
+                        e.source.clone(),
+                        e.directory,
+                        e.revision_hint.clone(),
+                    );
+                    (e.id.clone(), key)
+                })
+                .collect();
+            let ids = p
+                .plan
+                .entries
+                .iter()
+                .filter(|e| selected.contains(&e.id))
+                .map(|e| e.checkout_id.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            (ids, p.plan.mode, keys)
+        };
+        if ids.is_empty() {
+            return Err(format!(
+                "Select 1–{MAX_FILES} distinct items from this draft"
+            ));
+        }
+        let fresh = self.cleanup_options(ids, mode)?;
+        let by_key: HashMap<Key, String> = fresh
+            .entries
+            .iter()
+            .map(|e| {
+                let key = (
+                    e.checkout_id.clone(),
+                    e.source.clone(),
+                    e.directory,
+                    e.revision_hint.clone(),
+                );
+                (key, e.id.clone())
+            })
+            .collect();
+        let translate = |list: Vec<String>| {
+            list.iter()
+                .map(|old| {
+                    keys.get(old)
+                        .and_then(|key| by_key.get(key))
+                        .cloned()
+                        .ok_or_else(|| CHANGED.to_string())
+                })
+                .collect::<Res<Vec<_>>>()
+        };
+        Ok((fresh.operation_id, translate(selected)?, translate(risky)?))
+    }
+
     pub fn review_cleanup(
         &self,
         operation_id: String,
@@ -583,7 +718,7 @@ impl Catalog {
         let mut pending = Self::select_cleanup(&mut slot, &operation_id, &selected, false)?;
         let p = &mut pending;
         if deleting {
-            self.bind_deletion(p)?;
+            self.bind_deletion(p, false)?;
         }
         self.recheck(p)?;
         let mode = match p.plan.mode {
@@ -604,11 +739,15 @@ impl Catalog {
         Ok(review)
     }
 
-    fn bind_deletion(&self, p: &mut Pending) -> Res<()> {
-        if p.plan.mode != PreviewMode::Artifacts
+    fn bind_deletion(&self, p: &mut Pending, allow_deep: bool) -> Res<()> {
+        // Clean deletes verified build output. Deep clean (owner decision,
+        // 2026-12-19) also deletes what the project's .gitignore matches,
+        // only through confirm_cleanup.
+        let deep = allow_deep && p.plan.mode == PreviewMode::Squeaky;
+        if (p.plan.mode != PreviewMode::Artifacts && !deep)
             || p.plan.entries.is_empty()
             || p.plan.entries.iter().any(|e| {
-                !e.recommended
+                (!e.recommended && !deep)
                     || e.source == p.reports[&e.checkout_id].path
                     || !e.source.starts_with(&p.reports[&e.checkout_id].path)
             })
@@ -648,7 +787,7 @@ impl Catalog {
             slot.take().ok_or("Review already consumed")?
         } else {
             let mut pending = Self::select_cleanup(&mut slot, &operation_id, &selected, true)?;
-            self.bind_deletion(&mut pending)?;
+            self.bind_deletion(&mut pending, false)?;
             pending
         };
         drop(slot);
@@ -677,27 +816,40 @@ impl Catalog {
 
     fn execute_cleanup(
         &self,
-        p: Pending,
+        mut p: Pending,
         progress: impl Fn(usize, usize, &str),
     ) -> Res<ActionReceipt> {
-        self.recheck(&p)?;
-        // Pin every selected file before the first move. Parent changes, streams,
-        // lock conflicts and identity drift reject the whole preflight.
-        let pins = p
-            .plan
-            .entries
-            .iter()
-            .map(|e| {
-                let choice = &p.files[&e.id];
-                let Evidence::File(stamp) = &choice.stamp else {
-                    return Ok(None);
-                };
-                quarantine::pin(&p.reports[&e.checkout_id].path, &choice.relative, stamp).map(Some)
-            })
-            .collect::<Res<Vec<_>>>()?;
+        self.recheck(&p).map_err(|e| format!("{CHANGED} {e}"))?;
+        // Every selected item was just revalidated, and each is revalidated
+        // again before it is touched. Give the run itself room to finish.
+        p.plan.expires = now()? + APPLY_SECONDS;
+        // Pin every selected file before the first move. A file that cannot
+        // be pinned (parent change, stream, lock, identity drift) is reported
+        // on its own; its project is left alone and the others continue.
+        let mut preflight: HashMap<String, String> = HashMap::new();
+        let mut pins = Vec::new();
+        for e in &p.plan.entries {
+            let choice = &p.files[&e.id];
+            let Evidence::File(stamp) = &choice.stamp else {
+                continue;
+            };
+            match quarantine::pin(&p.reports[&e.checkout_id].path, &choice.relative, stamp) {
+                Ok(pin) => pins.push(pin),
+                Err(reason) => {
+                    preflight.insert(e.id.clone(), reason);
+                }
+            }
+        }
         // Reopen against the captured stamp after the final inspection. An
         // exclusive preflight handle would make inspection report a locked file.
         drop(pins);
+        let mut failed: HashSet<CheckoutId> = p
+            .plan
+            .entries
+            .iter()
+            .filter(|e| preflight.contains_key(&e.id))
+            .map(|e| e.checkout_id.clone())
+            .collect();
         expiration(&p.plan)?;
         let _home = quarantine::lock_directory(&self.home)?;
         self.storage_check()?;
@@ -718,14 +870,16 @@ impl Catalog {
             .map_err(err)?;
         append(&mut ledger, &p.plan)?;
         let mut results = Vec::new();
-        let mut stopped = false;
         let mut remaining = p.reports.clone();
         for (index, entry) in p.plan.entries.iter().enumerate() {
             progress(index + 1, p.plan.entries.len(), &entry.checkout_id);
             let report = &p.reports[&entry.checkout_id];
             let mut removed = trees::Removed::default();
-            let result = if stopped {
-                Err("Stopped after an earlier failure".into())
+            let skipped = failed.contains(&entry.checkout_id);
+            let result = if let Some(reason) = preflight.get(&entry.id) {
+                Err(reason.clone())
+            } else if skipped {
+                Err("Skipped after an earlier problem in this project".into())
             } else {
                 (|| {
                     expiration(&p.plan)?;
@@ -786,7 +940,7 @@ impl Catalog {
                     match (&file.stamp, pin) {
                         (Evidence::File(_), Some(pin)) => {
                             check()?;
-                            if p.deleting {
+                            if entry.destination.as_os_str().is_empty() {
                                 removed.allocated = pin.delete()?;
                                 removed.logical = entry.bytes;
                                 removed.members = 1;
@@ -794,9 +948,13 @@ impl Catalog {
                                 pin.quarantine(&entry.destination)?;
                             }
                         }
-                        (Evidence::Directory(tree), None) if p.deleting => {
+                        (Evidence::Directory(tree), None)
+                            if entry.destination.as_os_str().is_empty() =>
+                        {
                             let revalidate = || {
-                                if !policy::tree_context(&report.path, &file.relative) {
+                                if item.group == "artifact"
+                                    && !policy::tree_context(&report.path, &file.relative)
+                                {
                                     return Err("Project configuration changed".into());
                                 }
                                 preview::recheck_local_rule(
@@ -869,18 +1027,22 @@ impl Catalog {
                     Ok(())
                 })()
             };
+            // Items are independent and each is revalidated on its own. A
+            // failure stops only the rest of the same project.
             let (status, message) = match result {
-                Ok(()) if p.deleting => ("deleted", "Permanently deleted".into()),
+                Ok(()) if entry.destination.as_os_str().is_empty() => {
+                    ("deleted", "Permanently deleted".into())
+                }
                 Ok(()) => ("quarantined", "Moved without replacement".into()),
                 Err(reason) => {
                     let status = if removed.members > 0 {
                         "partial"
-                    } else if stopped {
+                    } else if skipped && !preflight.contains_key(&entry.id) {
                         "skipped"
                     } else {
                         "blocked"
                     };
-                    stopped = true;
+                    failed.insert(entry.checkout_id.clone());
                     (status, reason)
                 }
             };

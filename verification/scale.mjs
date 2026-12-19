@@ -322,8 +322,10 @@ async function desktop() {
     await evaluate("document.querySelector('.toggle-list').click()");
     await press("select-all");
     await until(
-      "document.querySelectorAll('select[aria-label=\"Cleanup review group\"] option').length===2",
-      "two bounded cleanup groups",
+      "!!" +
+        el("batch-cleanup") +
+        " && !document.querySelector('select[aria-label=\"Cleanup review group\"]')",
+      "one cleanup for the whole selection",
     );
     assert.equal(
       await evaluate(el("selected-count") + ".textContent"),
