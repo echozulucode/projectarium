@@ -39,7 +39,22 @@ fn nonce() -> String {
 }
 
 #[derive(Default)]
-pub(super) struct Session(Mutex<Option<Pending>>);
+/// The active draft, and the other scope's draft for the same projects so
+/// the desktop can switch between Clean and Deep clean without inspecting
+/// again. Lock order: active, then standby.
+pub(super) struct Session(
+    Mutex<Option<Pending>>,
+    Mutex<Option<Pending>>,
+    Mutex<Option<SimulatedBin>>,
+);
+
+/// Test seam: Rust tests stand in for the Recycle Bin so they never touch
+/// the real one. The desktop never sets this.
+#[derive(Clone)]
+enum SimulatedBin {
+    Folder(PathBuf),
+    Refuse,
+}
 
 struct Pending {
     plan: CleanupOptions,
@@ -138,6 +153,7 @@ fn expiration(plan: &CleanupOptions) -> Res<()> {
 
 impl Catalog {
     pub fn tracked_folder(&self, operation: &str, id: &str) -> Res<PathBuf> {
+        self.activate(operation)?;
         let (path, expected) = {
             let lock = self.actions.0.lock().map_err(|_| "Review unavailable")?;
             let pending = lock
@@ -453,6 +469,7 @@ impl Catalog {
                     } else {
                         reason
                     },
+                    recycle: false,
                 });
                 pending.files.insert(id, Choice { relative, stamp });
             }
@@ -465,7 +482,15 @@ impl Catalog {
             && !pending.plan.entries.is_empty()
             && pending.plan.entries.iter().all(|e| e.recommended);
         let result = pending.plan.clone();
-        *self.actions.0.lock().map_err(|_| "Review unavailable")? = Some(pending);
+        let mut active = self.actions.0.lock().map_err(|_| "Review unavailable")?;
+        let mut standby = self.actions.1.lock().map_err(|_| "Review unavailable")?;
+        let previous = active.replace(pending);
+        // Keep the other scope's untouched draft for the same projects.
+        *standby = previous.filter(|old| {
+            let same = |p: &Pending| p.reports.keys().cloned().collect::<BTreeSet<_>>();
+            let new = active.as_ref().expect("just stored");
+            old.plan.mode != new.plan.mode && old.phrase.is_none() && same(old) == same(new)
+        });
         Ok((result, snapshot))
     }
 
@@ -577,6 +602,7 @@ impl Catalog {
         risky: Vec<String>,
         progress: impl Fn(usize, usize, &str),
     ) -> Res<ActionReceipt> {
+        self.activate(&operation_id)?;
         let (operation_id, selected, risky) = self.refresh_draft(operation_id, selected, risky)?;
         let _guard = self.writer()?;
         let mut pending = {
@@ -618,6 +644,54 @@ impl Catalog {
     /// Rebuild an expired draft for the selected projects. Selections carry
     /// over by checkout, path and evidence; any difference is reported as a
     /// change and nothing is touched.
+    /// Rust tests only: recycle into `folder`, or refuse every item when
+    /// `folder` is `None`. Never used by the desktop.
+    #[doc(hidden)]
+    pub fn simulate_recycle_bin(&self, folder: Option<PathBuf>) {
+        if let Ok(mut bin) = self.actions.2.lock() {
+            *bin = Some(folder.map_or(SimulatedBin::Refuse, SimulatedBin::Folder));
+        }
+    }
+
+    fn send_to_bin(&self, source: &Path) -> Res<recycle::Outcome> {
+        let simulated = self
+            .actions
+            .2
+            .lock()
+            .map_err(|_| "Review unavailable")?
+            .clone();
+        match simulated {
+            None => recycle::recycle(source),
+            Some(SimulatedBin::Refuse) => {
+                Err("The Recycle Bin can't take this item. Nothing was removed.".into())
+            }
+            Some(SimulatedBin::Folder(bin)) => {
+                let name = source.file_name().ok_or("Missing name")?;
+                let target = bin.join(format!(
+                    "{}-{}",
+                    Uuid::new_v4().simple(),
+                    name.to_string_lossy()
+                ));
+                fs::rename(source, target).map_err(err)?;
+                Ok(recycle::Outcome::Recycled)
+            }
+        }
+    }
+
+    /// Make the standby draft active when the desktop confirms the other
+    /// scope. The draft is unchanged; it is still refreshed and revalidated.
+    fn activate(&self, operation_id: &str) -> Res<()> {
+        let mut active = self.actions.0.lock().map_err(|_| "Review unavailable")?;
+        let mut standby = self.actions.1.lock().map_err(|_| "Review unavailable")?;
+        if standby
+            .as_ref()
+            .is_some_and(|p| p.plan.operation_id == operation_id)
+        {
+            std::mem::swap(&mut *active, &mut *standby);
+        }
+        Ok(())
+    }
+
     fn refresh_draft(
         &self,
         operation_id: String,
@@ -758,6 +832,9 @@ impl Catalog {
         p.directory = self.home.join(format!("cleanup-{}", p.plan.operation_id));
         for entry in &mut p.plan.entries {
             entry.destination.clear();
+            // PA-8.4: what only .gitignore names goes to the Recycle Bin.
+            // Verified build output is still deleted.
+            entry.recycle = deep && !entry.recommended;
         }
         Ok(())
     }
@@ -871,6 +948,7 @@ impl Catalog {
         append(&mut ledger, &p.plan)?;
         let mut results = Vec::new();
         let mut remaining = p.reports.clone();
+        let mut outcomes: HashMap<String, recycle::Outcome> = HashMap::new();
         for (index, entry) in p.plan.entries.iter().enumerate() {
             progress(index + 1, p.plan.entries.len(), &entry.checkout_id);
             let report = &p.reports[&entry.checkout_id];
@@ -940,13 +1018,35 @@ impl Catalog {
                     match (&file.stamp, pin) {
                         (Evidence::File(_), Some(pin)) => {
                             check()?;
-                            if entry.destination.as_os_str().is_empty() {
+                            if entry.recycle {
+                                // The shell needs the file closed; the pin
+                                // has just proven it unchanged.
+                                drop(pin);
+                                let outcome = self.send_to_bin(&entry.source)?;
+                                removed.logical = entry.bytes;
+                                removed.members = 1;
+                                outcomes.insert(entry.id.clone(), outcome);
+                            } else if entry.destination.as_os_str().is_empty() {
                                 removed.allocated = pin.delete()?;
                                 removed.logical = entry.bytes;
                                 removed.members = 1;
                             } else {
                                 pin.quarantine(&entry.destination)?;
                             }
+                        }
+                        (Evidence::Directory(tree), None) if entry.recycle => {
+                            trees::final_check(&report.path, &file.relative, tree, &|| {
+                                preview::recheck_local_rule(
+                                    &report.path,
+                                    &file.relative,
+                                    item.rule.as_deref().ok_or("Missing repository rule")?,
+                                )?;
+                                check()
+                            })?;
+                            let outcome = self.send_to_bin(&entry.source)?;
+                            removed.logical = entry.bytes;
+                            removed.members = 1;
+                            outcomes.insert(entry.id.clone(), outcome);
                         }
                         (Evidence::Directory(tree), None)
                             if entry.destination.as_os_str().is_empty() =>
@@ -1030,6 +1130,15 @@ impl Catalog {
             // Items are independent and each is revalidated on its own. A
             // failure stops only the rest of the same project.
             let (status, message) = match result {
+                Ok(()) if entry.recycle => match outcomes.get(&entry.id) {
+                    Some(recycle::Outcome::Recycled) => {
+                        ("recycled", "Moved to the Recycle Bin".into())
+                    }
+                    _ => (
+                        "deleted",
+                        "Windows deleted this permanently instead of recycling it".into(),
+                    ),
+                },
                 Ok(()) if entry.destination.as_os_str().is_empty() => {
                     ("deleted", "Permanently deleted".into())
                 }

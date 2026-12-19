@@ -393,5 +393,19 @@ Remaining risk: Deep clean now deletes anything the repository's own rules ignor
 
 Owner request: right-clicking a project now offers Clean… and Deep clean… below Copy folder path and Open in Explorer. Each opens the same review as the project's Clean button, for that project only, and nothing runs until it is confirmed. The items are disabled, with a reason, while another task runs, for a stale project and for a project protected from cleanup. Locations don't offer them. Scenarios are in [project-grid](../features/project-grid.feature). `walk.mjs --desktop --native` passed with the new menu step. It opens both reviews and closes them without cleaning. A stale "Sizes are apparent" check in that walk was updated to the current wording; this walk had not been run earlier in PA-8.1.
 
-Next gate: owner review of PA-8.1 in the app, then PA-8.2 (background reclaimable space) or PA-8.4 (Recycle Bin).
+### Lighter cleanup dialog (2026-12-19)
+
+Owner approved suggestions 1–4. The dialog now opens at once with progress. Clean and Deep clean are a toggle at the top that shows each total; the other scope is measured in the background for up to 8 projects. The main view is a headline total, one sentence and one button, and the list, Not cleaned reasons, tracked notes and evidence share one Details section. A cleanup without problems closes the dialog and shows a dismissible notice with the reclaimed space. Engine: the other scope's draft for the same checkouts is kept as a standby, so either can be confirmed ([contract](contract.md#one-review-with-two-scopes-owner-request-2026-12-19)). New Rust test `switching_between_clean_and_deep_clean_keeps_both_reviews_usable`; three scenarios added to [clean_many_projects](../features/clean_many_projects.feature).
+
+What ran: fmt, Clippy `-D warnings` and `cargo test --workspace` passed. All ten desktop walks (including `--desktop --native`) and the space tests passed against a separate debug build. Found and fixed while walking: two inspections at once made the engine report "Catalog busy", so inspections now queue, and confirming waits for any that are running. The 35-project continuity walk took 175 s while it also measured Deep clean in the background and 148 s once that was limited to 8 projects. The recommended walk still times out occasionally waiting for its result (1 of 4 runs), as before this change.
+
+## PA-8.4 Recycle Bin for Deep clean (first slice)
+
+Owner approved PA-8.4 on 2026-12-19. Deep clean now sends what only `.gitignore` names to the Windows Recycle Bin; verified build output is still deleted. A progress sink refuses the delete when Windows signals it would not recycle, so the item stays and is reported as not cleaned. New `catalog/src/recycle.rs`; details in the [contract](contract.md#pa-84--recycle-bin-for-deep-clean-owner-approved-2026-12-19). Dialog, notice and history say "to the Recycle Bin" / "In the Recycle Bin".
+
+What ran on Windows build 26300: fmt, workspace Clippy `-D warnings` and `cargo test --workspace` passed. Rust cleanup tests use a simulated bin; new tests cover recycled versus deleted items in one run and an item the bin refuses. The ignored test `recycle_bin` ran once against the real Recycle Bin and passed; it left one synthetic file (`projectarium-recycle-check.tmp`) in this machine's bin. All ten desktop walks and the space tests passed; the actions walk's Deep clean step also uses the real bin and leaves a synthetic `scratch.tmp` there on each run.
+
+Not done yet from the PA-8.4 plan: Restore and Release for legacy quarantine in history, v2 receipts with a `disposition` field, staging by handle before recycling, and the volume fixtures (small bin quota, FAT32 VHD, junction, 100k-file tree, upgrade from a 0.2.1 catalog with quarantine). The refusal path is covered only by the simulated bin; a real too-large item was not tested.
+
+Next gate: owner review in the app of PA-8.1 and this slice, then the rest of PA-8.4 or PA-8.2.
 

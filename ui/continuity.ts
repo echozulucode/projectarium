@@ -32,8 +32,8 @@ type Outcome = { entry: Entry; status: string };
 export function completedProjects(entries: Entry[], items: Outcome[]) {
   const moved = new Map(
     items
-      .filter(
-        (item) => item.status === "quarantined" || item.status === "deleted",
+      .filter((item) =>
+        ["quarantined", "deleted", "recycled"].includes(item.status),
       )
       .map((item) => [item.entry.id, item.entry.checkout_id]),
   );

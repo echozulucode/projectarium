@@ -22,19 +22,19 @@ Feature: Deep clean
   Scenario: A project without a first commit
     Given a project has ignore rules but no commits yet
     When I run Deep clean
-    Then everything its ignore rules match is deleted
+    Then everything its ignore rules match is removed
 
   @pa_8_1
   Scenario: Any ignored folder is removed whole
     Given a repository rule ignores a folder of generated files
     When I run Deep clean
-    Then the whole folder is deleted in one step
+    Then the whole folder goes to the Recycle Bin in one step
 
   @pa_8_1
   Scenario: A mixed ignored folder keeps what must stay
     Given an ignored folder also holds a tracked file and a private settings file
     When I run Deep clean
-    Then the other files in that folder are deleted
+    Then the other files in that folder are removed
     And the tracked file and the private settings file stay
 
   @pa_8_1
@@ -49,5 +49,19 @@ Feature: Deep clean
   Scenario: One click, no code
     Given I opened Deep clean
     When I confirm it
-    Then the items are deleted
+    Then the items are removed
     And I am never asked to type a code
+
+  @pa_8_4
+  Scenario: Ignored work can be restored from the Recycle Bin
+    Given a project has a notes file that its ignore rules match
+    When I run Deep clean
+    Then the notes file is in the Recycle Bin
+    And build output from the same project is deleted
+
+  @pa_8_4
+  Scenario: Nothing is removed when the Recycle Bin can't take it
+    Given the Recycle Bin can't accept an ignored item
+    When I run Deep clean
+    Then that item stays in place
+    And the result says why it was not cleaned

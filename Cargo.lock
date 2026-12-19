@@ -361,6 +361,8 @@ dependencies = [
  "sha2",
  "tempfile",
  "uuid",
+ "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "zip",
 ]

@@ -10,6 +10,7 @@ use std::{
 };
 
 mod actions;
+mod recycle;
 pub use actions::CHANGED;
 mod history;
 pub use history::{CleanupDeletion, CleanupHistory, CleanupMove};

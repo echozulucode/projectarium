@@ -22,6 +22,7 @@ type Deletion = {
   bytes: number;
   reclaimed: number;
   directory: boolean;
+  recycled?: boolean;
 };
 type Results = { moves: Move[]; deletions?: Deletion[]; incomplete: number };
 
@@ -160,7 +161,11 @@ export function CleanupHistory({ close }: { close: () => void }) {
           <h3>{item.source.split(/[\\/]/).slice(-2).join(" / ")}</h3>
           <p>
             Cleaned {new Date(item.finished * 1000).toLocaleString()} ·{" "}
-            {size(item.reclaimed || item.bytes)} reclaimed · Deleted permanently
+            {item.recycled
+              ? size(item.bytes) +
+                " · In the Recycle Bin, restore it from there"
+              : size(item.reclaimed || item.bytes) +
+                " reclaimed · Deleted permanently"}
           </p>
           <dl>
             <dt>Original</dt>

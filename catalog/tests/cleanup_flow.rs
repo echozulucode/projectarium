@@ -70,6 +70,10 @@ fn project(path: &Path, venv: bool) {
 
 fn catalog(temp: &Path, root: &Path) -> Catalog {
     let cat = Catalog::at(temp.join("state")).unwrap();
+    // Never touch the real Recycle Bin from tests.
+    let bin = temp.join("recycle-bin");
+    fs::create_dir_all(&bin).unwrap();
+    cat.simulate_recycle_bin(Some(bin));
     cat.add(root.to_owned(), false, true).unwrap();
     cat.scan(None, false, &|_| {}).unwrap();
     cat
@@ -180,7 +184,7 @@ fn deep_clean_deletes_everything_gitignore_matches_even_before_a_first_commit() 
         .unwrap();
     assert!(receipt.permanent);
     assert!(
-        receipt.items.iter().all(|i| i.status == "deleted"),
+        receipt.items.iter().all(|i| i.status == "recycled"),
         "{receipt:?}"
     );
     assert!(!path.join("dist").exists());
@@ -222,7 +226,7 @@ fn deep_clean_keeps_tracked_files_and_private_names_inside_ignored_folders() {
         .confirm_cleanup(plan.operation_id, all.clone(), all, |_, _, _| {})
         .unwrap();
     assert!(
-        receipt.items.iter().all(|i| i.status == "deleted"),
+        receipt.items.iter().all(|i| i.status == "recycled"),
         "{receipt:?}"
     );
     // Mixed folders are cleaned file by file around what must stay.
@@ -346,4 +350,104 @@ fn forty_projects_share_one_review_and_a_failure_stays_in_its_project() {
     assert!(locked.exists());
     assert!(!paths[39].join("node_modules").exists());
     assert_eq!(cat.cleanup_history().unwrap().deletions.len(), 39);
+}
+
+#[test]
+fn switching_between_clean_and_deep_clean_keeps_both_reviews_usable() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let root = temp.path().join("work");
+    let path = root.join("app");
+    project(&path, false);
+    fs::write(path.join("notes.tmp"), "scratch").unwrap();
+    let other = root.join("other");
+    project(&other, false);
+    let cat = catalog(temp.path(), &root);
+    let id = identity(&path).unwrap();
+    let clean = cat
+        .cleanup_options(vec![id.clone()], PreviewMode::Artifacts)
+        .unwrap();
+    let deep = cat
+        .cleanup_options(vec![id.clone()], PreviewMode::Squeaky)
+        .unwrap();
+    assert!(deep.entries.len() > clean.entries.len(), "{deep:?}");
+    // The Clean review opened first is still confirmable after Deep clean.
+    let receipt = cat
+        .confirm_cleanup(
+            clean.operation_id.clone(),
+            ids(&clean, |_| true),
+            vec![],
+            |_, _, _| {},
+        )
+        .unwrap();
+    assert!(receipt.items.iter().all(|i| i.status == "deleted"));
+    assert!(path.join("notes.tmp").exists());
+    // A third review for other projects drops the standby draft.
+    let a = cat
+        .cleanup_options(vec![id.clone()], PreviewMode::Squeaky)
+        .unwrap();
+    cat.cleanup_options(vec![identity(&other).unwrap()], PreviewMode::Artifacts)
+        .unwrap();
+    let all = ids(&a, |_| true);
+    assert!(cat
+        .confirm_cleanup(a.operation_id, all.clone(), all, |_, _, _| {})
+        .is_err());
+}
+
+#[test]
+fn deep_clean_recycles_ignored_items_and_deletes_build_output() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let root = temp.path().join("work");
+    let path = root.join("app");
+    project(&path, false);
+    fs::write(path.join("notes.tmp"), "scratch").unwrap();
+    let cat = catalog(temp.path(), &root);
+    let id = identity(&path).unwrap();
+    let plan = cat.cleanup_options(vec![id], PreviewMode::Squeaky).unwrap();
+    let all = ids(&plan, |_| true);
+    let risky = ids(&plan, |e| !e.recommended);
+    let receipt = cat
+        .confirm_cleanup(plan.operation_id, all, risky, |_, _, _| {})
+        .unwrap();
+    let status = |name: &str| {
+        receipt
+            .items
+            .iter()
+            .find(|i| i.entry.source.ends_with(name))
+            .map(|i| (i.status.as_str(), i.reclaimed_bytes))
+            .unwrap()
+    };
+    assert_eq!(status("notes.tmp"), ("recycled", 0), "{receipt:?}");
+    assert_eq!(status("node_modules").0, "deleted");
+    assert!(!path.join("notes.tmp").exists());
+    let bin = fs::read_dir(temp.path().join("recycle-bin"))
+        .unwrap()
+        .count();
+    assert_eq!(bin, 1);
+    let history = cat.cleanup_history().unwrap();
+    assert!(history.deletions.iter().any(|d| d.recycled));
+}
+
+#[test]
+fn deep_clean_keeps_items_the_recycle_bin_refuses() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let root = temp.path().join("work");
+    let path = root.join("app");
+    project(&path, false);
+    fs::write(path.join("notes.tmp"), "scratch").unwrap();
+    let cat = catalog(temp.path(), &root);
+    cat.simulate_recycle_bin(None);
+    let id = identity(&path).unwrap();
+    let plan = cat.cleanup_options(vec![id], PreviewMode::Squeaky).unwrap();
+    let pick = ids(&plan, |e| !e.recommended);
+    let receipt = cat
+        .confirm_cleanup(plan.operation_id, pick.clone(), pick, |_, _, _| {})
+        .unwrap();
+    assert!(
+        receipt.items.iter().all(|i| i.status == "blocked"),
+        "{receipt:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("notes.tmp")).unwrap(),
+        "scratch"
+    );
 }

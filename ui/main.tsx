@@ -648,9 +648,11 @@ function Warnings({ snapshot, extra }: { snapshot: Plan; extra: string[] }) {
 function CleanupResult({
   receipt,
   space,
+  compact,
 }: {
   receipt: ActionReceipt;
   space?: Readings;
+  compact?: boolean;
 }) {
   const deleting = receipt.permanent;
   const reclaimed = receipt.items.reduce(
@@ -658,12 +660,20 @@ function CleanupResult({
     0,
   );
   const success = deleting ? "deleted" : "quarantined";
-  const moved = receipt.items.filter((item) => item.status === success);
-  const failed = receipt.items.filter((item) => item.status !== success);
+  const ok = (status: string) => status === success || status === "recycled";
+  const moved = receipt.items.filter((item) => ok(item.status));
+  const failed = receipt.items.filter((item) => !ok(item.status));
+  const recycled = receipt.items
+    .filter((i) => i.status === "recycled")
+    .reduce((n, i) => n + i.entry.bytes, 0);
+  const onlyRecycled =
+    deleting && moved.length > 0 && moved.every((i) => i.status === "recycled");
   const cleanedProjects = new Set(moved.map((i) => i.entry.checkout_id)).size;
   const failedProjects = new Set(failed.map((i) => i.entry.checkout_id)).size;
   const total = deleting
-    ? receipt.items.reduce((n, i) => n + i.deleted_bytes, 0)
+    ? receipt.items
+        .filter((i) => i.status !== "recycled")
+        .reduce((n, i) => n + i.deleted_bytes, 0)
     : moved.reduce((n, i) => n + i.entry.bytes, 0);
   const change =
     space?.before && space.after && space.before.drive === space.after.drive
@@ -676,13 +686,18 @@ function CleanupResult({
           {deleting ? "Cleaned " : "Moved "}
           {cleanedProjects} {cleanedProjects === 1 ? "project" : "projects"}
         </strong>{" "}
-        · {size(deleting ? reclaimed || total : total)}{" "}
-        {deleting ? "reclaimed" : "moved to quarantine"}
+        {!onlyRecycled && (
+          <>
+            · {size(deleting ? reclaimed || total : total)}{" "}
+            {deleting ? "reclaimed" : "moved to quarantine"}
+          </>
+        )}
+        {recycled > 0 && " · " + size(recycled) + " to the Recycle Bin"}
         {failed.length > 0 &&
           " · " + failedProjects + " not cleaned, see below"}
       </p>
-      {deleting && (
-        <p data-testid="reclaimed">
+      {deleting && !onlyRecycled && (
+        <p data-testid="reclaimed" className={compact ? "cleanup-reading" : ""}>
           <strong>Estimated space reclaimed: {size(reclaimed)}</strong>
           <br />
           Free space on {space?.before?.drive ?? "drive"}{" "}
@@ -704,7 +719,7 @@ function CleanupResult({
             Small files may use no separate disk blocks.
           </p>
         )}
-        {space && (
+        {space && !onlyRecycled && (
           <SpaceReceipt
             kind={deleting ? "delete" : "cleanup"}
             bytes={total}
@@ -761,6 +776,157 @@ function notCleaned(snapshot: Plan, plan?: CleanupOptions): NotCleaned[] {
   return rows;
 }
 
+function cleanupTitle(paths: string[]) {
+  return paths.length === 1
+    ? "Clean " + (name(paths[0]) || "project")
+    : "Clean " + paths.length + " projects";
+}
+
+/** The default total a scope would remove. */
+type ScopeTotal = { bytes: number; items: number };
+function scopeTotal(result: InspectionResult): ScopeTotal | undefined {
+  if (!result.options) return undefined;
+  const deep = result.snapshot.mode === "squeaky";
+  const items = result.options.entries.filter((e) => deep || e.recommended);
+  return {
+    bytes: items.reduce((sum, e) => sum + e.bytes, 0),
+    items: items.length,
+  };
+}
+
+// Clean and Deep clean are two scopes of one review. The current scope is
+// pressed; the other switches without closing the dialog.
+function ScopeToggle({
+  mode,
+  totals,
+  disabled,
+  pick,
+}: {
+  mode: Mode;
+  totals: Partial<Record<Mode, ScopeTotal>>;
+  disabled: boolean;
+  pick: (mode: Mode) => void;
+}) {
+  const scopes = [
+    [
+      "artifacts",
+      "preview-artifacts",
+      "Clean",
+      "Build, package and cache folders",
+    ],
+    [
+      "squeaky",
+      "preview-squeaky",
+      "Deep clean",
+      "Also everything .gitignore matches",
+    ],
+  ] as const;
+  return (
+    <div className="cleanup-scope" role="group" aria-label="Cleanup scope">
+      {scopes.map(([scope, test, label, hint]) => {
+        const total = totals[scope];
+        return (
+          <button
+            key={scope}
+            type="button"
+            data-testid={test}
+            aria-pressed={mode === scope}
+            disabled={disabled || mode === scope}
+            title={hint}
+            onClick={() => pick(scope)}
+          >
+            <strong>{label}</strong>
+            <small>
+              {total === undefined
+                ? scope === mode
+                  ? "…"
+                  : ""
+                : total.items
+                  ? size(total.bytes)
+                  : "Nothing"}
+            </small>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Shown while a scope is inspected, so the dialog opens at once. */
+function CleanupLoading({
+  mode,
+  paths,
+  progress,
+  totals,
+  pick,
+  close,
+}: {
+  mode: Mode;
+  paths: string[];
+  progress: string;
+  totals: Partial<Record<Mode, ScopeTotal>>;
+  pick: (mode: Mode) => void;
+  close: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    dialog.current?.showModal();
+  }, []);
+  return (
+    <dialog
+      className="report cleanup"
+      data-testid="cleanup-loading"
+      data-mode={mode}
+      ref={dialog}
+      onClose={close}
+    >
+      <div className="bar">
+        <h2>{cleanupTitle(paths)}</h2>
+        <button data-testid="close-report" onClick={close}>
+          <X />
+          Close
+        </button>
+      </div>
+      <ScopeToggle mode={mode} totals={totals} disabled={false} pick={pick} />
+      <div className="job" role="status">
+        <progress />
+        {progress ||
+          "Checking " +
+            paths.length +
+            (paths.length === 1 ? " project" : " projects")}
+      </div>
+    </dialog>
+  );
+}
+
+/** The main window's notice after a cleanup without problems. */
+function CleanupNotice({
+  receipt,
+  space,
+  dismiss,
+}: {
+  receipt: ActionReceipt;
+  space?: Readings;
+  dismiss: () => void;
+}) {
+  return (
+    <div
+      className="cleanup-notice"
+      data-testid="cleanup-notice"
+      aria-live="polite"
+    >
+      <CleanupResult receipt={receipt} space={space} compact />
+      <button
+        data-testid="cleanup-close"
+        aria-label="Dismiss"
+        onClick={dismiss}
+      >
+        <X />
+      </button>
+    </div>
+  );
+}
+
 // Keep confirmation and receipt independent of watcher refreshes.
 function Cleanup({
   result: { options, snapshot, failure, prior },
@@ -772,8 +938,17 @@ function Cleanup({
   close,
   refresh,
   switchMode,
+  totals,
+  done,
+  idle,
 }: {
+  /** Resolves once no inspection for this review is still running. */
+  idle: () => Promise<void>;
   result: InspectionResult;
+  /** Default totals per scope, once each has been inspected. */
+  totals: Partial<Record<Mode, ScopeTotal>>;
+  /** A cleanup with no problems ends here; the main window shows a notice. */
+  done: (receipt: ActionReceipt, space: Readings) => void;
   completed: (ids: Set<string>) => void;
   scopeChanged: boolean;
   retry: (prior: PriorOutput) => void;
@@ -866,17 +1041,27 @@ function Cleanup({
     setStage("Checking the selected items again…");
     dialog.current?.scrollTo(0, 0);
     try {
+      await idle();
       const before = await sampleSpace();
       const result = await invoke<ActionReceipt>("confirm_cleanup", {
         operationId: plan.operation_id,
         selected,
         risky: risky.map((e) => e.id),
       });
-      setSpace({ before, after: await sampleSpace() });
-      setReceipt(result);
+      const readings = { before, after: await sampleSpace() };
       completed(completedProjects(plan.entries, result.items));
       setStage("");
       refresh();
+      if (
+        result.items.every((i) =>
+          ["deleted", "quarantined", "recycled"].includes(i.status),
+        )
+      ) {
+        done(result, readings);
+        return;
+      }
+      setSpace(readings);
+      setReceipt(result);
     } catch (e) {
       if (String(e).startsWith(CHANGED)) {
         // Inspect again for the same projects, keep the user's choices and
@@ -889,15 +1074,44 @@ function Cleanup({
       refresh();
     }
   }
+  const tracked =
+    !deep &&
+    options &&
+    snapshot.projects.map((project) => {
+      const file = project.inspection.items.find(
+        (i) => i.group === "protected" && i.reason === "Tracked by Git",
+      );
+      return (
+        file && (
+          <p key={project.id}>
+            <bdi>
+              {name(project.path)} / {file.path}
+            </bdi>{" "}
+            is tracked by Git and stays in place.{" "}
+            <button
+              data-testid="open-tracked"
+              disabled={invalid || !!stage}
+              onClick={() => {
+                setOpenError("");
+                invoke("open_tracked_folder", {
+                  operationId: options.operation_id,
+                  id: project.id,
+                }).catch((e) => setOpenError(String(e)));
+              }}
+            >
+              Open containing folder
+            </button>
+          </p>
+        )
+      );
+    });
   const title = receipt
-    ? receipt.items.some((i) => !["deleted", "quarantined"].includes(i.status))
+    ? receipt.items.some(
+        (i) => !["deleted", "quarantined", "recycled"].includes(i.status),
+      )
       ? "Cleanup finished with problems"
       : "Cleanup complete"
-    : deep
-      ? "Deep clean"
-      : snapshot.projects.length === 1
-        ? "Clean " + (name(snapshot.projects[0].path) || "project")
-        : "Clean " + snapshot.projects.length + " projects";
+    : cleanupTitle(snapshot.projects.map((p) => p.path));
   const action =
     (deep ? "Deep clean " : "Clean ") +
     (projects > 1 ? projects + " projects · " : "") +
@@ -906,6 +1120,7 @@ function Cleanup({
     <dialog
       className="report cleanup"
       data-testid="preview-report"
+      data-mode={mode}
       ref={dialog}
       onClose={close}
       onCancel={(e) => {
@@ -923,6 +1138,14 @@ function Cleanup({
           Close
         </button>
       </div>
+      {!receipt && (
+        <ScopeToggle
+          mode={mode}
+          totals={totals}
+          disabled={!!stage || stale || scopeChanged}
+          pick={switchMode}
+        />
+      )}
       {stage && (
         <div className="job" role="status">
           <progress />
@@ -975,186 +1198,142 @@ function Cleanup({
               ))}
             </div>
           )}
-          {!deep &&
-            options &&
-            snapshot.projects.map((project) => {
-              const file = project.inspection.items.find(
-                (i) => i.group === "protected" && i.reason === "Tracked by Git",
-              );
-              return (
-                file && (
-                  <p key={project.id}>
-                    <bdi>
-                      {name(project.path)} / {file.path}
-                    </bdi>{" "}
-                    is tracked by Git and stays in place.{" "}
-                    <button
-                      data-testid="open-tracked"
-                      disabled={invalid || !!stage}
-                      onClick={() => {
-                        setOpenError("");
-                        invoke("open_tracked_folder", {
-                          operationId: options.operation_id,
-                          id: project.id,
-                        }).catch((e) => setOpenError(String(e)));
-                      }}
-                    >
-                      Open containing folder
-                    </button>
-                  </p>
-                )
-              );
-            })}
+          {!plan?.entries.length && tracked}
           {openError && <p role="alert">{openError}</p>}
 
-          {plan && (
-            <>
-              {plan.entries.length ? (
-                <>
-                  <p className="cleanup-note" data-testid="cleanup-ready">
-                    <strong>
-                      {size(bytes)} from {projects}{" "}
-                      {projects === 1 ? "project" : "projects"}
-                    </strong>
-                    {chosen.length < plan.entries.length &&
-                      " · " +
-                        (plan.entries.length - chosen.length) +
-                        " unticked in the list"}
-                  </p>
-                  <details
-                    className="cleanup-items"
-                    data-testid="cleanup-items"
-                    open={changed}
+          {plan &&
+            (plan.entries.length ? (
+              <>
+                <p className="cleanup-headline" data-testid="cleanup-ready">
+                  <strong>{size(bytes)}</strong>{" "}
+                  {deep ? "to delete" : "of build output to delete"}
+                  {projects > 1 && " from " + projects + " projects"}
+                  {chosen.length < plan.entries.length &&
+                    " · " +
+                      (plan.entries.length - chosen.length) +
+                      " unticked in details"}
+                </p>
+                <div className="cleanup-controls">
+                  <small data-testid="move-impact">
+                    {deep
+                      ? "Build output is deleted. Everything else your .gitignore matches goes to the Recycle Bin, so you can restore it. Tracked files, nested repositories and files that look like keys or .env settings stay."
+                      : "Build output is deleted and can be rebuilt. It isn't moved to the Recycle Bin."}
+                  </small>
+                  <button
+                    data-testid="cleanup-apply"
+                    className="primary"
+                    disabled={!canApply}
+                    onClick={apply}
                   >
-                    <summary>
-                      What will be deleted · {plan.entries.length}{" "}
-                      {plan.entries.length === 1 ? "item" : "items"}
-                    </summary>
-                    <div className="move-list">
-                      {plan.entries.map((entry) => (
-                        <section key={entry.id}>
-                          <label className="output-row">
-                            <input
-                              type="checkbox"
-                              data-testid="cleanup-entry"
-                              data-directory={entry.directory}
-                              disabled={!!stage || invalid}
-                              checked={selected.includes(entry.id)}
-                              onChange={(e) =>
-                                setSelected(
-                                  e.target.checked
-                                    ? [...selected, entry.id]
-                                    : selected.filter((id) => id !== entry.id),
-                                )
-                              }
-                            />
-                            {entry.directory ? (
-                              <Folder size={17} />
-                            ) : (
-                              <FileText size={17} />
-                            )}
-                            <strong>
-                              <bdi>
-                                {snapshot.projects.length > 1 &&
-                                  (name(
-                                    snapshot.projects.find(
-                                      (p) => p.id === entry.checkout_id,
-                                    )?.path ?? "",
-                                  ) ?? "") + " / "}
-                                {name(entry.source)}
-                              </bdi>
-                              {prior &&
-                                prior.get(outputKey(entry))?.hint !==
-                                  entry.revision_hint && (
-                                  <small
-                                    className="changed-output"
-                                    data-testid="changed-output"
-                                  >
-                                    {" "}
-                                    {prior.has(outputKey(entry))
-                                      ? "Changed"
-                                      : "New"}
-                                  </small>
-                                )}
-                            </strong>
-                            <span>
-                              {entry.directory ? "Folder" : "File"} ·{" "}
-                              {size(entry.bytes)}
-                            </span>
-                          </label>
-                          <small className="output-path">
-                            <bdi>{entry.source}</bdi>
-                          </small>
-                        </section>
-                      ))}
-                    </div>
-                  </details>
-                  <div className="cleanup-controls">
-                    <small data-testid="move-impact">
-                      {deep
-                        ? "Deletes build folders and everything your .gitignore matches. Tracked files, nested repositories and files that look like keys or .env settings stay. This can't be undone."
-                        : "Build output is deleted and can be rebuilt. It isn't moved to the Recycle Bin."}
-                    </small>
-                    <button
-                      data-testid="cleanup-apply"
-                      className="primary"
-                      disabled={!canApply}
-                      onClick={apply}
-                    >
-                      {action}
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <p>
-                  {deep
-                    ? "No ignored files can be removed."
-                    : "Nothing to clean."}
-                </p>
-              )}
-            </>
-          )}
-          {!!skipped.length && (
-            <details className="cleanup-skipped" data-testid="not-cleaned">
-              <summary>
-                Not cleaned · {skipped.length}{" "}
-                {skipped.length === 1 ? "item" : "items"}
-              </summary>
-              {skipped.map((row) => (
-                <p key={row.id}>
-                  <strong title={row.path}>
-                    <bdi>{name(row.path)}</bdi>
-                  </strong>{" "}
-                  · {row.reason}
-                </p>
-              ))}
-            </details>
-          )}
-          <button
-            type="button"
-            className="switch-cleanup"
-            data-testid={deep ? "preview-artifacts" : "preview-squeaky"}
-            disabled={!!stage || stale || scopeChanged}
-            onClick={() => switchMode(deep ? "artifacts" : "squeaky")}
+                    {action}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <p className="cleanup-headline">
+                {deep
+                  ? "Nothing that .gitignore matches can be removed."
+                  : "Nothing to clean."}
+              </p>
+            ))}
+          <details
+            className="cleanup-evidence"
+            data-testid="cleanup-evidence"
+            open={changed}
           >
-            {deep
-              ? "Back to Clean: build, package and cache folders only…"
-              : "Deep clean: also remove files matched by .gitignore…"}
-          </button>
-          <details className="cleanup-evidence" data-testid="cleanup-evidence">
             <summary>
               Details
-              {plan?.exclusions.length
-                ? " · " + plan.exclusions.length + " kept"
-                : ""}
+              {!!plan?.entries.length &&
+                " · " +
+                  plan.entries.length +
+                  (plan.entries.length === 1 ? " item" : " items")}
+              {!!skipped.length && " · " + skipped.length + " not cleaned"}
             </summary>
+            {!!plan?.entries.length && (
+              <section data-testid="cleanup-items">
+                <h3 className="cleanup-group">What will be deleted</h3>
+                <div className="move-list">
+                  {plan.entries.map((entry) => (
+                    <section key={entry.id}>
+                      <label className="output-row">
+                        <input
+                          type="checkbox"
+                          data-testid="cleanup-entry"
+                          data-directory={entry.directory}
+                          disabled={!!stage || invalid}
+                          checked={selected.includes(entry.id)}
+                          onChange={(e) =>
+                            setSelected(
+                              e.target.checked
+                                ? [...selected, entry.id]
+                                : selected.filter((id) => id !== entry.id),
+                            )
+                          }
+                        />
+                        {entry.directory ? (
+                          <Folder size={17} />
+                        ) : (
+                          <FileText size={17} />
+                        )}
+                        <strong>
+                          <bdi>
+                            {snapshot.projects.length > 1 &&
+                              (name(
+                                snapshot.projects.find(
+                                  (p) => p.id === entry.checkout_id,
+                                )?.path ?? "",
+                              ) ?? "") + " / "}
+                            {name(entry.source)}
+                          </bdi>
+                          {prior &&
+                            prior.get(outputKey(entry))?.hint !==
+                              entry.revision_hint && (
+                              <small
+                                className="changed-output"
+                                data-testid="changed-output"
+                              >
+                                {" "}
+                                {prior.has(outputKey(entry))
+                                  ? "Changed"
+                                  : "New"}
+                              </small>
+                            )}
+                        </strong>
+                        <span>
+                          {entry.directory ? "Folder" : "File"} ·{" "}
+                          {size(entry.bytes)}
+                        </span>
+                      </label>
+                      <small className="output-path">
+                        <bdi>{entry.source}</bdi>
+                      </small>
+                    </section>
+                  ))}
+                </div>
+              </section>
+            )}
+            {!!skipped.length && (
+              <section className="cleanup-skipped" data-testid="not-cleaned">
+                <h3 className="cleanup-group">Not cleaned</h3>
+                {skipped.map((row) => (
+                  <p key={row.id}>
+                    <strong title={row.path}>
+                      <bdi>{name(row.path)}</bdi>
+                    </strong>{" "}
+                    · {row.reason}
+                  </p>
+                ))}
+              </section>
+            )}
+            {!!plan?.entries.length && tracked}
+            <h3 className="cleanup-group">Evidence</h3>
             <p>Checked {when(snapshot.checked)}</p>
             <p>
               Sizes are file sizes. Every item is checked again right before it
               is cleaned.
             </p>
             {plan?.entries.map((entry) => (
-              <FileMove key={entry.id} entry={entry} deleting={!deep} />
+              <FileMove key={entry.id} entry={entry} deleting />
             ))}
             {plan && <Exclusions items={plan.exclusions} />}
             <code>
@@ -1735,11 +1914,20 @@ function App() {
     updateBatch(next);
     setDropped(0);
   };
+  // One cleanup review: the projects, the scope shown, and each scope's
+  // inspection once it is ready.
   const [cleanup, setCleanup] = useState<{
-    result: InspectionResult;
+    targets: string[];
     queue?: string[];
     token: number;
+    mode: Mode;
+    results: Partial<Record<Mode, InspectionResult>>;
   }>();
+  const [cleanupNotice, setCleanupNotice] = useState<{
+    receipt: ActionReceipt;
+    space?: Readings;
+  }>();
+  const inflight = useRef(new Map<string, Promise<InspectionResult>>());
 
   const [job, setJob] = useState("");
   const epoch = useRef(0);
@@ -2159,6 +2347,38 @@ function App() {
     setFinding((prev) => (prev === "duplicates" ? prev : ""));
     setBatch({});
   }, [text, license, root]);
+  async function inspection(
+    mode: Mode,
+    targets: string[],
+    token: number,
+  ): Promise<InspectionResult> {
+    const key = token + "|" + mode + "|" + targets.join("\n");
+    const running = inflight.current.get(key);
+    if (running) return running;
+    // The engine inspects one review at a time, so queue behind others.
+    const earlier = [...inflight.current.values()];
+    const run = (async () => {
+      await Promise.allSettled(earlier);
+      try {
+        const { snapshot, ...options } = await invoke<CleanupDraft>(
+          "cleanup_options",
+          { ids: targets, mode },
+        );
+        return { snapshot, options };
+      } catch (e) {
+        // The fallback snapshot is bounded; larger selections report the error.
+        if (targets.length > 32 || token !== epoch.current) throw e;
+        const snapshot = await invoke<Plan>("preview", { ids: targets, mode });
+        return { snapshot, failure: String(e) };
+      }
+    })();
+    inflight.current.set(key, run);
+    try {
+      return await run;
+    } finally {
+      inflight.current.delete(key);
+    }
+  }
   async function inspect(
     mode: Mode,
     targets: string[],
@@ -2166,30 +2386,68 @@ function App() {
     queue?: string[],
   ) {
     const token = epoch.current;
+    const same = (c?: { targets: string[]; token: number }) =>
+      !!c && c.token === token && c.targets.join("\n") === targets.join("\n");
     setError("");
-    setJob("Inspecting " + targets.length + " projects");
+    setCleanupNotice(undefined);
+    // Open the dialog at once; it shows progress until the scope is ready.
+    setCleanup((c) => ({
+      targets,
+      queue,
+      token,
+      mode,
+      results: same(c) ? { ...c!.results, [mode]: undefined } : {},
+    }));
+    setJob(
+      "Checking " +
+        targets.length +
+        (targets.length === 1 ? " project" : " projects"),
+    );
     try {
-      let result: InspectionResult;
-      try {
-        const { snapshot, ...options } = await invoke<CleanupDraft>(
-          "cleanup_options",
-          { ids: targets, mode },
-        );
-        result = { snapshot, options };
-      } catch (e) {
-        if (token !== epoch.current) return;
-        // The fallback snapshot is bounded; larger selections report the error.
-        if (targets.length > 32) throw e;
-        const snapshot = await invoke<Plan>("preview", { ids: targets, mode });
-        result = { snapshot, failure: String(e) };
-      }
-      if (token === epoch.current)
-        setCleanup({ result: { ...result, prior }, token, queue });
+      // A refresh meanwhile leaves the review stale; it offers Check again.
+      const result = await inspection(mode, targets, token);
+      setCleanup((c) =>
+        same(c)
+          ? { ...c!, results: { ...c!.results, [mode]: { ...result, prior } } }
+          : c,
+      );
     } catch (e) {
+      setCleanup((c) => (same(c) && c!.mode === mode ? undefined : c));
       fail(e);
+      return;
     } finally {
       setJob("");
     }
+    // Measure the other scope quietly so the toggle can show both totals.
+    // Large selections skip this, so confirming never waits on it.
+    if (prior || targets.length > 8) return;
+    const other: Mode = mode === "artifacts" ? "squeaky" : "artifacts";
+    try {
+      const result = await inspection(other, targets, token);
+      if (token !== epoch.current) return;
+      setCleanup((c) =>
+        same(c) && !c!.results[other]
+          ? { ...c!, results: { ...c!.results, [other]: result } }
+          : c,
+      );
+    } catch {
+      // The other scope is inspected again if it is chosen.
+    }
+  }
+  function pickScope(mode: Mode) {
+    const c = cleanup;
+    if (!c) return;
+    if (c.results[mode]) {
+      setCleanup({ ...c, mode });
+      return;
+    }
+    const key = c.token + "|" + mode + "|" + c.targets.join("\n");
+    if (inflight.current.has(key)) {
+      // Already being measured; show progress until it arrives.
+      setCleanup({ ...c, mode });
+      return;
+    }
+    void inspect(mode, c.targets, undefined, c.queue);
   }
   useEffect(() => {
     const listener = listen<[number, number, string]>(
@@ -2651,48 +2909,87 @@ function App() {
               {job}
             </div>
           )}
-          {cleanup && (
-            <Cleanup
-              key={
-                cleanup.result.options?.operation_id ??
-                cleanup.result.snapshot.operation_id
-              }
-              result={cleanup.result}
-              checking={!!job || busy}
-              scopeChanged={
-                !!cleanup.queue &&
-                cleanup.result.snapshot.projects.some(
-                  (p) => batch[p.id] !== p.path || visible.get(p.id) !== p.path,
-                )
-              }
-              completed={(done) => {
-                if (!cleanup.queue || !done.size) return;
-                updateBatch((current) =>
-                  Object.fromEntries(
-                    Object.entries(current).filter(([key]) => !done.has(key)),
-                  ),
+          {cleanup &&
+            (() => {
+              const shown = cleanup.results[cleanup.mode];
+              const totals = Object.fromEntries(
+                Object.entries(cleanup.results).flatMap(([m, r]) => {
+                  const total = r && scopeTotal(r);
+                  return total === undefined ? [] : [[m, total]];
+                }),
+              ) as Partial<Record<Mode, ScopeTotal>>;
+              const close = () => setCleanup(undefined);
+              if (!shown)
+                return (
+                  <CleanupLoading
+                    key={"loading-" + cleanup.token}
+                    mode={cleanup.mode}
+                    paths={cleanup.targets.map(
+                      (key) =>
+                        visible.get(key) ??
+                        batch[key] ??
+                        rows.find((r) => r.candidate.id === key)?.candidate
+                          .path ??
+                        key,
+                    )}
+                    progress={job}
+                    totals={totals}
+                    pick={pickScope}
+                    close={close}
+                  />
                 );
-              }}
-              retry={(prior) =>
-                void inspect(
-                  cleanup.result.snapshot.mode,
-                  cleanup.result.snapshot.projects.map((p) => p.id),
-                  prior,
-                  cleanup.queue,
-                )
-              }
-              switchMode={(mode) => {
-                setCleanup(undefined);
-                void inspect(
-                  mode,
-                  cleanup.result.snapshot.projects.map((p) => p.id),
-                  undefined,
-                  cleanup.queue,
-                );
-              }}
-              stale={cleanup.token !== epoch.current}
-              close={() => setCleanup(undefined)}
-              refresh={refresh}
+              return (
+                <Cleanup
+                  key={
+                    shown.options?.operation_id ?? shown.snapshot.operation_id
+                  }
+                  result={shown}
+                  totals={totals}
+                  checking={!!job || busy}
+                  scopeChanged={
+                    !!cleanup.queue &&
+                    shown.snapshot.projects.some(
+                      (p) =>
+                        batch[p.id] !== p.path || visible.get(p.id) !== p.path,
+                    )
+                  }
+                  completed={(done) => {
+                    if (!cleanup.queue || !done.size) return;
+                    updateBatch((current) =>
+                      Object.fromEntries(
+                        Object.entries(current).filter(
+                          ([key]) => !done.has(key),
+                        ),
+                      ),
+                    );
+                  }}
+                  retry={(prior) =>
+                    void inspect(
+                      cleanup.mode,
+                      cleanup.targets,
+                      prior,
+                      cleanup.queue,
+                    )
+                  }
+                  switchMode={pickScope}
+                  idle={async () => {
+                    await Promise.allSettled([...inflight.current.values()]);
+                  }}
+                  done={(receipt, space) => {
+                    setCleanup(undefined);
+                    setCleanupNotice({ receipt, space });
+                  }}
+                  stale={cleanup.token !== epoch.current}
+                  close={close}
+                  refresh={refresh}
+                />
+              );
+            })()}
+          {cleanupNotice && (
+            <CleanupNotice
+              receipt={cleanupNotice.receipt}
+              space={cleanupNotice.space}
+              dismiss={() => setCleanupNotice(undefined)}
             />
           )}
           {error && (

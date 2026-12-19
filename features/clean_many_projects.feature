@@ -11,14 +11,14 @@ Feature: Clean many projects at once
     Given I selected more projects than one inspection batch holds
     And some of them have nothing that can be cleaned
     When I clean the selection
-    Then one review lists the output of every project that can be cleaned
-    And the other projects are listed as not cleaned with their reasons
+    Then one review shows the total that every cleanable project will free
+    And the other projects are listed as not cleaned in the details
     And one confirmation cleans every selected project
 
   Scenario: Routine cleanup never asks for a typed code
     Given a project in my selection has unrecognised work in its build folder
     When I clean the selection
-    Then the unrecognised folder is listed as not cleaned
+    Then the unrecognised folder is listed as not cleaned in the details
     And I confirm the remaining output with a single button
 
   Scenario: A review left open is still usable
@@ -40,7 +40,7 @@ Feature: Clean many projects at once
     And another program holds a file in one project's build output
     When the cleanup finishes
     Then the other projects are cleaned
-    And the result names the project that was not cleaned
+    And the review stays open naming the project that was not cleaned
 
   Scenario: Finished projects leave the selection
     Given I cleaned a selection of projects
@@ -51,3 +51,20 @@ Feature: Clean many projects at once
     Given I cleaned a project's build output
     When I open Cleanup history
     Then the cleanup is listed with the space it reclaimed
+
+  Scenario: The review opens at once
+    When I clean a project
+    Then the review opens immediately and shows its progress
+    And the total appears when the project has been checked
+
+  Scenario: Switch between Clean and Deep clean in one review
+    Given I opened Clean for a project
+    When the review has finished checking
+    Then I see how much Clean and Deep clean would each free
+    And I can switch to Deep clean without closing the review
+
+  Scenario: A cleanup without problems ends with a short notice
+    Given I confirmed cleanup
+    When every selected item is deleted
+    Then the review closes
+    And a notice says how much space was reclaimed

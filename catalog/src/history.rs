@@ -20,6 +20,8 @@ pub struct CleanupDeletion {
     pub directory: bool,
     pub bytes: u64,
     pub reclaimed: u64,
+    /// In the Recycle Bin rather than deleted (PA-8.4).
+    pub recycled: bool,
 }
 
 #[derive(Deserialize)]
@@ -149,7 +151,7 @@ impl Catalog {
         Ok(summary
             .items
             .into_iter()
-            .filter(|row| matches!(row.status.as_str(), "deleted" | "partial"))
+            .filter(|row| matches!(row.status.as_str(), "deleted" | "partial" | "recycled"))
             .map(|row| CleanupDeletion {
                 operation_id: op.into(),
                 finished: summary.finished,
@@ -158,6 +160,7 @@ impl Catalog {
                 directory: row.entry.directory,
                 bytes: row.deleted_bytes,
                 reclaimed: row.reclaimed_bytes,
+                recycled: row.status == "recycled",
             })
             .collect())
     }

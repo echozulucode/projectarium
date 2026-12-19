@@ -288,6 +288,9 @@ pub struct CleanupEntry {
     pub destination: PathBuf,
     pub bytes: u64,
     pub reason: String,
+    /// Sent to the Recycle Bin instead of deleted (Deep clean's ignored items).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recycle: bool,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct CleanupOptions {

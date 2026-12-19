@@ -583,14 +583,21 @@ async function folderMenuWalk(command, evaluate, until, native) {
   await key("Escape", 27);
   await until("!" + menu);
   for (const [test, scope] of [
-    ["clean-folder", "preview-squeaky"],
-    ["deep-clean-folder", "preview-artifacts"],
+    ["clean-folder", "artifacts"],
+    ["deep-clean-folder", "squeaky"],
   ]) {
     await rightClick(project);
     await until(item(test) + "?.matches(':enabled')");
     await evaluate(item(test) + ".click()");
     await until(
-      "!" + menu + " && !!" + el(scope) + " && !" + el("cleanup-receipt"),
+      "!" +
+        menu +
+        " && " +
+        el("preview-report") +
+        "?.dataset.mode==='" +
+        scope +
+        "' && !" +
+        el("cleanup-receipt"),
     );
     await evaluate(el("close-report") + ".click()");
     await until("!document.querySelector('dialog[open]')");
@@ -1280,7 +1287,6 @@ async function desktop(rows, assessment, reopened = false) {
       await evaluate(el("cleanup-evidence") + ".open=false");
       // The review is a summary; the item list is only in the details.
       assert(!body.includes(dependencyFolder));
-      assert.equal(await evaluate(el("cleanup-items") + ".open"), false);
       assert(
         (await evaluate(el("cleanup-items") + ".textContent")).includes(
           dependencyFolder,
@@ -1942,7 +1948,9 @@ async function desktop(rows, assessment, reopened = false) {
         if (mode === "squeaky") {
           await ready("preview-squeaky");
           await button("preview-squeaky");
-          await ready("preview-artifacts");
+          await until(
+            "document.querySelector('[data-testid=preview-report]')?.dataset.mode==='squeaky'",
+          );
         }
         await ready("cleanup-entry");
         if (mode === "artifacts") {
@@ -1980,7 +1988,7 @@ async function desktop(rows, assessment, reopened = false) {
           review.includes(repo) &&
             (mode === "artifacts"
               ? review.includes("deleted and can be rebuilt")
-              : review.includes("everything your .gitignore matches")) &&
+              : review.includes("goes to the Recycle Bin")) &&
             review.includes(source.split("/").at(-1)),
         );
         assert(
@@ -1991,13 +1999,14 @@ async function desktop(rows, assessment, reopened = false) {
         await ready("cleanup-apply");
         await button("cleanup-apply");
         await ready("cleanup-receipt");
-        await checkSpace(true);
+        // PA-8.4: what only .gitignore names goes to the Recycle Bin.
+        if (mode === "artifacts") await checkSpace(true);
         assert(
           (
             await evaluate(
               "document.querySelector('[data-testid=cleanup-summary]').textContent",
             )
-          ).includes("reclaimed"),
+          ).includes(mode === "artifacts" ? "reclaimed" : "to the Recycle Bin"),
         );
         assert(!existsSync(join(repo, source)));
         await button("cleanup-close");
@@ -2169,7 +2178,9 @@ async function desktop(rows, assessment, reopened = false) {
     await button("batch-cleanup");
     await until("!!document.querySelector('[data-testid=preview-squeaky]')");
     await button("preview-squeaky");
-    await until("!!document.querySelector('[data-testid=preview-artifacts]')");
+    await until(
+      "document.querySelector('[data-testid=preview-report]')?.dataset.mode==='squeaky'",
+    );
     await until("document.querySelectorAll('.inspection').length===3");
     const squeaky = await report();
     for (const wanted of [
