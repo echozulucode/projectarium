@@ -295,3 +295,149 @@ issues:
     history:
       - {timestamp: 2026-12-18T23:29:15Z, note: Approved a narrow exception for verified generated output. Project deletion stays disabled.}
       - {timestamp: 2026-12-18T23:34:09Z, note: Windows Cargo and dependency folders were deleted without quarantine copies. Receipts separated NTFS allocation from drive changes. Late changes blocked cleanup and batch approvals remained independent.}
+  - id: PA-I31
+    title: Every project stale after a partial scan
+    observed: Owner's large root showed every project as stale although Last checked was current, and the older-projects view was empty. Any partial pass (one unreadable folder or broken Git pointer under a root) marked the whole root stale, and background checks skip stale projects.
+    expected: Projects confirmed by the latest finished pass are current; a pass in progress keeps the previous state.
+    trace_link: docs/indexing.md
+    status: resolved
+    next_action: Owner rechecks the large root. Watch for roots that end partial on every pass and report the cause in Indexing details.
+    history:
+      - {timestamp: 2026-12-19T13:30:00Z, note: Freshness made per project; regression test one_unreadable_spot_does_not_make_every_project_stale}
+  - id: PA-I32
+    title: First background pass on large roots
+    observed: Synthetic 220-repository tree takes 55 s for the first checks and sizes, about 13 Git commands per repository. Repeat passes reuse saved results (2.4 s).
+    expected: First pass bounded by fewer Git processes per repository.
+    trace_link: docs/indexing.md
+    status: open
+    next_action: Batch the Git hint commands per repository, then remeasure with just index-bench.
+    history:
+      - {timestamp: 2026-12-19T13:30:00Z, note: Measured after saved analysis and parallel discovery landed}
+  - id: PA-I33
+    title: Clean inspected every file in a Python environment and found nothing
+    observed: Owner's small project took a long time to review and showed Nothing to clean. Review walked and opened every file in .venv and verified them against pip records; one unrecognized file blocked the folder.
+    expected: An environment recognized by pyvenv.cfg or conda-meta is one item in Clean and Deep clean, sized and deleted without looking inside.
+    trace_link: docs/contract.md
+    status: resolved
+    next_action: Owner reruns Clean on the same project.
+    history:
+      - {timestamp: 2026-12-19T15:00:00Z, note: Environment unit added; regression test python_environments_are_deleted_whole_by_marker_in_clean_and_deep_clean}
+  - id: PA-I34
+    title: database is locked banner
+    observed: Owner saw "database is locked". Most catalog connections had no busy timeout, so any read or write during a scan, background check or watcher refresh failed at once.
+    expected: Connections wait for the writer.
+    trace_link: index/src/lib.rs
+    status: resolved
+    next_action: Owner confirms the banner is gone.
+    history:
+      - {timestamp: 2026-12-19T16:00:00Z, note: 15 s busy timeout on every connection}
+      - {timestamp: 2026-12-19T17:00:00Z, note: Owner still saw it mid-scan. Deferred transactions that read then write fail without waiting; all write transactions now begin immediate}
+  - id: PA-I35
+    title: Clean could not run during indexing
+    observed: Cleanup review took the index writer lock, so it failed with Catalog busy whenever a scan or watcher refresh held it; Clean buttons were disabled while any scan ran.
+    expected: Clean works while indexing; two cleanups never overlap.
+    trace_link: docs/indexing.md
+    status: resolved
+    next_action: Owner retries Clean on a large root.
+    history:
+      - {timestamp: 2026-12-19T16:00:00Z, note: Separate waiting actions.lock; Clean enabled during scans}
+  - id: PA-I36
+    title: Progress stalled near the end
+    observed: The ring sat at 90 percent. Each project-list refresh canceled and restarted the size measurements in flight, so a large project near the end never finished while scans or the watcher refreshed the list.
+    expected: Measurements in flight finish; new projects are added to the queue.
+    trace_link: ui/OutputSizes.tsx
+    status: resolved
+    next_action: Owner confirms on a large root.
+    history:
+      - {timestamp: 2026-12-19T15:30:00Z, note: One queue per pass; panel names what is being measured}
+  - id: PA-I37
+    title: License files unrecognized; PackageCache packages listed as projects
+    observed: Only SPDX lines were recognized. Unity package caches held README and package.json files, so folder discovery listed each package.
+    expected: Standard texts recognized; generated package folders skipped and old entries removed without re-adding the root.
+    trace_link: index/src/metadata.rs
+    status: resolved
+    next_action: Owner checks licenses and Unity roots after the next start.
+    history:
+      - {timestamp: 2026-12-19T15:30:00Z, note: Text recognizer, discovery skip, per-root rules version rescans once}
+      - {timestamp: 2026-12-19T17:30:00Z, note: Owner confirmed licenses fixed. PackageCache entries remained because a folder with a broken Git pointer made every pass partial and partial passes never prune; such folders are now skipped and counted}
+  - id: PA-I38
+    title: Tool folders inside a project listed as separate projects
+    observed: A project's .agents and .devenv folders appear as their own projects.
+    expected: Folders inside a project are part of it, not projects of their own.
+    trace_link: discovery/src/lib.rs
+    status: resolved
+    next_action: Owner confirms after the next start.
+    history:
+      - {timestamp: 2026-12-19T17:00:00Z, note: Reported by owner}
+      - {timestamp: 2026-12-19T18:30:00Z, note: "Dot folders (.agents, .devenv, .vscode) are never folder projects, and no folder below a folder project is one; repositories inside still are. Rules version 3 rescans each root once at the next start. Test tool_folders_and_folders_inside_a_folder_project_are_not_projects"}
+  - id: PA-I39
+    title: Qt submodules listed as projects
+    observed: The 51 submodules of a Qt source checkout each appear as a project.
+    expected: Submodules belong to their parent unless the owner asks to see them.
+    trace_link: discovery/src/lib.rs
+    status: resolved
+    next_action: Owner checks the Qt location.
+    history:
+      - {timestamp: 2026-12-19T17:00:00Z, note: Owner asked whether this is expected. It is the current design; submodules were always listed}
+      - {timestamp: 2026-12-19T18:30:00Z, note: "Submodules hidden from the list by default; Filters has Show submodules (remembered). Discovery unchanged"}
+  - id: PA-I40
+    title: Right-click Clean shows another project's name
+    observed: Clean from a folder's menu shows the wrong folder name in the dialog and the top bar, while the details are for the right folder.
+    expected: Dialog and top bar name the project that was right-clicked.
+    trace_link: ui/main.tsx
+    status: resolved
+    next_action: Owner rechecks right-click Clean.
+    history:
+      - {timestamp: 2026-12-19T17:00:00Z, note: Reported by owner}
+      - {timestamp: 2026-12-19T18:30:00Z, note: "Reproduced in the desktop walk: right-clicking a project other than the selected one left the details pane on the selected project, whose heading showed a README title that copies share. Clean from the menu now selects the project; the details heading shows the folder name with the README title beside it. Walk asserts the dialog and details name the right-clicked project"}
+  - id: PA-I41
+    title: Clean review slow although the project is indexed
+    observed: Clean inspects for a while before showing anything.
+    expected: What Clean would remove is known from indexing; the review only revalidates it.
+    trace_link: catalog/src/actions.rs
+    status: resolved
+    next_action: Owner compares Clean on a large project; the owner's app is a debug build, so absolute times are higher.
+    history:
+      - {timestamp: 2026-12-19T17:00:00Z, note: Reported by owner}
+      - {timestamp: 2026-12-19T18:30:00Z, note: "Measured on a synthetic project with 600 packages and 9,000 files (release): review 2.6 s to 1.2 s. Files are checked on 8 threads; ignore rules are asked once per ignored folder and inherited below it (Git never re-includes inside an ignored folder).. A background review prepared while viewing was tried and removed: it held the action lock and raced a changed-folder recheck"}
+  - id: PA-I42
+    title: Restart seemed to index everything again
+    observed: After a restart with no folder changes, indexing looked like a full pass.
+    expected: A restart with nothing changed finishes quickly and rechecks nothing.
+    trace_link: docs/indexing.md
+    status: resolved
+    next_action: Owner restarts twice after the next start and reports whether the second is quick.
+    history:
+      - {timestamp: 2026-12-19T17:00:00Z, note: Reported by owner. The first start after the rules change rescans every root once by design}
+      - {timestamp: 2026-12-19T18:30:00Z, note: "Startup listed each project's files three times (change check, activity, sizes). While the watcher runs, stamps are computed once and kept until the watcher reports a change. Rules versions 2 and 3 each rescan every root once on the first start after an update, by design"}
+  - id: PA-I43
+    title: Deep clean review of a pnpm and Next.js 16 project takes over a minute and fails
+    observed: Deep clean on one project kept checking for a long time. A read-only timing showed 53 s for Clean and 84 s for Deep clean, both ending with "Report exceeds inspection limit".
+    expected: A review finishes in seconds and offers what can be cleaned.
+    trace_link: docs/indexing-rules.md
+    status: resolved
+    next_action: "Owner decides R4.7: whether a junction inside a recognized Next.js build folder may be deleted as a link."
+    history:
+      - {timestamp: 2026-12-19T18:00:00Z, note: Reported by owner}
+      - {timestamp: 2026-12-19T19:30:00Z, note: "Cause: pnpm node_modules with 38,000 files hard-linked into pnpm's store and 2,100 junctions, each a blocked item, plus five Next.js build folders under other distDir names. pnpm node_modules is now one entry left alone and not sized; .next-* build folders with Next's own files are recognized. Same project, read-only: 1.7 s and 1.1 s. Next.js 16 build folders there contain Turbopack junctions, so they are shown but not cleaned. Test second_next_build_folder_is_cleaned_and_pnpm_packages_are_left_alone"}
+  - id: PA-I44
+    title: README files inside a folder project and skill folders listed as projects
+    observed: Owner asked that a non-Git folder project have subprojects only when a Git repository is inside, and that skill folders be checked explicitly.
+    expected: Below a folder project only Git repositories are projects; folders with SKILL.md are never projects.
+    trace_link: docs/indexing-rules.md
+    status: resolved
+    next_action: Owner confirms after the next start (rules 4 rescans each root once).
+    history:
+      - {timestamp: 2026-12-19T18:00:00Z, note: Reported by owner}
+      - {timestamp: 2026-12-19T19:30:00Z, note: "No folder project below a folder project, including a selected location that is one; SKILL.md folders excluded. Rules version 4. Test tool_folders_and_folders_inside_a_folder_project_are_not_projects extended"}
+  - id: PA-I45
+    title: node_modules not offered by Clean or Deep clean
+    observed: On a pnpm project Deep clean offered 7.6 MB; node_modules was set aside because of its links.
+    expected: Regenerable dependency and build folders are offered whole with their size.
+    trace_link: docs/indexing-rules.md
+    status: resolved
+    next_action: Owner runs Clean on the pnpm project and checks the freed space reported.
+    history:
+      - {timestamp: 2026-12-19T19:34:00Z, note: Reported by owner}
+      - {timestamp: 2026-12-19T20:30:00Z, note: "Delete step refused links and checked node_modules and target file by file (32,768 files, 4 GB cap). Now whole units with links removed as links. Owner's project review offers about 2.1 GB. Test pnpm_packages_and_a_second_next_build_are_cleaned_without_touching_link_targets"}
+

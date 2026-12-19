@@ -10,6 +10,8 @@ use std::{
 };
 
 mod actions;
+mod analysis;
+pub use analysis::{AnalysisMetrics, KindMetrics};
 mod recycle;
 pub use actions::CHANGED;
 mod history;
@@ -43,6 +45,7 @@ pub struct Catalog {
     actions: Arc<actions::Session>,
     removal: Arc<removal::Session>,
     relink: Arc<relink::Session>,
+    analysis: Arc<analysis::Session>,
 }
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -123,6 +126,7 @@ impl Catalog {
             actions: Arc::default(),
             removal: Arc::default(),
             relink: Arc::default(),
+            analysis: Arc::default(),
         })
     }
     fn writer(&self) -> Res<File> {
@@ -135,6 +139,28 @@ impl Catalog {
         file.try_lock()
             .map_err(|_| "Catalog busy. Retry after refresh.".to_string())?;
         Ok(file)
+    }
+    /// Cleanup review and execution. Separate from the index writer so a
+    /// scan, a watcher refresh or a background check never makes Clean fail
+    /// with "Catalog busy"; two cleanups still never overlap, across
+    /// processes too. Waits for a running cleanup instead of failing.
+    fn action_lock(&self) -> Res<File> {
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.home.join("actions.lock"))
+            .map_err(err)?;
+        let start = std::time::Instant::now();
+        loop {
+            if file.try_lock().is_ok() {
+                return Ok(file);
+            }
+            if start.elapsed() > std::time::Duration::from_secs(120) {
+                return Err("Another cleanup is still running. Try again when it finishes.".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
     fn configured(&self) -> Res<Vec<Root>> {
         match fs::read(self.home.join("roots.json")) {
@@ -334,37 +360,32 @@ impl Catalog {
         }
         let mut events = vec![];
         for root in roots {
+            let started = index::now();
             let mut event = ScanEvent {
                 root: root.id.clone(),
                 outcome: ScanOutcome::Scanning,
+                started,
                 ..Default::default()
             };
             index::mark(&self.db, &event)?;
             progress(event.clone());
-            let batch = if self.cancel.load(Ordering::Acquire) {
+            let available = checked_directory(&root.path).as_ref() == Ok(&root.id)
+                && !(root.single && SharedPaths::configured().contains(&root.path));
+            let mut publisher = index::Publisher::begin(&self.db, &root, force, started)?;
+            let found = if self.cancel.load(Ordering::Acquire) {
                 event.outcome = ScanOutcome::Canceled;
-                Batch {
-                    event,
-                    ..Default::default()
-                }
-            } else if checked_directory(&root.path).as_ref() != Ok(&root.id)
-                || (root.single && SharedPaths::configured().contains(&root.path))
-            {
+                event
+            } else if !available {
                 event.outcome = ScanOutcome::Unavailable;
                 event.message = "Root missing, linked, shared or replaced".into();
-                Batch {
-                    event,
-                    ..Default::default()
-                }
+                event
             } else {
-                discovery::scan(
-                    &root,
-                    std::slice::from_ref(&self.home),
-                    &self.cancel,
-                    progress,
-                )
+                self.discover(&root, &mut publisher, progress)?
             };
-            let done = index::publish(&self.db, &root, batch, force, &self.cancel, progress)?;
+            let done = publisher.finish(found, &self.cancel)?;
+            if done.outcome == ScanOutcome::Complete {
+                index::set_rules(&self.db, &root.id, RULES)?;
+            }
             progress(done.clone());
             events.push(done);
         }
@@ -372,4 +393,262 @@ impl Catalog {
     }
 }
 
+impl Catalog {
+    /// Recheck one project and anything below it, without walking its whole
+    /// root. Previous membership is never pruned here; the next full pass
+    /// of the root reconciles removals.
+    pub fn refresh_project(&self, id: &str, progress: &Progress<'_>) -> Res<ScanEvent> {
+        let _guard = self.writer()?;
+        let summary = self.detail(id)?.project;
+        let roots = self.visible_roots()?;
+        let root = roots
+            .iter()
+            .filter(|r| {
+                summary.roots.contains(&r.id) && summary.candidate.path.starts_with(&r.path)
+            })
+            .max_by_key(|r| r.path.as_os_str().len())
+            .ok_or("Project root unavailable")?;
+        if checked_directory(&root.path).as_ref() != Ok(&root.id) || root.single {
+            return Err("Project root unavailable".into());
+        }
+        let started = index::now();
+        let scope = Root {
+            path: summary.candidate.path.clone(),
+            ..root.clone()
+        };
+        let found = if summary.candidate.kind == DiscoveryKind::Folder {
+            // Folder markers depend on depth below the root: recheck only
+            // the folder itself and leave its subtree to the next full pass.
+            let mut batch = Batch::default();
+            batch.event.outcome = ScanOutcome::Complete;
+            if checked_directory(&scope.path).as_deref() == Ok(id) {
+                batch.projects.push(summary.candidate.clone());
+            }
+            batch
+        } else {
+            discovery::scan(
+                &scope,
+                std::slice::from_ref(&self.home),
+                &self.cancel,
+                &|_| {},
+            )
+        };
+        let mut publisher = index::Publisher::begin(&self.db, root, false, started)?;
+        publisher.add(&found.projects, &self.cancel)?;
+        let mut event = found.event;
+        event.root = root.id.clone();
+        event.started = started;
+        event.counters.readmes += publisher.counters().readmes;
+        event.counters.bytes += publisher.counters().bytes;
+        progress(event.clone());
+        Ok(event)
+    }
+}
+
+impl Catalog {
+    /// Walk one root and publish projects in small batches while the walk
+    /// continues, so the list fills in during a first scan.
+    fn discover(
+        &self,
+        root: &Root,
+        publisher: &mut index::Publisher,
+        progress: &Progress<'_>,
+    ) -> Res<ScanEvent> {
+        use std::sync::mpsc;
+        let (send, receive) = mpsc::channel::<Vec<Candidate>>();
+        let send = std::sync::Mutex::new(send);
+        let last = std::sync::Mutex::new(ScanEvent::default());
+        std::thread::scope(|threads| {
+            let walk = threads.spawn(|| {
+                let batch = discovery::scan_streaming(
+                    root,
+                    std::slice::from_ref(&self.home),
+                    &self.cancel,
+                    &|e| {
+                        if let Ok(mut last) = last.lock() {
+                            *last = e.clone();
+                        }
+                    },
+                    &|found| {
+                        if let Ok(send) = send.lock() {
+                            let _ = send.send(found.to_vec());
+                        }
+                    },
+                );
+                batch
+            });
+            let tick = std::time::Duration::from_millis(250);
+            let mut pending = Vec::new();
+            let mut flushed = std::time::Instant::now();
+            let report = |publisher: &index::Publisher| {
+                let mut e = last.lock().map(|e| e.clone()).unwrap_or_default();
+                e.root = root.id.clone();
+                e.outcome = ScanOutcome::Scanning;
+                e.counters.projects = publisher.published();
+                progress(e);
+            };
+            loop {
+                match receive.recv_timeout(tick) {
+                    Ok(items) => pending.extend(items),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if walk.is_finished() {
+                    pending.extend(receive.try_iter().flatten());
+                    break;
+                }
+                if !pending.is_empty() && (pending.len() >= 64 || flushed.elapsed() >= tick) {
+                    publisher.add(&std::mem::take(&mut pending), &self.cancel)?;
+                    flushed = std::time::Instant::now();
+                    report(publisher);
+                } else if flushed.elapsed() >= tick {
+                    flushed = std::time::Instant::now();
+                    report(publisher);
+                }
+            }
+            let batch = walk.join().map_err(|_| "Scan worker failed".to_string())?;
+            pending.extend(receive.try_iter().flatten());
+            publisher.add(&pending, &self.cancel)?;
+            publisher.set_walked(batch.walked);
+            Ok(batch.event)
+        })
+    }
+}
+
 mod observations;
+
+/// Version of the discovery and document rules. Raise it when a change
+/// means existing roots must be scanned again: 2 skips generated package
+/// folders (Unity Library, PackageCache, environments) and recognizes
+/// license texts; 3 stops listing dot folders and folders inside folder
+/// projects; 4 stops listing skill folders and any folder below a folder
+/// project, including a selected location that is itself one.
+pub const RULES: i64 = 4;
+
+/// What `Catalog::catch_up` found when the app started.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct CatchUp {
+    /// Roots scanned again because a folder in them changed, a project went
+    /// missing or no complete pass was saved.
+    pub rescanned: Vec<RootId>,
+    /// Projects whose files changed while the app was closed; rechecked.
+    pub changed: Vec<CheckoutId>,
+    /// Projects checked and found unchanged.
+    pub unchanged: u64,
+    /// Roots scanned under older discovery or license rules.
+    pub outdated: Vec<RootId>,
+    pub ms: u64,
+}
+
+impl Catalog {
+    /// At startup, find what changed while the app was closed and update
+    /// only that. A root is scanned again only when one of the folders its
+    /// last complete pass listed changed (a project added, removed or
+    /// renamed) or one of its projects is gone. Every other project is
+    /// compared with its saved stamp from directory listings; changed ones
+    /// are rechecked, the rest keep their saved details, checks and sizes.
+    /// Projects at or below `path` that are gone from disk (moved or deleted
+    /// outside the app) leave the catalog without a scan of their root.
+    /// Returns how many left.
+    pub fn remove_missing_below(&self, path: &Path) -> Res<usize> {
+        let _guard = self.writer()?;
+        let gone: Vec<String> = self
+            .search(Query::default())?
+            .into_iter()
+            .filter(|r| {
+                r.candidate.path.starts_with(path)
+                    && checked_directory(&r.candidate.path).as_ref() != Ok(&r.candidate.id)
+            })
+            .map(|r| r.candidate.id)
+            .collect();
+        if !gone.is_empty() {
+            index::remove_projects(&self.db, &gone)?;
+        }
+        if let Some(parent) = path.parent() {
+            index::touch_walked(
+                &self.db,
+                &parent.to_string_lossy(),
+                discovery::modified_ms(parent),
+            )?;
+        }
+        Ok(gone.len())
+    }
+
+    /// Startup: bring the catalog up to date with what changed while the
+    /// app was closed. Roots last scanned under older discovery or license
+    /// rules are scanned again once, which also drops entries those rules
+    /// no longer list (such as packages inside Unity's PackageCache).
+    pub fn catch_up(&self, progress: &Progress<'_>) -> Res<CatchUp> {
+        let clock = std::time::Instant::now();
+        locations::refresh();
+        let roots = self.visible_roots()?;
+        let states = index::states(&self.db, &roots)?;
+        let rows = self.search(Query::default())?;
+        let mut report = CatchUp::default();
+        for root in &roots {
+            let last = states.iter().find(|s| s.root.id == root.id);
+            let complete = last.is_some_and(|s| s.last.outcome == ScanOutcome::Complete);
+            let gone = rows.iter().any(|r| {
+                r.roots.contains(&root.id)
+                    && checked_directory(&r.candidate.path).as_ref() != Ok(&r.candidate.id)
+            });
+            let moved = if root.single {
+                false
+            } else {
+                match index::walked(&self.db, &root.id)? {
+                    None => true,
+                    Some(list) => list
+                        .iter()
+                        .any(|(p, ms)| discovery::modified_ms(Path::new(p)) != *ms),
+                }
+            };
+            let outdated = index::rules(&self.db, &root.id)? < RULES;
+            if outdated {
+                report.outdated.push(root.id.clone());
+            }
+            if outdated
+                || !complete
+                || gone
+                || moved
+                || checked_directory(&root.path).as_ref() != Ok(&root.id)
+            {
+                report.rescanned.push(root.id.clone());
+            }
+        }
+        for id in &report.rescanned {
+            self.scan(Some(id.clone()), false, progress)?;
+        }
+        // Projects in roots that were not scanned again: compare stamps in
+        // parallel, from directory listings only.
+        let rows = self.search(Query::default())?;
+        let todo: Vec<_> = rows
+            .into_iter()
+            .filter(|r| !r.stale && !r.roots.iter().any(|id| report.rescanned.contains(id)))
+            .collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let changed = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(row) = todo.get(i) else { break };
+                    if self.changed_since_saved(&row.candidate) {
+                        if let Ok(mut c) = changed.lock() {
+                            c.push(row.candidate.id.clone());
+                        }
+                    }
+                });
+            }
+        });
+        report.changed = changed.into_inner().unwrap_or_default();
+        report.unchanged = (todo.len() - report.changed.len()) as u64;
+        for id in &report.changed {
+            // README, license and Git details; ignore a project that
+            // vanished meanwhile, the next pass of its root reconciles it.
+            let _ = self.refresh_project(id, &|_| {});
+        }
+        self.changed(report.changed.iter().cloned());
+        report.ms = clock.elapsed().as_millis() as u64;
+        Ok(report)
+    }
+}

@@ -55,6 +55,47 @@ pub fn tracked(dir: &Path) -> Res<BTreeSet<String>> {
 }
 
 pub fn rules(dir: &Path, paths: &[&str]) -> Res<BTreeMap<String, Rule>> {
+    // Git never re-includes anything inside an ignored folder, and
+    // check-ignore reports the folder's own rule for everything below it.
+    // So ask level by level and let descendants of an ignored folder take
+    // its rule without a question: a node_modules or target with thousands
+    // of files costs one lookup instead of thousands.
+    let mut rules: BTreeMap<String, Rule> = BTreeMap::new();
+    let mut levels: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+    for p in paths {
+        levels.entry(p.matches('/').count()).or_default().push(p);
+    }
+    for level in levels.into_values() {
+        let mut ask = Vec::new();
+        for path in level {
+            let inherited = path
+                .match_indices('/')
+                .map(|(i, _)| &path[..i])
+                .find_map(|ancestor| rules.get(ancestor))
+                .filter(|r| !r.pattern.starts_with('!'))
+                .cloned();
+            match inherited {
+                Some(rule) => {
+                    rules.insert(path.to_string(), rule);
+                }
+                None => ask.push(path),
+            }
+        }
+        for (path, rule) in ask_rules(dir, &ask)? {
+            rules.insert(path, rule);
+        }
+    }
+    let bytes: usize = rules
+        .values()
+        .map(|r| r.pattern.len() + r.source.len())
+        .sum();
+    if bytes > 256 * 1024 * 1024 {
+        return Err("Ignore evidence exceeds inspection limit".into());
+    }
+    Ok(rules)
+}
+
+fn ask_rules(dir: &Path, paths: &[&str]) -> Res<BTreeMap<String, Rule>> {
     let mut rules = BTreeMap::new();
     let mut bytes = 0;
     for chunk in paths.chunks(1024) {

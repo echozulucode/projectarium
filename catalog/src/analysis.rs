@@ -1,0 +1,309 @@
+//! Background analysis: per-project observations and build output sizes,
+//! saved with a cheap stamp so a later pass reuses them.
+//!
+//! A saved result is reused while all of these hold:
+//! - the stamp is unchanged: the checkout's identity, its top-level entries
+//!   and the Git files that move on commit, checkout, fetch or staging;
+//! - the file watcher has not reported a change inside the project since;
+//! - for an observation whose activity falls inside the age window, it is
+//!   younger than a day, since the rating moves with the calendar.
+//!
+//! The stamp includes a listing-only summary of the project's own files
+//! (count, size, newest time; build output, environments and `.git` left
+//! out), so an edit anywhere in the sources is seen without opening a file.
+//!
+//! Results are hints for review. Every action still revalidates.
+use super::*;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Mutex,
+    time::{Instant, UNIX_EPOCH},
+};
+
+/// Seconds a saved observation with activity inside its window may be
+/// reused without a change. Sizes and older observations do not age.
+const OBSERVATION_AGE: i64 = 24 * 60 * 60;
+
+#[derive(Default)]
+pub(super) struct Session {
+    /// Projects the watcher saw change since their last measurement.
+    dirty: Mutex<HashSet<String>>,
+    metrics: Mutex<BTreeMap<String, KindMetrics>>,
+    /// While the watcher runs, a project's stamp is computed once and kept
+    /// until the watcher reports a change in it (or 15 minutes pass), so
+    /// startup, checks and sizes do not each list the whole project again.
+    stamps: Mutex<std::collections::HashMap<String, (Instant, String)>>,
+    pub(super) watching: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct KindMetrics {
+    /// Answered from a saved result.
+    pub reused: u64,
+    /// Measured in this session, and their summed and slowest time (ms).
+    pub measured: u64,
+    pub measured_ms: u64,
+    pub slowest_ms: u64,
+    pub failed: u64,
+    /// Why saved results were not reused.
+    pub changed: u64,
+    pub expired: u64,
+    pub reported: u64,
+    pub forced: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AnalysisMetrics {
+    pub kinds: BTreeMap<String, KindMetrics>,
+    /// Saved results by kind: count and summed measuring time (ms).
+    pub saved: Vec<(String, u64, u64)>,
+    pub git_calls: u64,
+    pub git_ms: u64,
+}
+
+fn mark(meta: Option<fs::Metadata>, out: &mut String) {
+    use std::fmt::Write as _;
+    match meta {
+        Some(m) => {
+            let time = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis());
+            let _ = write!(out, "{}:{}:{time};", u8::from(m.is_dir()), m.len());
+        }
+        None => out.push_str("-;"),
+    }
+}
+
+/// Metadata only: no file contents are read.
+fn stamp(c: &Candidate) -> Res<String> {
+    if identity(&c.path)? != c.id {
+        return Err("Checkout identity changed. Refresh the catalog.".into());
+    }
+    let mut out = String::new();
+    let meta = |p: &Path| fs::symlink_metadata(p).ok();
+    mark(meta(&c.path), &mut out);
+    let mut entries = fs::read_dir(&c.path)
+        .map_err(err)?
+        .take(4096)
+        .filter_map(|e| e.ok())
+        // Git's own folder is covered by the files below; its timestamp
+        // moves whenever Git briefly creates a lock or temporary file.
+        .filter(|e| !e.file_name().eq_ignore_ascii_case(".git"))
+        .map(|e| (e.file_name(), fs::symlink_metadata(e.path()).ok()))
+        .collect::<Vec<_>>();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, m) in entries {
+        out.push_str(&name.to_string_lossy());
+        // File sizes at the top level, directory timestamps: enough to see
+        // a build folder appear, disappear or be rewritten.
+        let output = m.as_ref().is_some_and(|m| m.is_dir())
+            && ["target", "node_modules"]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n));
+        mark(m, &mut out);
+        if output {
+            // One level inside a build folder (target/debug, a package):
+            // a build moves these, so its size is measured again.
+            let mut inner = fs::read_dir(c.path.join(&name))
+                .map_err(err)?
+                .take(4096)
+                .filter_map(|e| e.ok())
+                .map(|e| (e.file_name(), fs::symlink_metadata(e.path()).ok()))
+                .collect::<Vec<_>>();
+            inner.sort_by(|a, b| a.0.cmp(&b.0));
+            for (n, m) in inner {
+                out.push_str(&n.to_string_lossy());
+                mark(m, &mut out);
+            }
+        }
+    }
+    let git = c.path.join(".git");
+    for part in [
+        "HEAD",
+        "index",
+        "packed-refs",
+        "config",
+        "FETCH_HEAD",
+        "logs/HEAD",
+        "refs/heads",
+        "refs/remotes",
+        "refs/stash",
+    ] {
+        mark(meta(&git.join(part)), &mut out);
+    }
+    out.push_str(&preview::source_summary(&c.path, &|| false)?);
+    Ok(out)
+}
+
+fn now() -> i64 {
+    index::now()
+}
+
+impl Catalog {
+    /// Reuse a saved result for `kind`, or measure and save a new one.
+    pub(super) fn analyzed<T: Serialize + serde::de::DeserializeOwned>(
+        &self,
+        c: &Candidate,
+        kind: &str,
+        force: bool,
+        timeless: impl Fn(&T) -> bool,
+        measure: impl FnOnce() -> Res<T>,
+    ) -> Res<T> {
+        let stamp = self.stamp_now(c)?;
+        let reported = self
+            .analysis
+            .dirty
+            .lock()
+            .map(|d| d.contains(&c.id))
+            .unwrap_or(true);
+        let saved = index::cache_get(&self.db, &c.id, kind)?;
+        let reason = match &saved {
+            _ if force => Some("forced"),
+            None => None,
+            Some(s) if s.stamp != stamp => Some("changed"),
+            Some(_) if reported => Some("reported"),
+            Some(s) if s.measured > now() + 60 => Some("expired"),
+            Some(s) => match serde_json::from_str::<T>(&s.value) {
+                Ok(value) if timeless(&value) || now() - s.measured <= OBSERVATION_AGE => {
+                    self.count(kind, |m| m.reused += 1);
+                    return Ok(value);
+                }
+                Ok(_) => Some("expired"),
+                Err(_) => Some("changed"),
+            },
+        };
+        let clock = Instant::now();
+        let measured = now();
+        let result = measure();
+        let ms = clock.elapsed().as_millis() as u64;
+        self.count(kind, |m| {
+            match reason {
+                Some("forced") => m.forced += 1,
+                Some("changed") => m.changed += 1,
+                Some("reported") => m.reported += 1,
+                Some("expired") => m.expired += 1,
+                _ => (),
+            }
+            if result.is_ok() {
+                m.measured += 1;
+                m.measured_ms += ms;
+                m.slowest_ms = m.slowest_ms.max(ms);
+            } else {
+                m.failed += 1;
+            }
+        });
+        let value = result?;
+        // Save only when nothing moved while measuring (a fresh listing).
+        if self.stamp_fresh(c).as_deref() == Ok(stamp.as_str()) {
+            index::cache_put(
+                &self.db,
+                &c.id,
+                kind,
+                &index::Cached {
+                    stamp,
+                    measured,
+                    ms,
+                    value: serde_json::to_string(&value).map_err(err)?,
+                },
+            )?;
+            if let Ok(mut dirty) = self.analysis.dirty.lock() {
+                dirty.remove(&c.id);
+            }
+        }
+        Ok(value)
+    }
+
+    fn count(&self, kind: &str, f: impl FnOnce(&mut KindMetrics)) {
+        let key = if kind.starts_with("observe") {
+            "observe"
+        } else {
+            kind
+        };
+        if let Ok(mut m) = self.analysis.metrics.lock() {
+            f(m.entry(key.into()).or_default());
+        }
+    }
+
+    /// The watcher saw a change inside these projects.
+    pub(super) fn changed(&self, ids: impl IntoIterator<Item = String>) {
+        let ids: Vec<String> = ids.into_iter().collect();
+        if let Ok(mut stamps) = self.analysis.stamps.lock() {
+            for id in &ids {
+                stamps.remove(id);
+            }
+        }
+        if let Ok(mut dirty) = self.analysis.dirty.lock() {
+            dirty.extend(ids);
+        }
+    }
+
+    /// Forget saved analysis for one project, or for every project of a root,
+    /// so the next pass measures again.
+    pub fn reindex(&self, project: Option<&str>, root: Option<&str>) -> Res<()> {
+        let ids: Vec<String> = project.map(String::from).into_iter().collect();
+        index::cache_forget(&self.db, &ids, root)
+    }
+
+    pub fn analysis_metrics(&self) -> Res<AnalysisMetrics> {
+        Ok(AnalysisMetrics {
+            kinds: self
+                .analysis
+                .metrics
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default(),
+            saved: index::cache_summary(&self.db)?,
+            git_calls: discovery::git_invocations(),
+            git_ms: discovery::git_micros() / 1000,
+        })
+    }
+}
+
+impl Catalog {
+    fn stamp_now(&self, c: &Candidate) -> Res<String> {
+        use std::sync::atomic::Ordering;
+        if self.analysis.watching.load(Ordering::Relaxed) {
+            if let Ok(stamps) = self.analysis.stamps.lock() {
+                if let Some((at, s)) = stamps.get(&c.id) {
+                    if at.elapsed() < std::time::Duration::from_secs(900) {
+                        return Ok(s.clone());
+                    }
+                }
+            }
+        }
+        self.stamp_fresh(c)
+    }
+    /// The watcher now reports changes, so stamps can be kept.
+    pub(super) fn analysis_watching(&self) {
+        self.analysis
+            .watching
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn stamp_fresh(&self, c: &Candidate) -> Res<String> {
+        let s = stamp(c)?;
+        if let Ok(mut stamps) = self.analysis.stamps.lock() {
+            stamps.insert(c.id.clone(), (Instant::now(), s.clone()));
+        }
+        Ok(s)
+    }
+
+    /// Whether this project changed since its results were saved, without
+    /// measuring anything: used at startup to find projects that changed
+    /// while the app was closed. A project with nothing saved yet is left to
+    /// the background pass, which measures it anyway.
+    pub(super) fn changed_since_saved(&self, c: &Candidate) -> bool {
+        let Ok(saved) = index::cache_stamps(&self.db, &c.id) else {
+            return false;
+        };
+        if saved.is_empty() {
+            return false;
+        }
+        match self.stamp_now(c) {
+            Ok(now) => !saved.contains(&now),
+            Err(_) => true,
+        }
+    }
+}

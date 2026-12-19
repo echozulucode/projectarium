@@ -29,6 +29,11 @@ const env = {
   ...process.env,
   PROJECTARIUM_HOME: join(dir, "state"),
   WEBVIEW2_USER_DATA_FOLDER: join(dir, "view"),
+  // The --retry-root walk checks that a background rescan reaches an open
+  // review; the app normally waits minutes between watcher rescans.
+  ...(process.argv.includes("--retry-root")
+    ? { PROJECTARIUM_RESCAN_GAP_MS: "0" }
+    : {}),
 };
 // Keep fixture setup independent from any ambient repository or hooks.
 const gitEnv = Object.fromEntries(
@@ -582,11 +587,34 @@ async function folderMenuWalk(command, evaluate, until, native) {
   assert(!(await evaluate("!!" + item("clean-folder"))));
   await key("Escape", 27);
   await until("!" + menu);
+  // Right-click a project other than the selected one: the review and the
+  // details pane both name the project that was right-clicked.
+  const selectedBefore = await evaluate(
+    "document.querySelector('article[data-folder-id]')?.dataset.folderId",
+  );
+  await evaluate(el("all-projects") + ".click()");
+  await until("document.querySelectorAll('.card[data-checkout]').length>1");
+  const other =
+    "[...document.querySelectorAll('.card[data-checkout]')].find(c=>c.dataset.checkout!==document.querySelector('article[data-folder-id]')?.dataset.folderId)";
+  const otherName = await evaluate(
+    other + "?.querySelector('strong')?.innerText",
+  );
+  assert(
+    otherName,
+    await evaluate(
+      "JSON.stringify([...document.querySelectorAll('.card[data-checkout]')].map(c=>[c.dataset.checkout,c.innerText.slice(0,40)]).concat([[document.querySelector('article[data-folder-id]')?.dataset.folderId]]))",
+    ),
+  );
   for (const [test, scope] of [
     ["clean-folder", "artifacts"],
     ["deep-clean-folder", "squeaky"],
   ]) {
-    await rightClick(project);
+    const target = test === "clean-folder" ? other : project;
+    const wanted = await evaluate(
+      target + ".querySelector('strong').innerText",
+    );
+    const wantedId = await evaluate(target + ".dataset.checkout");
+    await rightClick(target);
     await until(item(test) + "?.matches(':enabled')");
     await evaluate(item(test) + ".click()");
     await until(
@@ -599,9 +627,27 @@ async function folderMenuWalk(command, evaluate, until, native) {
         "' && !" +
         el("cleanup-receipt"),
     );
+    const shown = await evaluate(
+      "[document.querySelector('dialog[open] h2')?.innerText, document.querySelector('article[data-folder-id] h1')?.innerText]",
+    );
+    assert.equal(
+      await evaluate(
+        "document.querySelector('article[data-folder-id]').dataset.folderId",
+      ),
+      wantedId,
+    );
+    assert(shown[0]?.includes(wanted), JSON.stringify([wanted, shown]));
+    assert.equal(shown[1], wanted, JSON.stringify([wanted, shown]));
     await evaluate(el("close-report") + ".click()");
     await until("!document.querySelector('dialog[open]')");
   }
+  // Leave the view as the rest of the walk expects it.
+  await evaluate(
+    `document.querySelector('.card[data-checkout="${selectedBefore}"]')?.click()`,
+  );
+  await until(
+    `document.querySelector('article[data-folder-id]')?.dataset.folderId==="${selectedBefore}"`,
+  );
   assert(existsSync(repo));
   console.log(
     "Project and root paths copied to mock, keyboard focus, native Explorer, and Clean and Deep clean from the menu OK",
@@ -1097,31 +1143,31 @@ async function desktop(rows, assessment, reopened = false) {
         await until(el(id) + "?.matches(':not(:disabled)')");
         await evaluate(el(id) + ".click()");
       };
+      const start = performance.now();
       await until(el("coverage") + "?.textContent.includes('4 of 4 checked')");
-      assert(!(await evaluate("!!document.querySelector('.output-size')")));
       await press("older");
       await until("document.querySelectorAll('.age-row').length===3");
-      await press("measure-output");
-      await press("cancel-sizes");
-      await until("!!" + el("measure-output"));
-      assert(!(await evaluate("!!document.querySelector('.output-size')")));
-      const start = performance.now();
-      await press("measure-output");
+      // Sizes arrive by themselves; no button to measure them.
+      assert(!(await evaluate("!!" + el("measure-output"))));
       await until(
-        "document.querySelectorAll('.age-row .output-size').length===3",
+        "document.querySelectorAll('.age-row .output-size').length===2 && !" +
+          el("sizing"),
       );
       console.log(
-        "Three-result size check (ms)",
+        "Sizes shown without a click (ms)",
         Math.round(performance.now() - start),
       );
+      await press("sort-size");
+      await until(el("sort-size") + ".getAttribute('aria-pressed')==='true'");
       const order = await evaluate(
-        "Array.from(document.querySelectorAll('.age-row .card'), c=>[c.querySelector('strong').innerText,c.querySelector('.output-size').innerText])",
+        "Array.from(document.querySelectorAll('.age-row .card'), c=>[c.querySelector('strong').innerText,c.querySelector('.output-size')?.innerText ?? ''])",
       );
       assert.deepEqual(order, [
         ["Big", "Output · 4 MB"],
         ["Small", "Output · 800 KB"],
-        ["Uncertain", "Output · Unknown"],
+        ["Uncertain", ""],
       ]);
+      await press("sort-size");
       assert(
         !(await evaluate("!!document.querySelector('.age-row input:checked')")),
       );
@@ -1164,8 +1210,24 @@ async function desktop(rows, assessment, reopened = false) {
       assert(archive.includes(env.PROJECTARIUM_HOME));
       await press("archive-close");
       await press("all-projects");
+      await until("document.querySelectorAll('.card').length===4");
+      // Indexing progress lives in the left pane: one ring, one percentage.
       await until(
-        "document.querySelectorAll('.card').length===4 && !document.querySelector('.output-size')",
+        "document.querySelector('aside [data-testid=indexing] svg.ring')?.getAttribute('aria-label')==='100% indexed'",
+      );
+      assert.equal(
+        await evaluate(
+          "document.querySelector('[data-testid=indexing-stage]')?.innerText",
+        ),
+        "Up to date",
+      );
+      // Indexing details are read only and list the last pass.
+      await evaluate(el("indexing-details") + "?.setAttribute('open','')");
+      if (process.env.PA_CAPTURE)
+        await captureFixture(command, evaluate, "indexing-ring");
+      assert.match(
+        await evaluate(el("indexing-last") + "?.innerText"),
+        /projects/,
       );
       return;
     }
@@ -1909,10 +1971,9 @@ async function desktop(rows, assessment, reopened = false) {
         "document.querySelector('[data-testid=restore-result] code').textContent",
       );
       assert(restored.startsWith(env.PROJECTARIUM_HOME));
-      assert.equal(
-        readFileSync(join(restored, ".env.local"), "utf8"),
-        "protected",
-      );
+      // Secret files never go into an archive; the source keeps them.
+      assert(!existsSync(join(restored, ".env.local")));
+      assert.equal(readFileSync(join(repo, ".env.local"), "utf8"), "protected");
       assert.deepEqual(
         readFileSync(join(restored, ".git", "index")),
         readFileSync(join(repo, ".git", "index")),
@@ -1954,10 +2015,7 @@ async function desktop(rows, assessment, reopened = false) {
         }
         await ready("cleanup-entry");
         if (mode === "artifacts") {
-          const warning = await evaluate(
-            "document.querySelector('[data-testid=not-cleaned]')?.textContent",
-          );
-          assert.match(warning, /target.*cannot be cleaned as a whole/i);
+          // target is offered whole (2026-12-19), with nothing held back.
           assert(
             !(await evaluate(
               "document.querySelector('[data-testid=cleanup-evidence]').open",
@@ -2012,7 +2070,7 @@ async function desktop(rows, assessment, reopened = false) {
         await button("cleanup-close");
         await until("!document.querySelector('dialog[open]')");
       };
-      await action("artifacts", "target/debug/.cargo-lock");
+      await action("artifacts", "target");
       await new Promise((resolve) => setTimeout(resolve, 1000));
       await until("!document.querySelector('[role=status]')");
       await action("squeaky", "scratch.tmp");
@@ -2021,10 +2079,8 @@ async function desktop(rows, assessment, reopened = false) {
         readFileSync(join(repo, "reference", "scratch.tmp"), "utf8"),
         "unique",
       );
-      assert.equal(
-        readFileSync(join(repo, "target/personal.txt"), "utf8"),
-        "keep",
-      );
+      // Whatever was inside target went with it.
+      assert(!existsSync(join(repo, "target")));
       console.log(
         "PA-3.1 and PA-3.2 native recommended output, manual scratch selection, deliberate confirmation and receipt OK",
       );
@@ -2056,13 +2112,17 @@ async function desktop(rows, assessment, reopened = false) {
     );
     await filter("input[type=search]", "nebula");
     await until(
-      "document.querySelectorAll('.card').length===1 && document.querySelector('article h1')?.innerText==='Notebook'",
+      "document.querySelectorAll('.card').length===1 && document.querySelector('article h1')?.innerText==='Notes'",
     );
     assert.equal(
       await evaluate(
         "document.querySelectorAll('article img,article script,article a').length",
       ),
       0,
+    );
+    // README tables render as tables; their links stay inert text.
+    await until(
+      "document.querySelector('article .md-table td strong')?.innerText==='ready'",
     );
     await click("Reset");
     await filter("select", "MIT");
@@ -2078,13 +2138,13 @@ async function desktop(rows, assessment, reopened = false) {
     );
     await evaluate("document.querySelector('[data-testid=older]').click()");
     await until(
-      "document.querySelectorAll('.card').length===1 && document.querySelector('article h1')?.innerText==='Notebook'",
+      "document.querySelectorAll('.card').length===1 && document.querySelector('article h1')?.innerText==='Notes'",
     );
     await evaluate("document.querySelector('[data-testid=older]').click()");
     await until("document.querySelectorAll('.card').length===3");
     await filter("[data-testid=activity-filter]", "quiet");
     await until(
-      "document.querySelectorAll('.card').length===1 && document.querySelector('article h1')?.innerText==='Notebook'",
+      "document.querySelectorAll('.card').length===1 && document.querySelector('article h1')?.innerText==='Notes'",
     );
     await filter("[data-testid=activity-filter]", "changes");
     await until(
@@ -2232,7 +2292,8 @@ async function desktop(rows, assessment, reopened = false) {
       await until("document.querySelectorAll('.card').length===0");
       assert(run("roots").some((r) => r.root.path === hidden));
       const picked = run("roots").find((r) => r.root.path === hidden).root;
-      assert(!picked.folders && !picked.nested);
+      // Standalone folders and nested repositories are on for a new root.
+      assert(picked.folders && picked.nested);
       await button("root-options");
       await until("!!document.querySelector('[data-testid=root-save]')");
       await evaluate(
@@ -2240,9 +2301,9 @@ async function desktop(rows, assessment, reopened = false) {
       );
       await button("root-save");
       await until(
-        "document.querySelector('.location')?.innerText.includes('Folder projects included') && !document.querySelector('[role=status]')",
+        "document.querySelector('.location')?.innerText.includes('Git only') && !document.querySelector('[role=status]')",
       );
-      assert(run("roots").find((r) => r.root.id === picked.id).root.folders);
+      assert(!run("roots").find((r) => r.root.id === picked.id).root.folders);
       await click("Forget root");
       await until("!!document.querySelector('dialog[open]')");
       await evaluate("document.querySelector('dialog[open] .primary').click()");
@@ -2902,7 +2963,7 @@ try {
     }
     doc(
       notes,
-      "# Notebook\nLunar nebula\n<script>throw 1</script>\n![image](https://invalid.invalid/image)",
+      "# Notebook\nLunar nebula\n<script>throw 1</script>\n![image](https://invalid.invalid/image)\n\n| Board | Status |\n|:--|--:|\n| [Lunar](https://invalid.invalid) | **ready** |\n",
     );
     utimesSync(join(notes, "README.md"), 946684800, 946684800);
     doc(join(b, "vendor", "noise"), "unwanted");

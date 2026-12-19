@@ -233,6 +233,8 @@ aside {
   width: clamp(210px, 20vw, 264px);
   border-right: 1px solid var(--border);
   padding: 12px;
+  /* A scrollbar appearing must not narrow the content and reflow it. */
+  scrollbar-gutter: stable;
 }
 aside button {
   width: 100%;
@@ -278,6 +280,15 @@ aside select {
   display: block;
   margin-top: 5px;
   color: var(--fg);
+}
+aside label.check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+aside label.check input {
+  width: auto;
+  margin: 0;
 }
 main,
 .results,
@@ -1357,5 +1368,191 @@ dialog.report.cleanup:has([data-testid="cleanup-success"][open]) {
   background: transparent;
   border: none;
   padding: 2px;
+  color: var(--muted);
+}
+
+/* Indexing details in the location bar */
+.indexing-details {
+  margin-top: 4px;
+  font-size: 12px;
+}
+.indexing-details summary {
+  cursor: pointer;
+  color: var(--muted, #666);
+}
+.indexing-details dl {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 2px;
+  margin: 6px 0 0;
+}
+.indexing-details dl > div {
+  display: contents;
+}
+.indexing-details dt {
+  font-weight: 600;
+}
+.indexing-details dd {
+  margin: 0 0 4px;
+  color: var(--muted);
+}
+.sizing {
+  font-size: 12px;
+  color: var(--muted, #666);
+  align-self: center;
+}
+
+/* README preview */
+.preview h3 {
+  font-size: 14px;
+}
+.preview h4 {
+  font-size: 13px;
+}
+.preview p {
+  margin: 6px 0;
+}
+.preview ul,
+.preview ol {
+  margin: 6px 0;
+  padding-left: 22px;
+}
+.preview blockquote {
+  margin: 6px 0;
+  padding-left: 10px;
+  border-left: 3px solid var(--line);
+  color: var(--muted);
+}
+.preview hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+.preview code {
+  font-size: 12px;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--surface);
+}
+.preview pre {
+  overflow-x: auto;
+}
+.md-table {
+  overflow-x: auto;
+  margin: 8px 0;
+}
+.md-table table {
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.md-table th,
+.md-table td {
+  border: 1px solid var(--border);
+  padding: 3px 8px;
+  vertical-align: top;
+}
+.md-table th {
+  background: var(--surface);
+}
+.md-link {
+  text-decoration: underline dotted;
+}
+.md-image,
+.md-html {
+  color: var(--muted);
+}
+
+/* Indexing ring in the left pane */
+.indexing {
+  margin: 10px 0 4px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.indexing-head {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.indexing-head > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.indexing-head small {
+  color: var(--muted);
+  font-size: 12px;
+  /* One line each, numbers of equal width: changing counts and names
+     never change the panel's height. */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.indexing-head small:empty::before {
+  content: "\00a0";
+}
+.indexing-head .library-progress {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.ring {
+  width: 56px;
+  height: 56px;
+  flex: none;
+}
+.ring circle {
+  fill: none;
+  stroke-width: 5;
+}
+.ring .track {
+  stroke: var(--line);
+}
+.ring .fill {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.4s ease;
+}
+.ring.warn .fill {
+  stroke: #e0b45a;
+}
+.ring text {
+  fill: var(--fg);
+  font-size: 15px;
+  font-weight: 600;
+}
+.ring .unit {
+  font-size: 9px;
+  fill: var(--muted);
+}
+.indexing-problems {
+  margin-top: 6px;
+  font-size: 12px;
+}
+.indexing-problems summary {
+  cursor: pointer;
+  color: #e0b45a;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.indexing-problems summary svg {
+  width: 14px;
+  height: 14px;
+}
+.indexing-problems ul {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  max-height: 180px;
+  overflow: auto;
+  color: var(--muted);
+}
+.indexing-problems li {
+  overflow-wrap: anywhere;
+}
+.readme-title {
+  margin: -4px 0 6px;
   color: var(--muted);
 }

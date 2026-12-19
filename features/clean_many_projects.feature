@@ -68,3 +68,8 @@ Feature: Clean many projects at once
     When every selected item is deleted
     Then the review closes
     And a notice says how much space was reclaimed
+
+  Scenario: Clean from the right-click menu names the right project
+    Given one project is selected
+    When I choose Clean from another project's right-click menu
+    Then the review and the details both show the project I right-clicked

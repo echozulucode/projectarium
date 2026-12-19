@@ -68,6 +68,7 @@ fn batch(items: &[Candidate]) -> Batch {
             outcome: ScanOutcome::Complete,
             ..Default::default()
         },
+        ..Default::default()
     }
 }
 
@@ -146,6 +147,8 @@ fn readers_cancel_and_failed_scans_keep_previous_generation() {
     let lib = Library::new();
     let a = lib.project("cached", "oldcontent");
     lib.refresh(&[a], false);
+    // Freshness is recorded in whole seconds.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     let cancel = AtomicBool::new(false);
     let result = publish(
         &lib.db,
@@ -162,10 +165,12 @@ fn readers_cancel_and_failed_scans_keep_previous_generation() {
     assert_eq!(result.outcome, ScanOutcome::Canceled);
     assert!(lib.find("brandnew").is_empty());
     assert!(lib.find("oldcontent")[0].stale);
-    for outcome in [
-        ScanOutcome::Unavailable,
-        ScanOutcome::Partial,
-        ScanOutcome::Scanning,
+    // Anything that ends without confirming the project leaves it stale; a
+    // pass in progress keeps whatever state came before it.
+    for (outcome, stale) in [
+        (ScanOutcome::Unavailable, true),
+        (ScanOutcome::Partial, true),
+        (ScanOutcome::Scanning, true),
     ] {
         mark(
             &lib.db,
@@ -182,8 +187,20 @@ fn readers_cancel_and_failed_scans_keep_previous_generation() {
             .unwrap();
         assert_eq!(state.generation, 1);
         assert_ne!(state.last.outcome, ScanOutcome::Scanning);
-        assert!(lib.find("oldcontent")[0].stale);
+        assert_eq!(lib.find("oldcontent")[0].stale, stale, "{outcome:?}");
     }
+    let a = lib.find("oldcontent")[0].candidate.clone();
+    lib.refresh(&[a], false);
+    mark(
+        &lib.db,
+        &ScanEvent {
+            root: lib.root.id.clone(),
+            outcome: ScanOutcome::Scanning,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!lib.find("oldcontent")[0].stale);
 }
 
 #[test]
@@ -262,14 +279,41 @@ fn partial_pass_adds_valid_siblings_without_pruning_or_advancing() {
         assert_eq!(done.outcome, ScanOutcome::Partial);
         states(&lib.db, std::slice::from_ref(&lib.root)).unwrap()[0].generation
     };
+    // A partial pass confirms what it checked, without advancing.
     assert_eq!(scan(std::slice::from_ref(&a), ScanOutcome::Partial), 0);
-    assert!(lib.find("first")[0].stale);
+    assert!(!lib.find("first")[0].stale);
     lib.refresh(&[a], false);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     assert_eq!(scan(&[changed, b.clone()], ScanOutcome::Complete), 1);
     assert_eq!(lib.find("").len(), 2);
-    assert!(lib.find("").iter().all(|p| p.stale));
+    // Not seen by the latest pass, so not pruned but stale.
+    assert!(lib.find("first")[0].stale);
+    assert!(!lib.find("second")[0].stale);
     assert!(lib.find("mismatch").is_empty());
     lib.refresh(&[b], false);
     assert!(lib.find("first").is_empty());
     assert!(!lib.find("second")[0].stale);
+}
+
+#[test]
+fn common_license_texts_are_recognized_without_spdx_lines() {
+    let lib = Library::new();
+    let a = lib.project("tool", "tool");
+    let items = vec![a.clone()];
+    let status = || {
+        lib.refresh(&items, false);
+        lib.find("")[0].license.clone()
+    };
+    let mit = "MIT License\r\n\r\nCopyright (c) 2020 Fixture\r\n\r\nPermission is hereby granted, free of charge, to any person obtaining a copy\r\nof this software and associated documentation files (the \"Software\"), to deal\r\nin the Software without restriction.\r\n\r\nThe above copyright notice and this permission notice shall be included in all\r\ncopies or substantial portions of the Software.\r\n";
+    let apache = "\n                                 Apache License\n                           Version 2.0, January 2004\n                        http://www.apache.org/licenses/\n\n   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION\n";
+    fs::write(a.path.join("LICENSE"), mit).unwrap();
+    assert_eq!(status(), "MIT");
+    fs::write(a.path.join("LICENSE"), apache).unwrap();
+    assert_eq!(status(), "Apache-2.0");
+    fs::remove_file(a.path.join("LICENSE")).unwrap();
+    fs::write(a.path.join("LICENSE-MIT"), mit).unwrap();
+    fs::write(a.path.join("LICENSE-APACHE"), apache).unwrap();
+    assert_eq!(status(), "Apache-2.0 OR MIT");
+    fs::write(a.path.join("LICENSE-APACHE"), "our own terms").unwrap();
+    assert_eq!(status(), "conflicting");
 }

@@ -88,11 +88,32 @@ impl Catalog {
         discovery::revalidate(c)
     }
     pub fn output_bytes(&self, id: &str, canceled: impl Fn() -> bool) -> Res<u64> {
+        self.output_bytes_with(id, false, canceled)
+    }
+    /// Apparent size of recognized build folders, reused while the project
+    /// is unchanged (see `analysis`).
+    pub fn output_bytes_with(
+        &self,
+        id: &str,
+        force: bool,
+        canceled: impl Fn() -> bool,
+    ) -> Res<u64> {
         let c = self.detail(id)?.project.candidate;
-        self.live(&c)?;
-        let bytes = preview::output_bytes(&c, &canceled)?;
-        self.live(&c)?;
-        Ok(bytes)
+        if self.folder(&c.id)? != c.path {
+            return Err("Catalog path changed. Refresh first.".into());
+        }
+        self.analyzed(
+            &c,
+            "output",
+            force,
+            |_| true,
+            || {
+                self.live(&c)?;
+                let bytes = preview::output_bytes(&c, &canceled)?;
+                self.live(&c)?;
+                Ok(bytes)
+            },
+        )
     }
 
     pub fn assess(&self, id: &str, months: u32) -> Res<Activity> {

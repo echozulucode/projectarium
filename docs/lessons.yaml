@@ -74,3 +74,23 @@ lessons:
   - Report logical bytes deleted and estimated NTFS allocation released separately from the change in free space. A concurrent writer can reverse the sign of the drive reading during a successful cleanup.
   - The cleanup ledger pins catalog ancestors. To exercise a late external hard link in a disposable fixture, create it outside the output tree in the project, away from the locked catalog parent.
   - Pin approved names and compare content before permanent disposition. For Cargo aliases, verify the remaining link count at each unlink and count file allocation only once.
+  - A partial pass must still confirm what it saw. Root-wide staleness turned one unreadable folder into an empty activity view on a large root.
+  - On Windows a directory entry's modified time from the parent listing can lag the folder's own metadata. Stamp from the entry's own metadata, and leave .git's folder time out because Git creates short-lived lock files.
+  - Git process start-up dominates discovery on Windows. Parallel workers cut a 220-repository scan from 40 s to 11 s with the same number of Git processes.
+  - Recognize disposable environments by their marker and treat them as one unit. Per-file verification inside a virtual environment was slow and failed on any file pip did not write.
+  - On Windows a directory listing already carries each file's size and times. Opening every file for metadata or link counts made size checks the slow part; listings alone are enough for estimates.
+  - Give every SQLite connection a busy timeout. Only the writers had one, so readers during a scan showed "database is locked".
+  - Startup change detection works from folder modification times: a folder's time moves when an entry is added, removed or renamed, so saved listing times find new and removed projects without a walk.
+  - A busy timeout does not cover a deferred SQLite transaction that reads and then writes; begin write transactions immediate.
+  - Do not tie a cancelable background queue to a value that changes often (the project list); a slow item near the end restarts forever.
+  - A partial pass that never prunes lets one bad folder keep every stale entry alive. Count unreachable folders and complete the pass.
+  - When a rule change needs every root rescanned once, tell the owner the first start will look like a full pass, or users read it as a regression.
+  - Measure the app's own startup in the UI, not only the engine call: the UI's background passes can redo work the engine already skipped.
+  - A file inside an ignored folder always takes the folder's ignore rule. Ask Git once per folder level and inherit below ignored folders instead of asking per file.
+  - Count how often one request lists the same tree. Startup listed every project three times through three callers of the same stamp.
+  - Name projects by folder in every view; README titles repeat across copies and make two views look like different projects.
+  - Time a slow review on the real layout before guessing. One project's slowness came from package-manager links (pnpm) that synthetic npm fixtures never had.
+  - A review that lists every blocked file can fail on size alone. Recognize link-based layouts as one unit with one reason.
+  - Check every fix against the main objective. Setting pnpm node_modules aside made the review fast but removed the largest thing the user wanted to reclaim.
+  - Regenerable folders need folder-level safety (marker, revalidation, links removed as links), not per-file proof. Per-file hashing capped real folders and blocked every link-based package manager.
+

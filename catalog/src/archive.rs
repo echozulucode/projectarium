@@ -33,6 +33,44 @@ pub struct ArchivePlan {
     pub files: Vec<Member>,
     pub optional: Vec<String>,
     pub git: Option<String>,
+    /// Secret files (`.env`, keys, credentials) left out of every archive.
+    /// They stay in the project folder.
+    pub secrets: Vec<String>,
+}
+
+/// Files that hold secrets and never go into an archive: environment files
+/// (but not `.env.example` and similar templates), private keys and
+/// certificates, and credential stores.
+pub fn secret(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let template = ["example", "sample", "template", "dist", "defaults"]
+        .iter()
+        .any(|t| name.ends_with(&format!(".{t}")));
+    (name == ".env" || name.starts_with(".env.") || name.ends_with(".env")) && !template
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ecdsa")
+        || name.starts_with("id_ed25519")
+        || matches!(
+            name.as_str(),
+            ".npmrc"
+                | ".pypirc"
+                | ".netrc"
+                | "_netrc"
+                | ".git-credentials"
+                | "credentials"
+                | "credentials.json"
+                | "secrets.json"
+                | "secrets.yaml"
+                | "secrets.yml"
+                | "service-account.json"
+                | ".dockercfg"
+        )
+        || matches!(
+            name.rsplit_once('.').map(|(_, e)| e),
+            Some(
+                "pem" | "key" | "pfx" | "p12" | "ppk" | "jks" | "keystore" | "kdbx" | "asc" | "gpg"
+            )
+        )
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveReceipt {
@@ -136,7 +174,10 @@ fn publish(_: tempfile::TempDir, _: &Path) -> Res<()> {
 
 fn verify_tree(root: &Path, manifest: &Manifest, tick: &dyn Fn() -> Res<()>) -> Res<()> {
     let (files, git) = source::inspect_tree(root, manifest.git.is_some(), tick, true)?;
-    if files != manifest.files || git != manifest.git {
+    // An omitted secret that Git sees as untracked changes the status
+    // summary; every file, `.git` included, is still compared.
+    let secrets_left_out = manifest.excluded.iter().any(|p| secret(p));
+    if files != manifest.files || (git != manifest.git && !secrets_left_out) {
         return Err("Extracted contents or Git state differ from review".into());
     }
     Ok(())
@@ -217,7 +258,27 @@ impl Catalog {
             let preview = self.preview(vec![id.into()], mode)?;
             if let Some(report) = preview.projects.first() {
                 // The Git status fingerprint must also survive removal of each optional path.
-                let eligible = self.choices(report, mode).unwrap_or_default();
+                let mut eligible = self.choices(report, mode).unwrap_or_default();
+                // Whole dependency and build folders (node_modules, target,
+                // environments): every file below one may be left out.
+                let units: Vec<String> = report
+                    .inspection
+                    .items
+                    .iter()
+                    .filter(|i| i.group == "environment" && i.decision == "review")
+                    .map(|i| format!("{}/", i.path))
+                    .collect();
+                if !units.is_empty() {
+                    eligible.extend(
+                        files
+                            .iter()
+                            .filter(|m| !m.directory)
+                            .map(|m| m.path.clone())
+                            .filter(|p| units.iter().any(|u| p.starts_with(u.as_str()))),
+                    );
+                    eligible.sort();
+                    eligible.dedup();
+                }
                 if !eligible.is_empty() {
                     let others = discovery::plumbing(
                         &c.path,
@@ -253,6 +314,11 @@ impl Catalog {
             .map(|_pin| checked_directory(&self.archive_location()))
             .transpose()?;
         let id = uuid();
+        let secrets = files
+            .iter()
+            .filter(|m| !m.directory && secret(&m.path))
+            .map(|m| m.path.clone())
+            .collect();
         let plan = ArchivePlan {
             destination: self
                 .archive_location()
@@ -261,6 +327,7 @@ impl Catalog {
             id,
             source: c.path,
             files,
+            secrets,
             git,
             optional,
             expires: now()? + 300,
@@ -305,10 +372,19 @@ impl Catalog {
         if now()? >= plan.expires {
             return Err("Archive review expired".into());
         }
-        let skip = excluded.iter().collect::<BTreeSet<_>>();
+        let mut skip = excluded.iter().collect::<BTreeSet<_>>();
         if skip.len() != excluded.len() || excluded.iter().any(|p| !plan.optional.contains(p)) {
             return Err("Unapproved archive exclusion".into());
         }
+        // Secrets never enter the ZIP, whatever was chosen.
+        skip.extend(plan.secrets.iter());
+        let excluded: Vec<String> = excluded
+            .iter()
+            .chain(plan.secrets.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         progress("Rechecking source");
         self.revalidate_archive(&checkout, &plan)?;
         let location = self.archive_location();
@@ -556,6 +632,9 @@ impl Catalog {
             return Err("Archive receipt changed".into());
         }
         let manifest: Manifest = load(&base, "manifest.json")?;
+        if r.excluded.iter().any(|p| secret(p)) {
+            return Err("The archive leaves out secret files such as .env, so removing this checkout would delete them. Move them somewhere safe first.".into());
+        }
         if manifest.version != 1
             || manifest.id != r.id
             || !manifest.excluded.is_empty()

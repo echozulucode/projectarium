@@ -17,11 +17,14 @@ fn cancellation_readers_and_replaced_root() {
     c.scan(None, false, &|_| {}).unwrap();
     let id = c.search(Query::default()).unwrap()[0].candidate.id.clone();
     assert_eq!(c.folder(&id).unwrap(), r.path);
+    // Freshness is recorded in whole seconds.
+    std::thread::sleep(Duration::from_millis(1100));
     let events = c
         .scan(None, false, &|event| {
             if event.outcome == ScanOutcome::Scanning {
+                // The last confirmed snapshot stays usable while a refresh runs.
                 let second = Catalog::at(t.path().join("state")).unwrap();
-                assert!(second.search(Query::default()).unwrap()[0].stale);
+                assert!(!second.search(Query::default()).unwrap()[0].stale);
                 assert!(c.forget(&r.id).is_err());
                 c.cancel();
             }
@@ -66,14 +69,56 @@ fn watch_reconciles_rename_and_metadata() {
     println!("watch edit {:?}", start.elapsed());
     assert_eq!(event.counters.readmes, 1);
     fs::rename(&project, path.join("renamed")).unwrap();
-    rx.recv_timeout(Duration::from_secs(8)).unwrap();
-    let result = c
-        .search(Query {
+    // The old name leaves at once; the new one arrives with the rescan.
+    let found = || {
+        c.search(Query {
             text: "after".into(),
             ..Default::default()
         })
+        .unwrap()
+        .first()
+        .is_some_and(|r| r.candidate.path.ends_with("renamed"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while !found() {
+        rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap();
+    }
+}
+
+#[test]
+fn removing_a_folder_outside_projects_needs_no_scan() {
+    let t = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let path = t.path().join("library");
+    for name in ["keep", "old/game"] {
+        fs::create_dir_all(path.join(name)).unwrap();
+        fs::write(path.join(name).join("README.md"), "x").unwrap();
+    }
+    fs::create_dir_all(path.join("assets/big")).unwrap();
+    let c = Catalog::at(t.path().join("state")).unwrap();
+    c.add(path.clone(), true, true).unwrap();
+    c.scan(None, false, &|_| {}).unwrap();
+    assert_eq!(c.search(Query::default()).unwrap().len(), 2);
+    let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = scans.clone();
+    let _watch = c
+        .watch(Arc::new(move |e| {
+            if e.outcome == ScanOutcome::Scanning {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }))
         .unwrap();
-    assert!(result[0].candidate.path.ends_with("renamed"));
+    std::thread::sleep(Duration::from_millis(700));
+    // Assets moved out of the root, and a project folder deleted.
+    fs::rename(path.join("assets"), t.path().join("moved-assets")).unwrap();
+    fs::remove_dir_all(path.join("old")).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while c.search(Query::default()).unwrap().len() != 1 {
+        assert!(std::time::Instant::now() < deadline, "project not removed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[cfg(windows)]

@@ -150,7 +150,7 @@ fn registered_and_bare() {
     assert_eq!(cards[2].kind, DiscoveryKind::Bare);
 }
 #[test]
-fn uncertain_marker_and_cancel_are_incomplete() {
+fn uncertain_marker_is_left_out_and_cancel_is_incomplete() {
     let tmp = tempfile::tempdir_in(model::fixture_base()).unwrap();
     let root = Root {
         id: "r".into(),
@@ -162,7 +162,9 @@ fn uncertain_marker_and_cancel_are_incomplete() {
     fs::write(tmp.path().join(".git"), "malformed").unwrap();
     fs::write(tmp.path().join("README.md"), "Unsafe").unwrap();
     let batch = scan(&root, &[], &AtomicBool::new(false), &|_| {});
-    assert_eq!(batch.event.outcome, ScanOutcome::Partial);
+    // Left out and counted, not a partial pass.
+    assert_eq!(batch.event.outcome, ScanOutcome::Complete);
+    assert_eq!(batch.event.counters.skipped, 1);
     assert!(batch.projects.is_empty());
     let batch = scan(&root, &[], &AtomicBool::new(true), &|_| {});
     assert_eq!(batch.event.outcome, ScanOutcome::Canceled);
@@ -196,7 +198,7 @@ fn explicit_vendor_descendant_still_suppresses_folder_fallback() {
 }
 
 #[test]
-fn invalid_marker_keeps_valid_sibling_in_partial_batch() {
+fn invalid_marker_is_left_out_and_keeps_valid_sibling() {
     let tmp = tempfile::tempdir_in(model::fixture_base()).unwrap();
     let valid = tmp.path().join("good");
     repo(&valid);
@@ -212,7 +214,9 @@ fn invalid_marker_keeps_valid_sibling_in_partial_batch() {
         single: false,
     };
     let batch = scan(&root, &[], &AtomicBool::new(false), &|_| {});
-    assert_eq!(batch.event.outcome, ScanOutcome::Partial);
+    // Left out and counted, not a partial pass.
+    assert_eq!(batch.event.outcome, ScanOutcome::Complete);
+    assert_eq!(batch.event.counters.skipped, 1);
     assert_eq!(batch.projects.len(), 1);
     assert_eq!(batch.projects[0].path, valid);
 }
@@ -234,7 +238,9 @@ fn linked_marker_never_executes_git() {
         single: false,
     };
     let batch = scan(&root, &[], &AtomicBool::new(false), &|_| {});
-    assert_eq!(batch.event.outcome, ScanOutcome::Partial);
+    // Left out and counted, not a partial pass.
+    assert_eq!(batch.event.outcome, ScanOutcome::Complete);
+    assert_eq!(batch.event.counters.skipped, 1);
     assert_eq!(batch.event.counters.git, 0);
     assert!(batch.projects.is_empty());
 }
@@ -400,4 +406,37 @@ fn single_refuses_generated_and_git_boundaries_even_after_selection() {
     fs::create_dir(&malformed).unwrap();
     fs::write(malformed.join(".git"), "broken").unwrap();
     rejected(&single(&malformed));
+}
+
+#[test]
+fn tool_folders_and_folders_inside_a_folder_project_are_not_projects() {
+    let tmp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let project = tmp.path().join("app");
+    for dir in [
+        "",
+        ".agents/skill",
+        ".devenv/state",
+        "docs-site",
+        "sub/inner",
+    ] {
+        fs::create_dir_all(project.join(dir)).unwrap();
+        fs::write(project.join(dir).join("README.md"), "x").unwrap();
+    }
+    fs::create_dir_all(tmp.path().join(".hidden-tool")).unwrap();
+    fs::write(tmp.path().join(".hidden-tool/README.md"), "x").unwrap();
+    // A skill outside any project is not a project either.
+    fs::create_dir_all(tmp.path().join("skills/lint")).unwrap();
+    fs::write(tmp.path().join("skills/lint/SKILL.md"), "x").unwrap();
+    // A repository inside a folder project is still listed.
+    let repo = project.join("tools/repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    let cards = read(tmp.path(), true, true);
+    let paths: Vec<_> = cards.iter().map(|c| c.path.clone()).collect();
+    assert_eq!(paths, [project.clone(), repo.clone()], "{paths:?}");
+    // When the selected location is itself a folder project, folders with
+    // README files below it are not projects; repositories still are.
+    let cards = read(&project, true, true);
+    let paths: Vec<_> = cards.iter().map(|c| c.path.clone()).collect();
+    assert_eq!(paths, [project, repo], "{paths:?}");
 }

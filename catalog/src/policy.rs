@@ -646,6 +646,16 @@ mod tests {
                 ..self.report()
             }
         }
+        /// Folders offered whole (dependency and build units).
+        fn units(&self, mode: PreviewMode) -> Vec<String> {
+            preview::inspect(&self.c, mode)
+                .unwrap()
+                .items
+                .into_iter()
+                .filter(|i| i.group == "environment" && i.decision == "review")
+                .map(|i| i.path)
+                .collect()
+        }
         fn squeaky(&self) -> Vec<String> {
             eligible(&self.c, &self.full_report(), PreviewMode::Squeaky).unwrap()
         }
@@ -673,18 +683,15 @@ mod tests {
             f.file(path, "");
         }
         f.git(&["add", "-f", "--", "nested/generated.tmp"]);
-        assert_eq!(f.options(), ["target/debug/.cargo-lock"]);
+        // target is offered as one folder (see units below), not file by file.
+        assert!(f.options().is_empty());
+        assert_eq!(f.units(PreviewMode::Artifacts), ["target"]);
         let report = f.full_report();
         assert_eq!(
             eligible(&f.c, &report, PreviewMode::Squeaky).unwrap(),
             // Deep clean (2026-12-19): any name the repository's own rules
             // match. Personal and info/exclude rules still never qualify.
-            [
-                "nested/build.log",
-                "nested/notes.tmp",
-                "scratch.tmp",
-                "target/debug/.cargo-lock"
-            ]
+            ["nested/build.log", "nested/notes.tmp", "scratch.tmp"]
         );
         f.file("nested/.gitignore", "!*.log\n");
         assert!(eligible(&f.c, &report, PreviewMode::Squeaky).is_err());
@@ -726,43 +733,23 @@ mod tests {
         );
     }
     #[test]
-    fn cargo_and_node_require_context_and_recognized_content() {
+    fn cargo_and_node_folders_are_whole_units_only_beside_their_manifest() {
         let f = Fixture::new();
-        let lock = "target/debug/.cargo-lock";
-        let archive = "target/release/deps/libfixture-0123456789abcdef.rlib";
-        let npm = "node_modules/.package-lock.json";
-        f.file(lock, "");
+        f.file("target/debug/.cargo-lock", "");
         f.file(
-            archive,
-            format!("!<arch>\n{:<16}{:<32}{:<10}`\nrust", "lib.rmeta/", "", "4"),
+            "target/handmade.txt",
+            "anything inside goes with the folder",
         );
+        f.file("node_modules/example/code.js", "x");
         f.file(
-            "target/release/deps/libwrong-0123456789abcdef.rlib",
-            b"!<arch>\n",
+            "web/node_modules/orphan/code.js",
+            "no package.json beside it",
         );
-        f.file(
-            npm,
-            r#"{"name":"fixture","lockfileVersion":3,"requires":true,"packages":{}}"#,
-        );
-        f.file("target/handmade.txt", "unique work");
-        f.file(
-            "target/release/deps/libfixture-abcdef0123456789.rlib",
-            "custom",
-        );
-        f.file("node_modules/example/code.js", "custom");
-        let cache = "target/.rustc_info.json";
-        f.file(
-            cache,
-            r#"{"rustc_fingerprint":42,"outputs":{},"successes":{}}"#,
-        );
-        assert_eq!(f.options(), [npm, cache, lock]);
-        f.file(
-            npm,
-            r#"{"name":"fixture","lockfileVersion":3,"requires":true,"packages":{},"local":1}"#,
-        );
-        f.file("Cargo.toml", "unrecognized");
-        assert!(f.options().is_empty());
-        assert!(f.squeaky().is_empty());
+        for mode in [PreviewMode::Artifacts, PreviewMode::Squeaky] {
+            assert_eq!(f.units(mode), ["node_modules", "target"], "{mode:?}");
+        }
+        fs::remove_file(f.c.path.join("Cargo.toml")).unwrap();
+        assert_eq!(f.units(PreviewMode::Artifacts), ["node_modules"]);
     }
     #[test]
     fn shared_context_and_git_metadata_are_refused() {
@@ -792,28 +779,27 @@ mod tests {
         assert!(eligible(&f.c, &report, PreviewMode::Artifacts).is_err());
     }
     #[test]
-    fn python_cache_requires_corresponding_source_and_matching_interpreter() {
+    fn python_environment_is_one_item_and_its_caches_are_not_listed() {
+        // Inside a Python environment nothing is inspected file by file: the
+        // whole environment is reviewed as one folder (owner request,
+        // 2026-12-19), so its caches are never separate options.
         let f = Fixture::new();
         let path = ".venv/Lib/site-packages/pkg/__pycache__/demo.cpython-312.pyc";
-        let source = ".venv/Lib/site-packages/pkg/demo.py";
         f.file(".venv/pyvenv.cfg", "home = Python\nversion = 3.12.1\n");
-        f.file(source, "test");
-        let time = fs::metadata(f.c.path.join(source))
-            .unwrap()
-            .modified()
-            .unwrap()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as u32;
-        let mut header = vec![0xcb, 0x0d, 13, 10, 0, 0, 0, 0];
-        header.extend(time.to_le_bytes());
-        header.extend(4u32.to_le_bytes());
-        header.push(0xe3);
-        f.file(path, &header);
-        assert_eq!(f.options(), [path]);
-        f.file(source, "changed");
-        assert!(f.options().is_empty());
-        fs::rename(f.c.path.join(source), f.c.path.join("moved.py")).unwrap();
-        assert!(f.options().is_empty());
+        f.file(".venv/Lib/site-packages/pkg/demo.py", "test");
+        f.file(path, "cache");
+        let report = f.report();
+        let items: Vec<_> = report
+            .inspection
+            .items
+            .iter()
+            .filter(|i| i.path.starts_with(".venv"))
+            .collect();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(
+            (items[0].path.as_str(), items[0].group.as_str()),
+            (".venv", "environment")
+        );
+        assert!(!f.options().iter().any(|p| p.ends_with(".pyc")));
     }
 }

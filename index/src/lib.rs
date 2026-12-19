@@ -10,13 +10,21 @@ mod metadata;
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+// Every connection waits for a concurrent writer instead of failing at once
+// with "database is locked": scans, background checks, the watcher and the
+// CLI share one catalog file.
+const BUSY: std::time::Duration = std::time::Duration::from_secs(15);
 fn open(path: &Path) -> Res<Connection> {
     let db = Connection::open(path).map_err(err)?;
+    db.busy_timeout(BUSY).map_err(err)?;
     db.execute_batch("PRAGMA foreign_keys=ON;").map_err(err)?;
     Ok(db)
 }
 fn reader(db: &Path) -> Res<Connection> {
-    Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)
+    let c =
+        Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
+    c.busy_timeout(BUSY).map_err(err)?;
+    Ok(c)
 }
 pub fn init(db: &Path) -> Res<()> {
     let mut c = open(db)?;
@@ -31,7 +39,9 @@ pub fn init(db: &Path) -> Res<()> {
         return Err("This catalog needs a newer Projectarium version".into());
     }
     c.execute_batch("PRAGMA journal_mode=WAL;").map_err(err)?;
-    let tx = c.transaction().map_err(err)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
     tx.execute_batch(include_str!("../schema.sql"))
         .map_err(err)?;
     tx.commit().map_err(err)
@@ -74,17 +84,35 @@ pub fn states(db: &Path, roots: &[Root]) -> Res<Vec<RootState>> {
 
 fn record(c: &Connection, event: &ScanEvent) -> Res<()> {
     let complete = event.outcome == ScanOutcome::Complete;
+    let json = serde_json::to_string(event).map_err(err)?;
+    if event.outcome == ScanOutcome::Scanning {
+        // A refresh in progress does not make the last confirmed snapshot
+        // stale. Only a root that was unavailable stays stale meanwhile.
+        c.execute(
+            "INSERT INTO scans VALUES (?1,?2,1,0) ON CONFLICT(root) DO UPDATE SET event=?2,
+            fresh=CASE WHEN json_extract(event,'$.outcome')='unavailable' THEN 0 ELSE fresh END",
+            params![event.root, json],
+        )
+        .map_err(err)?;
+        return Ok(());
+    }
+    // A pass that stopped early still confirms what it checked: projects
+    // checked before it started are stale (see `query`).
+    let fresh = complete
+        || (event.started > 0
+            && matches!(event.outcome, ScanOutcome::Partial | ScanOutcome::Canceled));
     c.execute(
-        "INSERT INTO scans VALUES (?1,?2,?3,?3)
-      ON CONFLICT(root) DO UPDATE SET event=?2,fresh=?3,generation=generation+?3",
-        params![
-            event.root,
-            serde_json::to_string(event).map_err(err)?,
-            complete
-        ],
+        "INSERT INTO scans VALUES (?1,?2,?3,?4)
+      ON CONFLICT(root) DO UPDATE SET event=?2,fresh=?3,generation=generation+?4",
+        params![event.root, json, fresh, complete],
     )
     .map_err(err)?;
     Ok(())
+}
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 pub fn mark(db: &Path, event: &ScanEvent) -> Res<()> {
     record(&open(db)?, event)
@@ -95,7 +123,9 @@ fn prune(c: &Connection) -> Res<()> {
 }
 pub fn forget(db: &Path, id: &str) -> Res<()> {
     let mut c = open(db)?;
-    let tx = c.transaction().map_err(err)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
     tx.execute("DELETE FROM scans WHERE root=?", [id])
         .map_err(err)?;
     prune(&tx)?;
@@ -113,8 +143,13 @@ pub fn publish(
 ) -> Res<ScanEvent> {
     let mut event = batch.event;
     event.root = root.id.clone();
+    if event.started == 0 {
+        event.started = now();
+    }
     let mut c = open(db)?;
-    let tx = c.transaction().map_err(err)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
     if matches!(event.outcome, ScanOutcome::Complete | ScanOutcome::Partial) {
         // Keep previous membership until every candidate has been checked.
         tx.execute("CREATE TEMP TABLE seen(checkout TEXT PRIMARY KEY)", [])
@@ -167,6 +202,136 @@ pub fn publish(
         record(&c, &event)?;
     }
     Ok(event)
+}
+
+/// Publishes projects while discovery is still running, in short
+/// transactions, so a first scan shows results as they are found. Previous
+/// membership is pruned only when the whole pass completes.
+pub struct Publisher {
+    c: Connection,
+    root: Root,
+    force: bool,
+    partial: Option<String>,
+    counters: Counters,
+    started: i64,
+    publish: std::time::Duration,
+    walked: Vec<(std::path::PathBuf, i64)>,
+}
+
+impl Publisher {
+    pub fn begin(db: &Path, root: &Root, force: bool, started: i64) -> Res<Self> {
+        let c = open(db)?;
+        c.busy_timeout(std::time::Duration::from_secs(10))
+            .map_err(err)?;
+        c.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS seen(checkout TEXT PRIMARY KEY); DELETE FROM seen;",
+        )
+        .map_err(err)?;
+        Ok(Self {
+            c,
+            root: root.clone(),
+            force,
+            partial: None,
+            counters: Counters::default(),
+            started,
+            publish: Default::default(),
+            walked: Vec::new(),
+        })
+    }
+    /// Folders the pass listed, saved when it finishes complete.
+    pub fn set_walked(&mut self, walked: Vec<(std::path::PathBuf, i64)>) {
+        self.walked = walked;
+    }
+    pub fn counters(&self) -> &Counters {
+        &self.counters
+    }
+    /// Projects published so far in this pass.
+    pub fn published(&self) -> u64 {
+        self.c
+            .query_row("SELECT count(*) FROM seen", [], |r| r.get::<_, i64>(0))
+            .map_or(0, |n| n as u64)
+    }
+    pub fn add(&mut self, items: &[Candidate], cancel: &AtomicBool) -> Res<()> {
+        let clock = std::time::Instant::now();
+        let tx = self
+            .c
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        for item in items {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if !item.path.starts_with(&self.root.path) || !metadata::safe(item) {
+                self.partial = Some("Project changed or became unavailable during refresh".into());
+                continue;
+            }
+            if !upsert(&tx, item, self.force, &mut self.counters)? {
+                self.partial = Some("README unavailable during refresh".into());
+                continue;
+            }
+            tx.execute("INSERT OR IGNORE INTO seen VALUES (?)", [&item.id])
+                .map_err(err)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO membership VALUES (?,?)",
+                [&self.root.id, &item.id],
+            )
+            .map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        self.publish += clock.elapsed();
+        Ok(())
+    }
+    /// Record the pass. `found` is the discovery result for the whole root.
+    pub fn finish(mut self, found: ScanEvent, cancel: &AtomicBool) -> Res<ScanEvent> {
+        let clock = std::time::Instant::now();
+        let mut event = found;
+        event.root = self.root.id.clone();
+        event.started = self.started;
+        event.counters.bytes += self.counters.bytes;
+        event.counters.readmes += self.counters.readmes;
+        if cancel.load(Ordering::Relaxed) {
+            event.outcome = ScanOutcome::Canceled;
+        }
+        if let (ScanOutcome::Complete, Some(message)) = (event.outcome, self.partial.take()) {
+            event.outcome = ScanOutcome::Partial;
+            event.message = message;
+        }
+        let tx = self
+            .c
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        if event.outcome == ScanOutcome::Complete {
+            tx.execute(
+                "DELETE FROM membership WHERE root=? AND checkout NOT IN seen",
+                [&self.root.id],
+            )
+            .map_err(err)?;
+            prune(&tx)?;
+            walked_table(&tx)?;
+            tx.execute("DELETE FROM walked WHERE root=?", [&self.root.id])
+                .map_err(err)?;
+            let mut insert = tx
+                .prepare_cached("INSERT OR REPLACE INTO walked VALUES(?,?,?)")
+                .map_err(err)?;
+            for (path, ms) in &self.walked {
+                insert
+                    .execute(params![self.root.id, path.to_string_lossy(), ms])
+                    .map_err(err)?;
+            }
+            drop(insert);
+        }
+        if !matches!(
+            event.outcome,
+            ScanOutcome::Complete | ScanOutcome::Partial | ScanOutcome::Canceled
+        ) {
+            // Nothing below an unavailable root is confirmed.
+            event.started = 0;
+        }
+        event.counters.publish_ms = (self.publish + clock.elapsed()).as_millis() as u64;
+        record(&tx, &event)?;
+        tx.commit().map_err(err)?;
+        Ok(event)
+    }
 }
 
 struct Prior {
@@ -330,7 +495,8 @@ fn query(c: &Connection, q: &Query, id: Option<&str>) -> Res<Vec<ProjectSummary>
     )
     SELECT candidate,title,coalesce(excerpt,preview),license,evidence,first_seen,checked,truncated,
     (SELECT json_group_array(root) FROM membership m WHERE m.checkout=p.checkout),
-    EXISTS(SELECT 1 FROM membership m JOIN scans USING(root) WHERE m.checkout=p.checkout AND fresh=0)
+    EXISTS(SELECT 1 FROM membership m JOIN scans s USING(root) WHERE m.checkout=p.checkout AND (s.fresh=0
+        OR (json_extract(s.event,'$.outcome')<>'scanning' AND p.checked<coalesce(json_extract(s.event,'$.started'),0))))
     FROM projects p LEFT JOIN hits ON rid=p.rowid WHERE
     (?2='' OR instr(names,?2)>0 OR rid IS NOT NULL)
     AND (?3 IS NULL OR EXISTS(SELECT 1 FROM membership m WHERE m.checkout=p.checkout AND root=?3))
@@ -356,7 +522,9 @@ fn query(c: &Connection, q: &Query, id: Option<&str>) -> Res<Vec<ProjectSummary>
 }
 pub fn detail(db: &Path, id: &str) -> Res<Detail> {
     let mut c = reader(db)?;
-    let tx = c.transaction().map_err(err)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
     let project = query(&tx, &Query::default(), Some(id))?
         .pop()
         .ok_or("Project unavailable")?;
@@ -368,4 +536,215 @@ pub fn detail(db: &Path, id: &str) -> Res<Detail> {
         )
         .map_err(err)?;
     Ok(Detail { project, readme })
+}
+
+// Background analysis results. A separate table, created on first use, so an
+// older build that opens this catalog ignores it.
+fn cache(db: &Path) -> Res<Connection> {
+    let c = open(db)?;
+    c.busy_timeout(std::time::Duration::from_secs(10))
+        .map_err(err)?;
+    let exists: bool = c
+        .query_row(
+            "SELECT count(*)>0 FROM sqlite_master WHERE type='table' AND name='analysis'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    if !exists {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS analysis(checkout TEXT NOT NULL, kind TEXT NOT NULL,
+            stamp TEXT NOT NULL, measured INTEGER NOT NULL, ms INTEGER NOT NULL, value TEXT NOT NULL,
+            PRIMARY KEY(checkout,kind))",
+        )
+        .map_err(err)?;
+    }
+    Ok(c)
+}
+
+/// A saved analysis result: its stamp, when it was measured (Unix seconds),
+/// how long it took (ms) and the JSON value.
+pub struct Cached {
+    pub stamp: String,
+    pub measured: i64,
+    pub ms: u64,
+    pub value: String,
+}
+
+pub fn cache_get(db: &Path, checkout: &str, kind: &str) -> Res<Option<Cached>> {
+    cache(db)?
+        .query_row(
+            "SELECT stamp,measured,ms,value FROM analysis WHERE checkout=? AND kind=?",
+            [checkout, kind],
+            |r| {
+                Ok(Cached {
+                    stamp: r.get(0)?,
+                    measured: r.get(1)?,
+                    ms: r.get::<_, i64>(2)? as u64,
+                    value: r.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(err)
+}
+
+pub fn cache_put(db: &Path, checkout: &str, kind: &str, saved: &Cached) -> Res<()> {
+    cache(db)?
+        .execute(
+            "INSERT OR REPLACE INTO analysis VALUES(?,?,?,?,?,?)",
+            params![
+                checkout,
+                kind,
+                saved.stamp,
+                saved.measured,
+                saved.ms as i64,
+                saved.value
+            ],
+        )
+        .map_err(err)?;
+    Ok(())
+}
+
+/// Drop saved results for these projects, or for every project of a root.
+pub fn cache_forget(db: &Path, checkouts: &[String], root: Option<&str>) -> Res<()> {
+    let mut c = cache(db)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
+    for id in checkouts {
+        tx.execute("DELETE FROM analysis WHERE checkout=?", [id])
+            .map_err(err)?;
+    }
+    if let Some(root) = root {
+        tx.execute(
+            "DELETE FROM analysis WHERE checkout IN (SELECT checkout FROM membership WHERE root=?)",
+            [root],
+        )
+        .map_err(err)?;
+    }
+    // Results for projects no longer in the catalog.
+    tx.execute(
+        "DELETE FROM analysis WHERE checkout NOT IN (SELECT checkout FROM projects)",
+        [],
+    )
+    .map_err(err)?;
+    tx.commit().map_err(err)
+}
+
+/// Number of saved results and their summed measuring time, by kind.
+pub fn cache_summary(db: &Path) -> Res<Vec<(String, u64, u64)>> {
+    let c = cache(db)?;
+    let mut stmt = c
+        .prepare("SELECT kind,count(*),sum(ms) FROM analysis GROUP BY kind ORDER BY kind")
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0) as u64,
+            ))
+        })
+        .map_err(err)?;
+    rows.collect::<Result<_, _>>().map_err(err)
+}
+
+// Folders a complete pass listed outside repositories, with their times.
+// A separate table created on first use, like `analysis`.
+fn walked_table(c: &Connection) -> Res<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS walked(root TEXT NOT NULL, path TEXT NOT NULL, mtime INTEGER NOT NULL, PRIMARY KEY(root,path))",
+    )
+    .map_err(err)
+}
+
+/// The folders the last complete pass of `root` listed, or None when no
+/// complete pass has recorded them yet.
+pub fn walked(db: &Path, root: &str) -> Res<Option<Vec<(String, i64)>>> {
+    let c = open(db)?;
+    walked_table(&c)?;
+    let mut q = c
+        .prepare("SELECT path,mtime FROM walked WHERE root=?")
+        .map_err(err)?;
+    let rows = q
+        .query_map([root], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    Ok((!rows.is_empty()).then_some(rows))
+}
+
+/// Record a walked folder's new time after a change the watcher handled
+/// itself, so the next startup does not rescan the root for it. Only
+/// folders already recorded are updated.
+pub fn touch_walked(db: &Path, path: &str, mtime: i64) -> Res<()> {
+    let c = open(db)?;
+    walked_table(&c)?;
+    c.execute(
+        "UPDATE walked SET mtime=? WHERE path=?",
+        rusqlite::params![mtime, path],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+/// Drop projects that no longer exist on disk, without a scan. The caller
+/// checked each one's folder identity.
+pub fn remove_projects(db: &Path, ids: &[String]) -> Res<()> {
+    let mut c = open(db)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
+    for id in ids {
+        tx.execute("DELETE FROM membership WHERE checkout=?", [id])
+            .map_err(err)?;
+    }
+    prune(&tx)?;
+    tx.commit().map_err(err)
+}
+
+/// The version of the discovery and document rules a root was last fully
+/// scanned with; 0 when never recorded.
+pub fn rules(db: &Path, root: &str) -> Res<i64> {
+    let c = open(db)?;
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS rules(root TEXT PRIMARY KEY, version INTEGER NOT NULL)",
+    )
+    .map_err(err)?;
+    Ok(
+        c.query_row("SELECT version FROM rules WHERE root=?", [root], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0),
+    )
+}
+pub fn set_rules(db: &Path, root: &str, version: i64) -> Res<()> {
+    let c = open(db)?;
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS rules(root TEXT PRIMARY KEY, version INTEGER NOT NULL)",
+    )
+    .map_err(err)?;
+    c.execute(
+        "INSERT OR REPLACE INTO rules VALUES (?,?)",
+        rusqlite::params![root, version],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+/// Every saved stamp for one project, across kinds.
+pub fn cache_stamps(db: &Path, checkout: &str) -> Res<Vec<String>> {
+    let c = cache(db)?;
+    let mut q = c
+        .prepare("SELECT stamp FROM analysis WHERE checkout=?")
+        .map_err(err)?;
+    let rows = q
+        .query_map([checkout], |r| r.get::<_, String>(0))
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err);
+    rows
 }

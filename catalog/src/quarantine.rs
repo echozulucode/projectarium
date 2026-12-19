@@ -87,6 +87,12 @@ pub(super) fn deletion_handle(path: &Path, directory: bool, links: u32) -> Res<s
 pub(super) fn dispose(file: std::fs::File) -> Res<u64> {
     nt::dispose(file)
 }
+/// Open a junction or symbolic link itself (never its target) for deletion.
+/// Refuses cloud placeholders and any other kind of reparse point.
+#[cfg(windows)]
+pub(super) fn link_handle(path: &Path) -> Res<std::fs::File> {
+    nt::link_handle(path)
+}
 
 #[cfg(windows)]
 mod nt {
@@ -165,6 +171,29 @@ mod nt {
             streams(&f)?;
         }
         Ok(f)
+    }
+
+    pub(super) fn link_handle(path: &Path) -> Res<File> {
+        const MOUNT_POINT: u32 = 0xA000_0003;
+        const SYMLINK: u32 = 0xA000_000C;
+        let file = File::options()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| format!("Cannot pin link ({e})"))?;
+        let tag = info!(file, FileAttributeTagInfo, FILE_ATTRIBUTE_TAG_INFO);
+        if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            || !matches!(tag.ReparseTag, MOUNT_POINT | SYMLINK)
+            || tag.FileAttributes
+                & (FILE_ATTRIBUTE_OFFLINE
+                    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                    | FILE_ATTRIBUTE_RECALL_ON_OPEN)
+                != 0
+        {
+            return Err("Only junctions and symbolic links are removed as links".into());
+        }
+        Ok(file)
     }
 
     pub(super) fn dispose(file: File) -> Res<u64> {

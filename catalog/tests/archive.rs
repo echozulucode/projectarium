@@ -476,3 +476,37 @@ fn redirected_managed_directory_is_not_followed() {
     assert!(tree(&sink).is_empty());
     assert_eq!(tree(&f.root), f.before);
 }
+
+#[test]
+fn secret_files_stay_out_of_the_archive() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let base = model::plain_path(temp.path()).unwrap();
+    let root = base.join("service");
+    fs::create_dir_all(root.join("config")).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("main.rs"), "fn main() {}").unwrap();
+    fs::write(root.join(".env"), "TOKEN=fixture-only").unwrap();
+    fs::write(root.join(".env.local"), "TOKEN=fixture-only").unwrap();
+    fs::write(root.join(".env.example"), "TOKEN=").unwrap();
+    fs::write(root.join("config/server.key"), "fixture").unwrap();
+    let cat = Catalog::at(base.join("catalog")).unwrap();
+    let id = cat.add(root.clone(), false, false).unwrap().id;
+    cat.scan(None, false, &|_| {}).unwrap();
+    let plan = cat.archive_plan(&id, &|_| {}).unwrap();
+    assert_eq!(
+        plan.secrets,
+        [".env", ".env.local", "config/server.key"],
+        "{plan:?}"
+    );
+    let receipt = cat.archive_apply(&plan.id, vec![], &|_| {}).unwrap();
+    assert_eq!(
+        receipt.excluded,
+        [".env", ".env.local", "config/server.key"]
+    );
+    let restored = cat.restore_archive(&receipt.id, &|_| {}).unwrap();
+    let copy = &restored.restored[0];
+    assert!(copy.join("main.rs").exists() && copy.join(".env.example").exists());
+    assert!(!copy.join(".env").exists() && !copy.join("config/server.key").exists());
+    // The project folder keeps its secrets.
+    assert!(root.join(".env").exists());
+}

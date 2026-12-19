@@ -129,7 +129,6 @@ fn tracked_immunity_and_artifacts() {
         let v = f.run(mode);
         assert_eq!(item(&v, "target").decision, "blocked");
         assert!(item(&v, "target").reason.contains("target/深/keep"));
-        assert_eq!(item(&v, "target/深/keep").decision, "preserve");
         assert_eq!(item(&v, "node_modules").bytes, Some(4));
         assert_eq!(item(&v, "node_modules").decision, "review");
         assert_eq!(item(&v, ".venv").decision, "review");
@@ -147,10 +146,10 @@ fn shared_data_blocks_parent() {
         f._temp.path().join("external"),
     )
     .unwrap();
+    // Whole folder: deleting removes only this name; the other copy stays.
     let v = f.run(PreviewMode::Artifacts);
-    assert_eq!(item(&v, "target/cache").decision, "blocked");
-    assert_eq!(item(&v, "target").decision, "blocked");
-    assert_eq!(item(&v, "target").bytes, None);
+    assert_eq!(item(&v, "target").decision, "review");
+    assert!(!v.items.iter().any(|i| i.path == "target/cache"));
 }
 
 #[test]
@@ -166,12 +165,6 @@ fn replaced_file_and_local_content_are_explicit() {
     let v = f.run(PreviewMode::Artifacts);
     assert_eq!(item(&v, "target").decision, "blocked");
     assert!(item(&v, "target").reason.contains("itself tracked"));
-    assert_eq!(item(&v, "target/handmade.txt").decision, "review");
-    assert_eq!(item(&v, "target/.cargo").decision, "preserve");
-    assert_eq!(
-        item(&v, "target/.pnpm-store").decision,
-        if cfg!(windows) { "blocked" } else { "preserve" }
-    );
     assert!(!v
         .items
         .iter()
@@ -190,9 +183,11 @@ fn exclusive_windows_handle_blocks_artifact() {
         .share_mode(0)
         .open(f.c.path.join("target/locked"))
         .unwrap();
+    // The review lists the folder; deletion opens every member first, so a
+    // locked file stops it before anything is removed.
     let v = f.run(PreviewMode::Artifacts);
-    assert_eq!(item(&v, "target/locked").decision, "blocked");
-    assert_eq!(item(&v, "target").decision, "blocked");
+    assert_eq!(item(&v, "target").decision, "review");
+    assert!(!v.items.iter().any(|i| i.path == "target/locked"));
 }
 
 #[cfg(windows)]
@@ -219,8 +214,13 @@ fn denied_directory_blocks_instead_of_reporting_empty() {
     assert!(acl(&["/remove:d", "*S-1-1-0"]));
     assert!(inaccessible);
     let view = view.unwrap();
-    assert!(view.blockers.iter().any(|s| s.contains("target/private")));
-    assert!(view.items.is_empty());
+    assert!(
+        view.blockers
+            .iter()
+            .any(|s| s.contains("target: Contains a folder that cannot be read")),
+        "{view:?}"
+    );
+    assert_eq!(item(&view, "target").decision, "blocked");
     assert_eq!(
         fs::read_to_string(denied.join("keep")).unwrap(),
         "synthetic"
@@ -229,7 +229,7 @@ fn denied_directory_blocks_instead_of_reporting_empty() {
 
 #[cfg(windows)]
 #[test]
-fn artifact_junction_blocks_without_following() {
+fn junction_inside_a_dependency_folder_is_never_followed() {
     let f = Fixture::new();
     f.add("package.json", "{}");
     f.add("node_modules/local", "synthetic");
@@ -243,9 +243,14 @@ fn artifact_junction_blocks_without_following() {
         .status().unwrap();
     assert!(status.success());
     let report = f.run(PreviewMode::Squeaky);
-    assert_eq!(item(&report, "node_modules").decision, "blocked");
-    assert_eq!(item(&report, "node_modules/link").decision, "blocked");
+    // Offered whole; the link is removed as a link and never entered.
+    assert_eq!(item(&report, "node_modules").decision, "review");
+    assert_eq!(item(&report, "node_modules").bytes, Some(9));
     assert!(!report.items.iter().any(|i| i.path.contains("invisible")));
+    // A repository inside a dependency folder keeps the whole folder.
+    f.add("node_modules/cloned/.git/HEAD", "ref: refs/heads/main");
+    let report = f.run(PreviewMode::Squeaky);
+    assert_eq!(item(&report, "node_modules").decision, "blocked");
 }
 
 #[test]
@@ -260,14 +265,15 @@ fn large_dependency_tree_keeps_totals_and_protection() {
     assert!(view.blockers.is_empty(), "{:?}", view.blockers);
     assert_eq!(item(&view, "node_modules").bytes, Some(20004));
     assert_eq!(view.items.len(), 1);
+    // Installed packages may carry any file names; the folder goes whole.
     f.add("node_modules/demo/.env", "private");
-    let blocked = f.run(PreviewMode::Artifacts);
-    assert_eq!(item(&blocked, "node_modules").decision, "blocked");
+    let still = f.run(PreviewMode::Artifacts);
+    assert_eq!(item(&still, "node_modules").decision, "review");
 }
 
 #[cfg(windows)]
 #[test]
-fn only_links_contained_in_target_can_reach_cargo_verification() {
+fn hard_links_do_not_keep_target_from_being_cleaned() {
     let f = Fixture::new();
     f.add("Cargo.toml", "[package]");
     f.add(".gitignore", "target/\n");
@@ -276,13 +282,14 @@ fn only_links_contained_in_target_can_reach_cargo_verification() {
     fs::hard_link(&file, f.c.path.join("target/debug/output.exe")).unwrap();
     let local = f.run(PreviewMode::Artifacts);
     assert_eq!(item(&local, "target").decision, "review");
+    // A second name outside: deleting removes only the name inside target.
     fs::hard_link(&file, f._temp.path().join("external.exe")).unwrap();
     let shared = f.run(PreviewMode::Artifacts);
-    assert_eq!(item(&shared, "target").decision, "blocked");
+    assert_eq!(item(&shared, "target").decision, "review");
 }
 
 #[test]
-fn size_check_counts_nested_outputs_once_and_rejects_partial_results() {
+fn size_check_counts_nested_outputs_once_and_stops_when_canceled() {
     let f = Fixture::new();
     let measure = || preview::output_bytes(&f.c, &|| false);
     f.add("src/input", "not build output");
@@ -300,6 +307,8 @@ fn size_check_counts_nested_outputs_once_and_rejects_partial_results() {
     })
     .unwrap_err()
     .contains("canceled"));
-    f.add("target/other/.git/config", "");
-    assert!(measure().is_err());
+    // Sizes come from listings only: a repository inside a build folder is
+    // counted as part of it (an estimate; Clean still protects it).
+    f.add("target/other/.git/config", "xy");
+    assert_eq!(measure().unwrap(), 11);
 }

@@ -8,6 +8,8 @@ const HELP: &str = "projectarium commands (JSON output)
   add-project PATH                   include one non-Git folder without discovering children
   roots                              show root IDs and scan status
   scan [--force] [ROOT_ID]           update the catalog
+  index [--force] [ROOT_ID]          measure hints and build output sizes, print timings
+  catch-up                           update only what changed since the last run, print it
   search [TEXT] [--root ID] [--license VALUE] [--since UNIX] [--until UNIX]
   detail CHECKOUT_ID                 read indexed metadata and README
   assess CHECKOUT_ID [--months N]    assess local activity over 1–120 months (default 6)
@@ -40,7 +42,7 @@ fn run(mut args: VecDeque<String>) -> Res<String> {
             Catalog::open_existing()?
         }
         "roots" | "detail" | "assess" | "preview" | "forget" | "add" | "add-project" | "scan"
-        | "search" => Catalog::open()?,
+        | "search" | "index" | "catch-up" => Catalog::open()?,
         _ => return Err(HELP.into()),
     };
     let usage = || HELP.to_string();
@@ -113,6 +115,63 @@ fn run(mut args: VecDeque<String>) -> Res<String> {
                 return Err(usage());
             }
             json(cat.scan(args.pop_front(), force, &|_| {})?)
+        }
+        "catch-up" if args.is_empty() => {
+            let report = cat.catch_up(&|_| {})?;
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+        }
+        "index" => {
+            let force = args.contains(&"--force".into());
+            args.retain(|a| a != "--force");
+            if args.len() > 1 {
+                return Err(usage());
+            }
+            let root = args.pop_front();
+            if force {
+                if let Some(id) = &root {
+                    cat.reindex(None, Some(id))?;
+                } else {
+                    for state in cat.roots()? {
+                        cat.reindex(None, Some(&state.root.id))?;
+                    }
+                }
+            }
+            let rows = cat.search(Query {
+                root,
+                ..Default::default()
+            })?;
+            let ids: Vec<String> = rows
+                .into_iter()
+                .filter(|r| !r.stale)
+                .map(|r| r.candidate.id)
+                .collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let failed = std::sync::atomic::AtomicUsize::new(0);
+            let measure = |pass: &(dyn Fn(&str) -> Res<()> + Sync)| {
+                let clock = std::time::Instant::now();
+                next.store(0, std::sync::atomic::Ordering::Relaxed);
+                std::thread::scope(|s| {
+                    for _ in 0..4 {
+                        s.spawn(|| loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(id) = ids.get(i) else { break };
+                            if pass(id).is_err() {
+                                failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        });
+                    }
+                });
+                clock.elapsed().as_millis() as u64
+            };
+            let observe_ms = measure(&|id| cat.observe(id, 6).map(|_| ()));
+            let sizes_ms = measure(&|id| cat.output_bytes(id, || false).map(|_| ()));
+            json(serde_json::json!({
+                "projects": ids.len(),
+                "failed": failed.into_inner(),
+                "observe_ms": observe_ms,
+                "sizes_ms": sizes_ms,
+                "metrics": cat.analysis_metrics()?,
+            }))
         }
         "search" => {
             let mut query = Query::default();

@@ -1,4 +1,7 @@
 import { useOutputSizes } from "./OutputSizes";
+import { type Counters } from "./IndexingDetails";
+import { IndexingPanel, indexingPercent, type Problem } from "./IndexingPanel";
+import { Markdown } from "./Markdown";
 import { completedProjects, reconcile, type Batch } from "./continuity";
 import { useReadingPosition } from "./useReadingPosition";
 import { FolderMenu } from "./FolderMenu";
@@ -58,7 +61,7 @@ type Root = {
 type Scan = {
   root: string;
   outcome: string;
-  counters: { dirs: number; readmes: number };
+  counters: Counters;
   message: string;
 };
 type Relink = { token: string; id: string; previous: string; path: string };
@@ -211,8 +214,8 @@ const kind = (p: Project) =>
     : p.candidate.kind === "git"
       ? "Git repository"
       : p.candidate.kind;
-// All user content remains text. Only block formatting is supported, with a
-// node budget so a README full of line breaks cannot flood the webview.
+// All user content remains text (see Markdown.tsx), with a node budget so a
+// README full of line breaks cannot flood the webview.
 function Preview({ text }: { text: string }) {
   if (!text.trim()) return <p>No readable README indexed.</p>;
   if (
@@ -222,23 +225,7 @@ function Preview({ text }: { text: string }) {
     return <pre>{text}</pre>;
   return (
     <div className="preview">
-      {text.split("```").map((block, i) => {
-        if (i % 2) return <pre key={i}>{block}</pre>;
-        return (
-          <div key={i}>
-            {block.split(/\r?\n/).map((line, j) => {
-              const h = line.match(/^(#{1,6})\s+(.+)/);
-              if (h)
-                return h[1].length === 1 ? (
-                  <h2 key={j}>{h[2]}</h2>
-                ) : (
-                  <h3 key={j}>{h[2]}</h3>
-                );
-              return <div key={j}>{line.replace(/^[-*] /, "• ") || " "}</div>;
-            })}
-          </div>
-        );
-      })}
+      <Markdown text={text} />
     </div>
   );
 }
@@ -1078,14 +1065,19 @@ function Cleanup({
     !deep &&
     options &&
     snapshot.projects.map((project) => {
-      const file = project.inspection.items.find(
-        (i) => i.group === "protected" && i.reason === "Tracked by Git",
-      );
+      const marker = "Tracked file inside the environment: ";
+      const file =
+        project.inspection.items.find(
+          (i) => i.group === "protected" && i.reason === "Tracked by Git",
+        )?.path ??
+        project.inspection.items
+          .find((i) => i.reason.startsWith(marker))
+          ?.reason.slice(marker.length);
       return (
         file && (
           <p key={project.id}>
             <bdi>
-              {name(project.path)} / {file.path}
+              {name(project.path)} / {file}
             </bdi>{" "}
             is tracked by Git and stays in place.{" "}
             <button
@@ -1409,6 +1401,7 @@ type ArchivePlan = {
   git: string | null;
   files: { path: string; bytes: number; directory: boolean }[];
   optional: string[];
+  secrets: string[];
 };
 type ArchiveReceipt = {
   id: string;
@@ -1463,6 +1456,15 @@ function ArchiveReview({
         <dt>Expires</dt>
         <dd>{when(plan.expires)}</dd>
       </dl>
+      {plan.secrets?.length > 0 && (
+        <p data-testid="archive-secrets">
+          Left out: {plan.secrets.length} secret{" "}
+          {plan.secrets.length === 1 ? "file" : "files"} (
+          {plan.secrets.slice(0, 4).join(", ")}
+          {plan.secrets.length > 4 ? ", …" : ""}). They stay in the project
+          folder.
+        </p>
+      )}
       {plan.optional.length > 0 && (
         <section className="inspection">
           <h3>Optional omissions · {excluded.size} selected</h3>
@@ -1861,6 +1863,10 @@ function App() {
   const [root, setRoot] = useState<string | null>(null);
   const [text, setText] = useState("");
   const [license, setLicense] = useState("");
+  // Submodules belong to their parent repository; list them only on request.
+  const [showSubmodules, setShowSubmodules] = useState(
+    () => localStorage.getItem("showSubmodules") === "1",
+  );
   const [options, setOptions] = useState<string[]>([]);
 
   const [results, setRows] = useState<Project[]>([]);
@@ -1899,6 +1905,10 @@ function App() {
   const [keeperVersion, reloadKeepers] = useState(0);
   const [finding, setFinding] = useState("");
   const [background, setBackground] = useState("");
+  // Projects whose activity check failed in this session, with the reason.
+  const [checkFailures, setCheckFailures] = useState<Record<string, string>>(
+    {},
+  );
   const previousPass = useRef(Promise.resolve());
   const [paused, setPaused] = useState(false);
   const reports = React.useMemo(
@@ -1936,6 +1946,12 @@ function App() {
   const [expanded, setExpanded] = useState(true);
   const [loadedQuery, setLoadedQuery] = useState("");
   const [version, bump] = useState(0);
+  // Completed refreshes: background passes start over (saved results are
+  // reused by the engine). `version` also moves while a scan lists projects.
+  const [refreshes, setRefreshes] = useState(0);
+  const [ready, setReady] = useState(false);
+  const [rechecks, setRechecks] = useState(0);
+  const [library, setLibrary] = useState<Project[]>();
   useEffect(() => {
     let live = true;
     invoke<Record<string, string>>("keepers")
@@ -1967,9 +1983,9 @@ function App() {
     () => duplicateGroups(results, observed, false),
     [results, observed],
   );
-  const output = useOutputSizes(
-    JSON.stringify([queryKey, rating, finding, months]),
-  );
+  const output = useOutputSizes(library, refreshes, ready);
+  const dropSizes = useRef(output.drop);
+  dropSizes.current = output.drop;
   const baseGroups = React.useMemo(
     () => (olderOnly ? duplicateGroups(results, observed, true) : duplicates),
     [results, observed, olderOnly, duplicates],
@@ -2078,7 +2094,10 @@ function App() {
   const rows = comparing
     ? comparisons.flatMap((g) => g.items)
     : (finding ? (notice?.items ?? []) : results).filter(
-        (row) => matches(row, rating) && !(rating === "older" && row.stale),
+        (row) =>
+          matches(row, rating) &&
+          !(rating === "older" && row.stale) &&
+          (showSubmodules || row.candidate.kind !== "submodule"),
       );
   if (notice && notice.key !== "quiet")
     rows.sort(
@@ -2104,10 +2123,11 @@ function App() {
   const [details, setDetails] = useState<Map<string, Detail>>(new Map());
   const [progress, setProgress] = useState<Scan>();
   const [scanning, setScanning] = useState(false);
+  const [catchingUp, setCatchingUp] = useState(false);
+  const shownPercent = useRef(0);
   const [error, setError] = useState("");
-  const [folders, setFolders] = useState(false);
-  const [nested, setNested] = useState(false);
-  const [ready, setReady] = useState(false);
+  const [folders, setFolders] = useState(true);
+  const [nested, setNested] = useState(true);
   const optionsDialog = useRef<HTMLDialogElement>(null);
   const [cleanupHistory, setCleanupHistory] = useState(false);
   const [archive, setArchive] = useState<{ id?: string }>();
@@ -2120,6 +2140,119 @@ function App() {
   const individual = (row: Project) =>
     singles.has(row.candidate.id) || row.roots.some((key) => singles.has(key));
   const busy = scanning || !!progress;
+  const indexing = (() => {
+    const all = (library ?? []).filter((row) => !row.stale);
+    const checked = all.filter(
+      (row) => fresh[row.candidate.id] || checkFailures[row.candidate.id],
+    ).length;
+    const scanning = !!progress;
+    const found = progress?.counters.projects ?? 0;
+    // While finding projects, estimate against the previous pass of the
+    // same location; a first pass counts as half done until it finishes.
+    const before = progress
+      ? (roots.find((r) => r.root.id === progress.root)?.last.counters
+          .projects ?? 0)
+      : 0;
+    const discovery: [number, number, number] = scanning
+      ? before > 0
+        ? [20, Math.min(found, before * 0.95), before]
+        : [20, 1, 2]
+      : [20, 1, 1];
+    const computed = indexingPercent([
+      discovery,
+      [40, checked, all.length],
+      [40, output.settled, output.sizable],
+    ]);
+    const problems: Problem[] = [];
+    // Only outcomes that need attention: a pass that could not read part of
+    // the location, or a location that is missing. "Stale" or "scanning"
+    // means a pass did not finish (for example the app was closed); the
+    // next start finishes it, so it is not a problem.
+    for (const { root: r, last } of roots)
+      if (
+        (last.outcome === "partial" || last.outcome === "unavailable") &&
+        progress?.root !== r.id
+      )
+        problems.push({
+          key: "root" + r.id,
+          text:
+            name(r.path) +
+            ": " +
+            last.outcome +
+            (last.message ? " · " + last.message : ""),
+        });
+    const named = new Map(
+      (library ?? []).map((row) => [
+        row.candidate.id,
+        name(row.candidate.path),
+      ]),
+    );
+    for (const [id, reason] of Object.entries(checkFailures))
+      if (named.has(id))
+        problems.push({
+          key: "check" + id,
+          text: named.get(id) + ": activity check failed · " + reason,
+        });
+    for (const [id, reason] of output.failed)
+      if (named.has(id))
+        problems.push({
+          key: "size" + id,
+          text: named.get(id) + ": size unavailable · " + reason,
+        });
+    const failedSizes = (library ?? []).filter((row) =>
+      output.failed.has(row.candidate.id),
+    ).length;
+    // The ring never moves back during a pass: totals can grow as projects
+    // are found or a size is rechecked. It starts over only after it showed
+    // 100% and new work begins.
+    const lastShown = shownPercent.current;
+    const percent =
+      lastShown === 100 || computed >= lastShown ? computed : lastShown;
+    shownPercent.current = percent;
+    const stage = scanning
+      ? "Finding projects"
+      : catchingUp
+        ? "Looking for changes"
+        : checked < all.length
+          ? paused
+            ? "Checks paused"
+            : "Checking activity"
+          : output.settled < output.sizable
+            ? "Measuring build output"
+            : "Up to date";
+    // Always say what is left and what is being worked on, so a slow step
+    // near the end does not look like a stall.
+    const measuring = output.measuring
+      .map((id) => named.get(id))
+      .filter(Boolean);
+    const lines = [
+      ...(scanning
+        ? [
+            found +
+              " projects found · " +
+              (progress?.counters.dirs ?? 0) +
+              " folders",
+          ]
+        : []),
+      ...(checked < all.length
+        ? [checked + " of " + all.length + " activity checks"]
+        : []),
+      output.settled -
+        failedSizes +
+        " of " +
+        output.sizable +
+        " sizes measured" +
+        (failedSizes ? " · " + failedSizes + " unavailable" : ""),
+      ...(measuring.length ? ["Measuring " + measuring.join(", ")] : []),
+    ];
+    const shown = active ?? roots.find((r) => !r.root.single);
+    const counters = progress
+      ? progress.counters
+      : shown && !shown.root.single
+        ? shown.last.counters
+        : undefined;
+    return { percent, problems, stage, lines, counters };
+  })();
   const current = rows.find((p) => p.candidate.id === selected) ?? rows[0];
   const id = current?.candidate.id;
   const p = current;
@@ -2206,6 +2339,7 @@ function App() {
   const refresh = () => {
     invalidate();
     bump((n) => n + 1);
+    setRefreshes((n) => n + 1);
   };
   const fail = (e: unknown) => setError(String(e));
   const reset = () => {
@@ -2216,6 +2350,29 @@ function App() {
 
     setLicense("");
   };
+  async function reindex(id: string | null) {
+    try {
+      for (const r of id ? [id] : roots.map((s) => s.root.id))
+        await invoke("reindex", { root: r });
+    } catch (e) {
+      fail(e);
+    }
+    await scan(id, true);
+  }
+  async function reindexProject(id: string) {
+    try {
+      await invoke("reindex", { project: id });
+    } catch (e) {
+      fail(e);
+    }
+    setChecks(({ fresh, previous }) => {
+      const next = { ...fresh };
+      delete next[id];
+      return { fresh: next, previous };
+    });
+    dropSizes.current([id]);
+    setRechecks((n) => n + 1);
+  }
   async function scan(id: string | null, force = false) {
     invalidate();
     setError("");
@@ -2270,7 +2427,8 @@ function App() {
   );
 
   useEffect(() => {
-    if (!ready || busy || !validWindow || paused) return;
+    // Checks run while a scan lists projects; saved results come back fast.
+    if (!ready || (busy && !libraryCount) || !validWindow || paused) return;
     let live = true;
     const token = epoch.current;
     const active = () => live && epoch.current === token;
@@ -2289,10 +2447,19 @@ function App() {
       let cursor = 0,
         done = all.length - todo.length;
       let pending: Record<string, Observation> = {};
+      let failures: Record<string, string> = {};
       const flush = () => {
         if (!active()) return;
         const updates = pending;
         pending = {};
+        const failed = failures;
+        failures = {};
+        if (Object.keys(updates).length || Object.keys(failed).length)
+          setCheckFailures((prev) => {
+            const next = { ...prev, ...failed };
+            for (const id of Object.keys(updates)) delete next[id];
+            return next;
+          });
         if (Object.keys(updates).length)
           setChecks((prev) => ({
             ...prev,
@@ -2312,8 +2479,9 @@ function App() {
               months: Number(months),
             });
             if (active()) pending[o.id] = o;
-          } catch {
-            // Leave unavailable projects unchecked.
+          } catch (e) {
+            // Leave unavailable projects unchecked, and say why.
+            if (active()) failures[row.candidate.id] = String(e);
           }
           done++;
         }
@@ -2342,7 +2510,7 @@ function App() {
       live = false;
       clearTimeout(timer);
     };
-  }, [ready, busy, version, months, paused, workers]);
+  }, [ready, busy, version, months, paused, workers, rechecks]);
   useEffect(() => {
     setFinding((prev) => (prev === "duplicates" ? prev : ""));
     setBatch({});
@@ -2470,18 +2638,72 @@ function App() {
     };
   }, [batch, current]);
   useEffect(() => {
+    let listed = 0,
+      listedAt = 0;
     const listening = listen<Scan>("progress", ({ payload }) => {
-      if (payload.outcome === "scanning") setProgress(payload);
-      else {
+      if (payload.outcome === "scanning") {
+        setProgress(payload);
+        // Show projects as the scan finds them, without restarting checks.
+        const found = payload.counters.projects ?? 0;
+        if (found > listed && Date.now() - listedAt > 1500) {
+          listed = found;
+          listedAt = Date.now();
+          bump((n) => n + 1);
+        }
+      } else {
+        listed = 0;
         setProgress(undefined);
         if (!payload.root && payload.message) fail(payload.message);
         refresh();
       }
     });
+    const changes = listen<string[]>("analysis-changed", ({ payload }) => {
+      // Files changed inside these projects: check them again.
+      setChecks(({ fresh, previous }) => {
+        const next = { ...fresh };
+        const moved = { ...previous };
+        for (const id of payload)
+          if (next[id]) {
+            moved[id] = next[id];
+            delete next[id];
+          }
+        return { fresh: next, previous: moved };
+      });
+      dropSizes.current(payload);
+      setRechecks((n) => n + 1);
+    });
     listening.then(() => invoke("watch")).catch(fail);
+    // Startup: update only what changed while the app was closed. Saved
+    // projects, checks and sizes are shown straight away.
     invoke<State[]>("roots")
-      .then((list) => {
-        if (list.length) void scan(null);
+      .then(async (list) => {
+        if (!list.length) return;
+        setCatchingUp(true);
+        try {
+          // A root scanned again refreshes the list through its progress
+          // events. Changed projects are checked again without closing an
+          // open review.
+          const report = await invoke<{ changed: string[] }>("catch_up");
+          if (report.changed.length) {
+            setChecks(({ fresh, previous }) => {
+              const next = { ...fresh };
+              const moved = { ...previous };
+              for (const id of report.changed)
+                if (next[id]) {
+                  moved[id] = next[id];
+                  delete next[id];
+                }
+              return { fresh: next, previous: moved };
+            });
+            dropSizes.current(report.changed);
+            setRechecks((n) => n + 1);
+            bump((n) => n + 1);
+          }
+        } catch (e) {
+          fail(e);
+        } finally {
+          setCatchingUp(false);
+        }
       })
       .catch(fail);
     function key(e: KeyboardEvent) {
@@ -2499,11 +2721,9 @@ function App() {
     return () => {
       document.removeEventListener("keydown", key);
       void listening.then((stop) => stop());
+      void changes.then((stop) => stop());
     };
   }, []);
-  useEffect(() => {
-    if (busy) invalidate();
-  }, [busy]);
   useEffect(() => {
     let live = true;
     invoke<State[]>("roots")
@@ -2521,6 +2741,7 @@ function App() {
     catalogRows.current
       .then((list) => {
         if (live) {
+          setLibrary(list);
           setLibraryCount(list.length);
           setOptions(Array.from(new Set(list.map((p) => p.license))).sort());
         }
@@ -2718,11 +2939,17 @@ function App() {
         <FolderMenu
           rows={rows}
           roots={roots}
-          onClean={(key, mode) => inspect(mode, [key])}
+          onClean={(key, mode) => {
+            // The details pane follows the project being cleaned, so the
+            // review and the details never name different projects.
+            select(key);
+            void inspect(mode, [key]);
+          }}
           cleanBlocked={(key) => {
             const row = rows.find((r) => r.candidate.id === key);
             if (!row) return "This project is no longer listed.";
-            if (busy || job) return "Wait for the current task to finish.";
+            // A scan may run meanwhile: the review checks the project itself.
+            if (job) return "Wait for the current task to finish.";
             if (row.stale) return "Refresh this location first.";
             if (individual(row) || observed[key]?.protected)
               return "This project is protected from cleanup.";
@@ -2768,10 +2995,20 @@ function App() {
                 <Copy /> Duplicates <span>{copyCount}</span>
               </button>
             </div>
-            <small className="library-progress" data-testid="coverage">
-              {checkedCount} of {results.length} checked
-              {paused ? " · Paused" : ""}
-            </small>
+            <IndexingPanel
+              percent={indexing.percent}
+              stage={indexing.stage}
+              lines={indexing.lines}
+              coverage={
+                checkedCount +
+                " of " +
+                results.length +
+                " checked" +
+                (paused ? " · Paused" : "")
+              }
+              problems={indexing.problems}
+              counters={indexing.counters}
+            />
             <div className="bar">
               <b>Locations</b>
               <button
@@ -2854,6 +3091,21 @@ function App() {
                       <option key={l}>{l}</option>
                     ))}
                 </select>
+              </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  data-testid="show-submodules"
+                  checked={showSubmodules}
+                  onChange={(e) => {
+                    setShowSubmodules(e.target.checked);
+                    localStorage.setItem(
+                      "showSubmodules",
+                      e.target.checked ? "1" : "0",
+                    );
+                  }}
+                />
+                Show submodules
               </label>
               <div className="quiet">
                 {!comparing && (
@@ -3155,7 +3407,7 @@ function App() {
                   >
                     Select all ({bulk.length})
                   </button>
-                  {output.controls(rows, locked)}
+                  {output.controls(rows)}
                   {!!dropped && (
                     <button
                       className="selection-change"
@@ -3652,8 +3904,25 @@ function App() {
                           <FolderOpen />
                           Open folder
                         </button>
+                        <button
+                          data-testid="reindex-project"
+                          disabled={p.stale}
+                          title="Measure this project's size and hints again"
+                          onClick={() => void reindexProject(id)}
+                        >
+                          <RefreshCw />
+                          Reindex
+                        </button>
                       </div>
-                      <h1>{p.title || name(p.candidate.path)}</h1>
+                      {/* The folder name, as on the cards and in Clean. A
+                          README title can repeat across copies, so it is
+                          shown beside the name, never instead of it. */}
+                      <h1>{name(p.candidate.path) || p.title}</h1>
+                      {p.title && p.title !== name(p.candidate.path) && (
+                        <p className="readme-title" data-testid="readme-title">
+                          {p.title}
+                        </p>
+                      )}
                       <code>{p.candidate.path}</code>
                       {canDesignate(p) && (
                         <div className="keeper-action">
@@ -3674,10 +3943,7 @@ function App() {
                         {!individual(p) && (
                           <button
                             disabled={
-                              busy ||
-                              !!job ||
-                              p.stale ||
-                              !!observed[id]?.protected
+                              !!job || p.stale || !!observed[id]?.protected
                             }
                             data-testid="review-cleanup"
                             onClick={() => inspect("artifacts", [id])}
@@ -3718,7 +3984,7 @@ function App() {
                             : "Choose 1–120 months"}
                         </span>
                       </div>
-                      {!p.stale && fresh[id] && !busy && (
+                      {!p.stale && fresh[id] && (
                         <Evidence
                           report={fresh[id].activity}
                           folder={p.candidate.kind === "folder"}
@@ -3855,8 +4121,9 @@ function App() {
               {" "}
               {busy ? (
                 <>
-                  <span role="status">
-                    Scanning {progress?.counters.dirs ?? 0} folders
+                  <span role="status" data-testid="indexing-status">
+                    Indexing · {progress?.counters.projects ?? 0} projects found
+                    · {progress?.counters.dirs ?? 0} folders
                   </span>
                   <button onClick={() => invoke("cancel").catch(fail)}>
                     <X />
@@ -3870,11 +4137,12 @@ function App() {
                     Refresh
                   </button>
                   <button
+                    data-testid="reindex"
                     disabled={!roots.length}
-                    title="Reread all indexed documents"
-                    onClick={() => scan(root, true)}
+                    title="Find projects again and measure every size and hint again"
+                    onClick={() => void reindex(root)}
                   >
-                    Force refresh
+                    Reindex
                   </button>
                 </>
               )}

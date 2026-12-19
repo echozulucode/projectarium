@@ -1,116 +1,203 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useLayoutEffect, useRef, useState } from "react";
-import { HardDrive } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowDownWideNarrow } from "lucide-react";
 import { size } from "./SpaceReceipt";
 import type { Project } from "./main";
 
-type Run = { token?: number };
 type Sizes = Map<string, number>;
+// Only Git checkouts have recognized build folders to measure.
+const sized = (row: Project) =>
+  !row.stale &&
+  (row.candidate.kind === "git" || row.candidate.kind === "nested");
 
-// A pass belongs to the result scope at invocation. A later pass must never
-// receive a delayed answer or cancellation from an earlier one.
-export function useOutputSizes(scope: string) {
-  const active = useRef<Run>();
+// Build output sizes are measured in the background for every project in the
+// catalog. The engine reuses a saved size until the project changes, so a
+// pass after a refresh is quick. `epoch` restarts the pass; `drop` forgets
+// sizes the watcher reported as changed.
+export function useOutputSizes(
+  catalog: Project[] | undefined,
+  epoch: number,
+  enabled: boolean,
+) {
+  const [sizes, setSizes] = useState<Sizes>(new Map());
   const [progress, setProgress] = useState("");
-  const [sizes, setSizes] = useState<Sizes>();
-  const [error, setError] = useState(false);
-  function cancel() {
-    const token = active.current?.token;
-    active.current = undefined;
-    if (token !== undefined)
-      void invoke("cancel_sizes", { run: token }).catch(() => {});
-  }
-  useLayoutEffect(() => {
-    setSizes(undefined);
-    setProgress("");
-    setError(false);
-    return cancel;
-  }, [scope]);
+  const [ranked, setRanked] = useState(false);
+  const [changed, setChanged] = useState(0);
+  const known = useRef<Sizes>(new Map());
+  // Projects whose size could not be measured, with the reason.
+  const failures = useRef<Map<string, string>>(new Map());
+  const [failed, setFailed] = useState<Map<string, string>>(new Map());
+  // One long-lived queue per epoch. A new project list only adds work: it
+  // must not cancel a measurement in flight, or a large project near the end
+  // restarts every time the list refreshes and progress seems to stall.
+  const queue = useRef<string[]>([]);
+  const inFlight = useRef<Set<string>>(new Set());
+  const done = useRef(0);
+  const run = useRef<{ live: boolean; token?: number } | undefined>(undefined);
+  const [busyIds, setBusyIds] = useState<string[]>([]);
 
-  async function measure(rows: Project[]) {
-    if (active.current) return;
-    const pass: Run = {};
-    active.current = pass;
-    let done = 0;
-    const measured: Sizes = new Map();
-    setError(false);
-    setProgress("0 / " + rows.length);
-    try {
-      pass.token = await invoke<number>("begin_sizes");
-      for (const row of rows) {
-        if (active.current !== pass) return;
-        const id = row.candidate.id;
-        if (!row.stale) {
-          const bytes = await invoke<number>("output_bytes", {
-            run: pass.token,
-            id,
-          }).catch(() => null);
-          if (bytes !== null && Number.isSafeInteger(bytes))
-            measured.set(id, bytes);
-        }
-        if (active.current !== pass) return;
-        setProgress(++done + " / " + rows.length);
-      }
-      setSizes(measured);
-    } catch {
-      if (active.current === pass) setError(true);
-    } finally {
-      if (active.current === pass) {
-        active.current = undefined;
-        setProgress("");
-      }
+  const flush = () => {
+    setSizes(new Map(known.current));
+    setFailed(new Map(failures.current));
+    const left = queue.current.length + inFlight.current.size;
+    setProgress(left ? done.current + " of " + (done.current + left) : "");
+    setBusyIds([...inFlight.current]);
+  };
+
+  useEffect(() => {
+    // A refresh rechecks every size; saved ones come back at once.
+    known.current = new Map();
+    failures.current = new Map();
+    queue.current = [];
+    done.current = 0;
+    if (!enabled) return;
+    const current = { live: true } as { live: boolean; token?: number };
+    run.current = current;
+    const timer = setInterval(() => current.live && flush(), 300);
+    return () => {
+      current.live = false;
+      clearInterval(timer);
+      queue.current = [];
+      inFlight.current = new Set();
+      setProgress("");
+      setBusyIds([]);
+      if (current.token !== undefined)
+        void invoke("cancel_sizes", { run: current.token }).catch(() => {});
+    };
+  }, [epoch, enabled]);
+
+  useEffect(() => {
+    const current = run.current;
+    if (!enabled || !catalog || !current?.live) return;
+    const waiting = new Set(queue.current);
+    for (const row of catalog) {
+      const id = row.candidate.id;
+      if (
+        sized(row) &&
+        !known.current.has(id) &&
+        !failures.current.has(id) &&
+        !waiting.has(id) &&
+        !inFlight.current.has(id)
+      )
+        queue.current.push(id);
     }
+    if (!queue.current.length || current.token !== undefined) return;
+    const worker = async () => {
+      while (current.live && queue.current.length) {
+        const id = queue.current.shift()!;
+        inFlight.current.add(id);
+        let reason = "";
+        const bytes = await invoke<number>("output_bytes", {
+          run: current.token,
+          id,
+        }).catch((e) => {
+          reason = String(e);
+          return null;
+        });
+        inFlight.current.delete(id);
+        if (!current.live) return;
+        if (bytes !== null && Number.isSafeInteger(bytes))
+          known.current.set(id, bytes);
+        else if (!/cancel/i.test(reason))
+          failures.current.set(id, reason || "Unreadable size");
+        done.current++;
+      }
+    };
+    const start = async () => {
+      if (current.token !== -1) return;
+      current.token = -2; // asking for a run token
+      current.token = await invoke<number>("begin_sizes");
+      // Workers stay until the queue is empty; later lists add to it.
+      for (;;) {
+        await Promise.all([worker(), worker()]);
+        if (!current.live || !queue.current.length) break;
+      }
+      if (current.live) {
+        current.token = undefined;
+        flush();
+      }
+    };
+    current.token = -1; // starting
+    // Let the project list and hints settle first.
+    const timer = setTimeout(
+      () =>
+        void start().catch(() => {
+          current.token = undefined;
+        }),
+      700,
+    );
+    return () => {
+      clearTimeout(timer);
+      // Not started yet: the next list starts it.
+      if (current.token === -1) current.token = undefined;
+    };
+  }, [catalog, epoch, enabled, changed]);
+
+  function drop(ids: string[]) {
+    for (const id of ids) {
+      known.current.delete(id);
+      failures.current.delete(id);
+    }
+    setSizes(new Map(known.current));
+    setFailed(new Map(failures.current));
+    setChanged((n) => n + 1);
   }
   function compare(a: Project, b: Project) {
     return (
-      (sizes?.get(b.candidate.id) ?? -1) - (sizes?.get(a.candidate.id) ?? -1)
+      (sizes.get(b.candidate.id) ?? -1) - (sizes.get(a.candidate.id) ?? -1)
     );
   }
   function label(id: string) {
-    if (!sizes) return null;
     const bytes = sizes.get(id);
+    // No recognized build output: nothing worth a label.
+    if (bytes === undefined || bytes === 0) return null;
     return (
       <span
         className="output-size"
+        data-testid="output-size"
         title="Apparent size in recognized build folders, including protected files. Cleanup eligibility is checked separately."
       >
-        Output · {bytes === undefined ? "Unknown" : size(bytes)}
+        Output · {size(bytes)}
       </span>
     );
   }
-  function controls(rows: Project[], locked: boolean) {
-    if (progress)
-      return (
-        <button
-          data-testid="cancel-sizes"
-          onClick={() => {
-            cancel();
-            setProgress("");
-          }}
-        >
-          Cancel size check · {progress}
-        </button>
-      );
-    if (!rows.length) return null;
+  function controls(rows: Project[]) {
+    if (!rows.some(sized)) return null;
     return (
       <>
         <button
-          data-testid="measure-output"
-          disabled={locked}
-          onClick={() => void measure(rows)}
-          title="Check apparent build folder sizes in these results and sort largest first"
+          data-testid="sort-size"
+          aria-pressed={ranked}
+          onClick={() => setRanked(!ranked)}
+          title="Sort by build folder size, largest first"
         >
-          <HardDrive />
-          {sizes ? "Recheck sizes" : "Check output sizes"}
+          <ArrowDownWideNarrow />
+          Largest first
         </button>
-        {sizes && (
-          <button data-testid="clear-sizes" onClick={() => setSizes(undefined)}>
-            Largest first ×
-          </button>
+        {progress && (
+          <span className="sizing" data-testid="sizing" aria-live="polite">
+            Sizing {progress}
+          </span>
         )}
-        {error && <span role="alert">Size check unavailable. Try again.</span>}
       </>
     );
   }
-  return { ranked: !!sizes, compare, controls, label };
+  return {
+    ranked,
+    compare,
+    controls,
+    label,
+    drop,
+    sizing: !!progress,
+    // Projects being measured right now.
+    measuring: busyIds,
+    // For the indexing ring: projects measured or failed, of those sizable.
+    sizable: catalog?.filter(sized).length ?? 0,
+    settled: (catalog ?? []).filter(
+      (row) =>
+        sized(row) &&
+        (sizes.has(row.candidate.id) || failed.has(row.candidate.id)),
+    ).length,
+    failed,
+  };
 }

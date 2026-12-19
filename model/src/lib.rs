@@ -40,11 +40,29 @@ pub struct Candidate {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Counters {
     pub dirs: u64,
     pub git: u64,
     pub bytes: u64,
     pub readmes: u64,
+    /// Projects found, by kind.
+    pub projects: u64,
+    pub repositories: u64,
+    pub folders: u64,
+    /// Repositories checked in parallel, and by how many workers.
+    pub jobs: u64,
+    pub workers: u64,
+    /// Milliseconds: until the first project was found, waiting for Git
+    /// (summed over workers), publishing to the index, and in total.
+    pub first_ms: u64,
+    pub git_ms: u64,
+    pub publish_ms: u64,
+    pub total_ms: u64,
+    /// Folders left out because they are linked, unreadable or hold a
+    /// broken Git pointer (for example a worktree whose repository was
+    /// deleted). They are not projects and do not make a pass partial.
+    pub skipped: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,12 +82,22 @@ pub struct ScanEvent {
     pub outcome: ScanOutcome,
     pub counters: Counters,
     pub message: String,
+    /// Unix seconds when this pass began. A project last confirmed before
+    /// the start of the latest finished pass is stale.
+    #[serde(default)]
+    pub started: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Batch {
     pub projects: Vec<Candidate>,
     pub event: ScanEvent,
+    /// Folders outside repositories that discovery listed, with their
+    /// modification time (ms). A folder's time moves when an entry is added,
+    /// removed or renamed in it, so comparing these finds new and removed
+    /// projects without walking the root again.
+    #[serde(default)]
+    pub walked: Vec<(PathBuf, i64)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

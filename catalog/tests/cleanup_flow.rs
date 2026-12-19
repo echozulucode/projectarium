@@ -93,8 +93,10 @@ fn unselected_warnings_do_not_change_how_clean_is_confirmed() {
     let root = temp.path().join("work");
     let path = root.join("studio");
     project(&path, true);
-    // Unrecognised work inside .venv: that folder is excluded with a warning.
-    fs::write(path.join(".venv/notes.txt"), "keep").unwrap();
+    // A tracked file inside node_modules: that folder is excluded with a
+    // warning. (A Python environment is deleted whole; see below.)
+    fs::write(path.join("node_modules/notes.txt"), "keep").unwrap();
+    git(&path, &["add", "-f", "node_modules/notes.txt"]);
     let cat = catalog(temp.path(), &root);
     let id = identity(&path).unwrap();
     let plan = cat
@@ -102,7 +104,7 @@ fn unselected_warnings_do_not_change_how_clean_is_confirmed() {
         .unwrap();
     assert!(!plan.warnings.is_empty(), "{plan:?}");
     assert!(plan.direct_confirmation, "{plan:?}");
-    let chosen = ids(&plan, |e| e.source.ends_with("node_modules"));
+    let chosen = ids(&plan, |e| e.source.ends_with(".venv"));
     assert_eq!(chosen.len(), 1);
     // Verified output is never confirmed as a risky item.
     assert!(cat
@@ -118,9 +120,9 @@ fn unselected_warnings_do_not_change_how_clean_is_confirmed() {
         .unwrap();
     assert!(receipt.permanent);
     assert_eq!(receipt.items[0].status, "deleted", "{receipt:?}");
-    assert!(!path.join("node_modules").exists());
+    assert!(!path.join(".venv").exists());
     assert_eq!(
-        fs::read_to_string(path.join(".venv/notes.txt")).unwrap(),
+        fs::read_to_string(path.join("node_modules/notes.txt")).unwrap(),
         "keep"
     );
     let history = cat.cleanup_history().unwrap();
@@ -450,4 +452,221 @@ fn deep_clean_keeps_items_the_recycle_bin_refuses() {
         fs::read_to_string(path.join("notes.tmp")).unwrap(),
         "scratch"
     );
+}
+
+#[test]
+fn python_environments_are_deleted_whole_by_marker_in_clean_and_deep_clean() {
+    for mode in [PreviewMode::Artifacts, PreviewMode::Squeaky] {
+        let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+        let root = temp.path().join("work");
+        let path = root.join("analysis");
+        project(&path, true);
+        // Anything inside an environment goes with it: odd names, hidden
+        // files, a nested .env, a folder named keys.
+        fs::create_dir_all(path.join(".venv/Lib/site-packages/keys")).unwrap();
+        fs::write(path.join(".venv/Lib/site-packages/keys/__init__.py"), "").unwrap();
+        fs::write(path.join(".venv/.env"), "X=1").unwrap();
+        fs::write(path.join(".venv/notes.txt"), "scratch").unwrap();
+        // A conda environment, not named like one and not ignored.
+        let conda = path.join("tools/py311");
+        fs::create_dir_all(conda.join("conda-meta")).unwrap();
+        fs::write(conda.join("conda-meta/history"), "==> 2026 <==\n").unwrap();
+        fs::write(conda.join("python.exe"), b"MZfixture").unwrap();
+        // A folder named env without a marker is ordinary project content.
+        fs::create_dir_all(path.join("env")).unwrap();
+        fs::write(path.join("env/settings.txt"), "mine").unwrap();
+        // A tracked environment stays.
+        let kept = path.join("pinned");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("pyvenv.cfg"), "home = C:\\Python312\n").unwrap();
+        git(&path, &["add", "pinned/pyvenv.cfg"]);
+        git(&path, &["commit", "-qm", "pinned"]);
+        let cat = catalog(temp.path(), &root);
+        let id = identity(&path).unwrap();
+        let plan = cat.cleanup_options(vec![id], mode).unwrap();
+        let envs = ids(&plan, |e| {
+            e.source.ends_with(".venv") || e.source.ends_with("py311")
+        });
+        assert_eq!(envs.len(), 2, "{mode:?} {plan:?}");
+        assert!(plan
+            .entries
+            .iter()
+            .filter(|e| envs.contains(&e.id))
+            .all(|e| e.recommended && e.directory));
+        assert!(!plan.entries.iter().any(|e| e.source.ends_with("pinned")));
+        let receipt = cat
+            .confirm_cleanup(plan.operation_id, envs, vec![], |_, _, _| {})
+            .unwrap();
+        assert!(
+            receipt.items.iter().all(|i| i.status == "deleted"),
+            "{receipt:?}"
+        );
+        assert!(!path.join(".venv").exists() && !conda.exists());
+        assert!(path.join("tools").is_dir());
+        assert!(path.join("env/settings.txt").exists());
+        assert!(kept.join("pyvenv.cfg").exists());
+    }
+}
+
+#[test]
+fn unity_package_cache_is_cleaned_as_one_folder() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let root = temp.path().join("work");
+    let path = root.join("game");
+    project(&path, false);
+    fs::create_dir_all(path.join("ProjectSettings")).unwrap();
+    fs::write(
+        path.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: 6000.0.1f1\n",
+    )
+    .unwrap();
+    fs::create_dir_all(path.join("Packages")).unwrap();
+    fs::write(path.join("Packages/manifest.json"), "{\"dependencies\":{}}").unwrap();
+    git(&path, &["add", "ProjectSettings", "Packages"]);
+    git(&path, &["commit", "-qm", "unity"]);
+    let cache = path.join("Library/PackageCache/com.example.tool@1.2.3");
+    fs::create_dir_all(cache.join("Editor")).unwrap();
+    fs::write(cache.join("package.json"), "{}").unwrap();
+    fs::write(cache.join("Editor/.hidden"), "x").unwrap();
+    // Library itself holds other Unity state; only the package cache goes.
+    fs::write(path.join("Library/ArtifactDB"), "db").unwrap();
+    let cat = catalog(temp.path(), &root);
+    let id = identity(&path).unwrap();
+    let plan = cat
+        .cleanup_options(vec![id], PreviewMode::Artifacts)
+        .unwrap();
+    let chosen = ids(&plan, |e| e.source.ends_with("PackageCache"));
+    assert_eq!(chosen.len(), 1, "{plan:?}");
+    let receipt = cat
+        .confirm_cleanup(plan.operation_id, chosen, vec![], |_, _, _| {})
+        .unwrap();
+    assert_eq!(receipt.items[0].status, "deleted", "{receipt:?}");
+    assert!(!path.join("Library/PackageCache").exists());
+    assert!(path.join("Library/ArtifactDB").exists());
+}
+
+#[test]
+fn next_build_output_is_cleaned_as_one_folder() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let root = temp.path().join("work");
+    let path = root.join("site");
+    project(&path, false);
+    fs::write(
+        path.join("package.json"),
+        "{\"dependencies\":{\"next\":\"15.0.0\"}}",
+    )
+    .unwrap();
+    git(&path, &["add", "package.json"]);
+    git(&path, &["commit", "-qm", "next"]);
+    fs::create_dir_all(path.join(".next/cache/webpack")).unwrap();
+    fs::write(path.join(".next/BUILD_ID"), "fixture").unwrap();
+    fs::write(path.join(".next/cache/webpack/0.pack"), vec![0u8; 64]).unwrap();
+    let cat = catalog(temp.path(), &root);
+    let id = identity(&path).unwrap();
+    let plan = cat
+        .cleanup_options(vec![id], PreviewMode::Artifacts)
+        .unwrap();
+    let chosen = ids(&plan, |e| e.source.ends_with(".next"));
+    assert_eq!(chosen.len(), 1, "{plan:?}");
+    let receipt = cat
+        .confirm_cleanup(plan.operation_id, chosen, vec![], |_, _, _| {})
+        .unwrap();
+    assert_eq!(receipt.items[0].status, "deleted", "{receipt:?}");
+    assert!(!path.join(".next").exists());
+    assert!(path.join("package.json").exists());
+}
+
+#[test]
+fn pnpm_packages_and_a_second_next_build_are_cleaned_without_touching_link_targets() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let root = temp.path().join("work");
+    let path = root.join("site");
+    fs::create_dir_all(&path).unwrap();
+    git(&path, &["init", "-q", "-b", "main"]);
+    fs::write(
+        path.join("package.json"),
+        "{\"dependencies\":{\"next\":\"16.0.0\"}}",
+    )
+    .unwrap();
+    fs::write(path.join(".gitignore"), "/node_modules\n/.next-*/\n").unwrap();
+    git(&path, &["add", "-A"]);
+    git(&path, &["commit", "-qm", "next"]);
+    // pnpm's shared store, outside the project.
+    let store = temp.path().join("store/demo");
+    fs::create_dir_all(&store).unwrap();
+    for i in 0..50 {
+        fs::write(store.join(format!("f{i}.js")), "x").unwrap();
+    }
+    // pnpm layout: package files hard-linked from the store, the package
+    // name a junction into .pnpm, and a junction straight to the store.
+    let pkg = path.join("node_modules/.pnpm/demo@1.0.0/node_modules/demo");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        path.join("node_modules/.modules.yaml"),
+        "layoutVersion: 5\n",
+    )
+    .unwrap();
+    for i in 0..50 {
+        fs::hard_link(store.join(format!("f{i}.js")), pkg.join(format!("f{i}.js"))).unwrap();
+    }
+    fs::write(pkg.join("only-here.js"), vec![0u8; 4096]).unwrap();
+    let junction = |link: &Path, target: &Path| {
+        let out = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link.to_str().unwrap().replace('/', "\\"))
+            .arg(target.to_str().unwrap().replace('/', "\\"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?} {link:?}");
+    };
+    junction(&path.join("node_modules/demo"), &pkg);
+    junction(&path.join("node_modules/store-link"), &store);
+    // A build made with another distDir, with a Turbopack-style link.
+    fs::create_dir_all(path.join(".next-prod/node_modules")).unwrap();
+    fs::write(path.join(".next-prod/BUILD_ID"), "fixture").unwrap();
+    junction(&path.join(".next-prod/node_modules/demo-1a2b"), &pkg);
+    // A folder that only starts with .next- is not a build.
+    fs::create_dir_all(path.join(".next-notes")).unwrap();
+    fs::write(path.join(".next-notes/todo.txt"), "keep").unwrap();
+    let cat = catalog(temp.path(), &root);
+    let id = identity(&path).unwrap();
+    for mode in [PreviewMode::Artifacts, PreviewMode::Squeaky] {
+        let plan = cat.cleanup_options(vec![id.clone()], mode).unwrap();
+        for name in ["node_modules", ".next-prod"] {
+            assert_eq!(
+                ids(&plan, |e| e.source.ends_with(name)).len(),
+                1,
+                "{mode:?} {plan:?}"
+            );
+        }
+        // Not a build: Clean leaves it out; Deep clean offers it only as an
+        // ignored folder, not recommended.
+        assert!(
+            plan.entries
+                .iter()
+                .all(|e| !e.source.starts_with(path.join(".next-notes"))
+                    || (mode == PreviewMode::Squeaky && !e.recommended)),
+            "{plan:?}"
+        );
+    }
+    let plan = cat
+        .cleanup_options(vec![id], PreviewMode::Artifacts)
+        .unwrap();
+    let chosen = ids(&plan, |e| {
+        e.source.ends_with("node_modules") || e.source.ends_with(".next-prod")
+    });
+    let receipt = cat
+        .confirm_cleanup(plan.operation_id, chosen, vec![], |_, _, _| {})
+        .unwrap();
+    assert!(
+        receipt.items.iter().all(|i| i.status == "deleted"),
+        "{receipt:?}"
+    );
+    assert!(!path.join("node_modules").exists());
+    assert!(!path.join(".next-prod").exists());
+    assert!(path.join(".next-notes/todo.txt").exists());
+    // Link targets outside the folder are untouched.
+    for i in 0..50 {
+        assert!(store.join(format!("f{i}.js")).exists());
+    }
 }

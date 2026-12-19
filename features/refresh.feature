@@ -13,6 +13,12 @@ Feature: Keeping the library current
       | canceled    |
       | offline     |
 
+  @indexing
+  Scenario: A refresh in progress keeps projects usable
+    Given a root has known projects that are current
+    When a refresh is running
+    Then the known projects stay current until the refresh ends
+
   Scenario: Manual refresh
     Given projects have been renamed, added and removed
     When a refresh succeeds

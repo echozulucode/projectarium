@@ -53,3 +53,10 @@ Feature: Recover a reviewed project without altering the original
     Then the failed item remains available in the summary
     And no new ZIP has been created
     And reviewing it again requires a fresh decision
+
+  Scenario: Secrets stay out of the archive
+    Given a project has an environment file and a private key
+    When I archive the project
+    Then the review says those files are left out
+    And the archive does not contain them
+    And they stay in the project folder

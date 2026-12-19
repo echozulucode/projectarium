@@ -7,6 +7,9 @@ use std::{
     path::Path,
 };
 use walk::Entry;
+pub use walk::{
+    disposable, environment_marker, next_build, pnpm_modules, source_summary, unity_package_cache,
+};
 
 const LIMIT: usize = 100_000;
 const MAX_ITEMS: usize = 5_000;
@@ -58,46 +61,21 @@ fn context(tree: &BTreeMap<String, Entry>, path: &str) -> Option<(&'static str, 
             "package.json or pnpm-workspace.yaml",
             file(&format!("{base}package.json")) || file(&format!("{base}pnpm-workspace.yaml")),
         )),
-        "venv" | ".venv" => Some(("pyvenv.cfg", file(&format!("{path}/pyvenv.cfg")))),
         _ => None,
     }
 }
 
-/// Apparent bytes in recognized build folders. This metadata-only estimate
-/// includes tracked files and never grants cleanup permission.
+/// Apparent bytes in recognized build folders and environments. This
+/// listing-only estimate includes tracked files and never grants cleanup
+/// permission.
 pub fn output_bytes(c: &Candidate, canceled: &dyn Fn() -> bool) -> Res<u64> {
     if !matches!(c.kind, DiscoveryKind::Git | DiscoveryKind::Nested) || identity(&c.path)? != c.id {
         return Err("Unsupported or replaced project".into());
     }
-    let tree = walk::walk_cancelable(&c.path, canceled)?;
-    let mut outputs = BTreeSet::new();
-    let mut bytes = 0u64;
-    for (path, entry) in &tree {
-        if canceled() {
-            return Err("Size check canceled".into());
-        }
-        let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
-        if outputs.contains(parent) {
-            match entry {
-                Entry::Directory => {
-                    outputs.insert(path.as_str());
-                }
-                Entry::File(n) => bytes = bytes.checked_add(*n).ok_or("Size overflow")?,
-                _ => return Err("Incomplete output folder".into()),
-            }
-        } else if let Some((_, valid)) = context(&tree, path) {
-            match entry {
-                Entry::Directory if valid => {
-                    outputs.insert(path.as_str());
-                }
-                Entry::File(_) => (),
-                _ => return Err("Unrecognized or inaccessible output folder".into()),
-            }
-        } else if matches!(entry, Entry::Block(_)) {
-            return Err("Incomplete project inspection".into());
-        }
+    if SharedPaths::configured().contains(&c.path) {
+        return Err("Checkout lies inside configured cache storage".into());
     }
-    Ok(bytes)
+    walk::output_bytes(&c.path, canceled)
 }
 
 fn sensitive(path: &str) -> bool {
@@ -144,7 +122,6 @@ fn sensitive(path: &str) -> bool {
                     | "webm"
                     | "kdbx"
                     | "bak"
-                    | "zip"
             )
         )
 }
@@ -190,6 +167,65 @@ fn inspect_tree(dir: &Path, mode: PreviewMode) -> Res<Inspection> {
         let owner = owners.get(parent).copied();
         let rule = rules.get(path);
         let evidence = rule.map(git::Rule::describe);
+        if let Entry::Environment(size) = entry {
+            if let Some(root) = owner {
+                // Inside a build folder: part of that folder's size.
+                owners.insert(path, root);
+                let item = artifacts.get_mut(root).unwrap();
+                item.bytes = item.bytes.and_then(|n| n.checked_add(*size));
+                continue;
+            }
+            let mut item = PreviewItem {
+                path: path.clone(),
+                group: "environment".into(),
+                decision: "review".into(),
+                reason: if path.rsplit('/').next() == Some("node_modules") {
+                    if walk::pnpm_modules(&dir.join(path)) {
+                        "Packages installed by pnpm, reinstalled by pnpm install. Deleted as one folder. pnpm shares most files with its store, so less space may be freed than shown; the result shows what was freed."
+                    } else {
+                        "Installed packages, reinstalled by npm install or yarn. Deleted as one folder; nothing inside is inspected."
+                    }
+                } else if path.rsplit('/').next() == Some("target") {
+                    "Cargo build output, rebuilt by cargo build. Deleted as one folder; nothing inside is inspected."
+                } else if path.rsplit('/').next().is_some_and(|n| n.starts_with(".next")) {
+                    "Next.js build output (.next, including its cache), rebuilt by next build or next dev. Deleted as one folder; nothing inside is inspected. Stop a running dev server first."
+                } else if path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case("PackageCache")) {
+                    "Unity package cache (Library/PackageCache), rebuilt by Unity from Packages/manifest.json. Deleted as one folder; nothing inside is inspected."
+                } else {
+                    "Python environment (pyvenv.cfg or conda-meta). Deleted as one folder; nothing inside is inspected."
+                }
+                .into(),
+                rule: evidence.clone(),
+                bytes: Some(*size),
+            };
+            if tracked_keys.contains(&project_path(path)) {
+                block(&mut item, "Environment folder is itself tracked by Git");
+            }
+            let prefix = format!("{}/", project_path(path));
+            if let Some(tracked) = tracked_keys
+                .range(prefix.clone()..)
+                .next()
+                .filter(|p| p.starts_with(&prefix))
+            {
+                block(
+                    &mut item,
+                    &format!("Tracked file inside the environment: {tracked}"),
+                );
+            }
+            // The folder's own name may be anything (even .env): the marker
+            // decides. Its location must still be ordinary.
+            let parent_sensitive = path.rsplit_once('/').is_some_and(|(p, _)| sensitive(p));
+            if parent_sensitive || rule.is_some_and(|r| r.negative() || !r.local) {
+                block(&mut item, "Protected location, external or negated rule");
+            }
+            if item.decision == "blocked" {
+                result
+                    .blockers
+                    .push(format!("{}: {}", item.path, item.reason));
+            }
+            result.items.push(item);
+            continue;
+        }
         if owner.is_none() && *entry == Entry::Directory {
             if let Some((marker, valid)) = context(&tree, path) {
                 let mut item = PreviewItem {

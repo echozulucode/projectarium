@@ -5,6 +5,8 @@ docs:
   - {file: docs/status.md, type: status, status: active}
   - {file: docs/research.md, type: research, status: active}
   - {file: docs/contract.md, type: contract, status: active}
+  - {file: docs/indexing.md, type: design, status: active}
+  - {file: docs/indexing-rules.md, type: requirements, status: active}
   - {file: docs/handoff.md, type: handoff, status: active}
   - {file: docs/issues.yaml, type: issues, status: active}
   - {file: docs/lessons.yaml, type: lessons, status: active}

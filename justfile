@@ -42,6 +42,10 @@ native-check: build
 benchmark:
     cargo test --locked -p catalog --test benchmark -- --ignored --nocapture
 
+# Time discovery and background checks on a disposable synthetic tree.
+index-bench: build
+    node verification/index-bench.mjs --index
+
 action-check: build
     node verification/walk.mjs --actions
     node verification/walk.mjs --recommended

@@ -45,30 +45,52 @@ pub(super) fn origin_key(home: &Path, initialize: bool) -> Res<[u8; 32]> {
 
 impl Catalog {
     pub fn observe(&self, id: &str, months: u32) -> Res<Observation> {
+        self.observe_with(id, months, false)
+    }
+    /// Observation hints, reused from the last pass while the project is
+    /// unchanged (see `analysis`). `force` measures again.
+    pub fn observe_with(&self, id: &str, months: u32, force: bool) -> Res<Observation> {
         let c = self.detail(id)?.project.candidate;
         if !(1..=120).contains(&months) {
             return Err("Choose 1 to 120 months".into());
         }
-        self.live(&c)?;
-        let (git, activity) = if self.individual(&c)? {
-            (
-                GitSignals {
-                    remote: "not_applicable".into(),
-                    ..Default::default()
-                },
-                activity::assess_individual(&c, months, evidence::now()?)?,
-            )
-        } else {
-            activity::observe(&c, months, evidence::now()?, &self.origin_key)?
+        if self.folder(&c.id)? != c.path {
+            return Err("Catalog path changed. Refresh first.".into());
+        }
+        // Activity older than the window cannot change with the calendar.
+        let window = i64::from(months) * 31 * 24 * 60 * 60;
+        let timeless = |o: &Observation| {
+            let latest = o
+                .activity
+                .last_write
+                .max(o.activity.last_commit)
+                .max(o.activity.folder_modified);
+            latest.is_some_and(|t| t < evidence::now().unwrap_or(0) - window - 24 * 60 * 60)
         };
-        self.live(&c)?;
-        let protected = actions::check_keep(&c.path).is_err() || locations::inventory_only(&c.path);
-        Ok(Observation {
-            id: c.id,
-            git,
-            activity,
-            protected,
-        })
+        let mut o = self.analyzed(&c, &format!("observe:{months}"), force, timeless, || {
+            self.live(&c)?;
+            let (git, activity) = if self.individual(&c)? {
+                (
+                    GitSignals {
+                        remote: "not_applicable".into(),
+                        ..Default::default()
+                    },
+                    activity::assess_individual(&c, months, evidence::now()?)?,
+                )
+            } else {
+                activity::observe(&c, months, evidence::now()?, &self.origin_key)?
+            };
+            self.live(&c)?;
+            Ok(Observation {
+                id: c.id.clone(),
+                git,
+                activity,
+                protected: false,
+            })
+        })?;
+        // Cheap and safety related: always current.
+        o.protected = actions::check_keep(&c.path).is_err() || locations::inventory_only(&c.path);
+        Ok(o)
     }
     pub fn archive_summary(&self, id: &str) -> Res<serde_json::Value> {
         let (c, members, state, optional) = self.snapshot(id)?;

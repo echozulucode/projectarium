@@ -134,6 +134,46 @@ fn bounded(path: &Path, counters: &mut Counters) -> Option<(String, bool)> {
     Some((body, meta.len() > CAP))
 }
 
+/// Recognize a common license from its standard wording. Words only:
+/// case, punctuation, line breaks and the copyright line do not matter.
+pub fn recognize(body: &str) -> Option<&'static str> {
+    let words = body
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '.')
+        .map(|w| w.trim_matches('.'))
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let has = |phrase: &str| words.contains(phrase);
+    if has("apache license") && (has("version 2.0 january 2004") || has("licensed under the apache license version 2.0")) {
+        Some("Apache-2.0")
+    } else if has("permission is hereby granted free of charge to any person obtaining a copy")
+        && has("the above copyright notice and this permission notice shall be included")
+    {
+        Some("MIT")
+    } else if has("permission to use copy modify and or distribute this software for any purpose with or without fee is hereby granted")
+        || has("permission to use copy modify and distribute this software for any purpose with or without fee is hereby granted")
+    {
+        Some("ISC")
+    } else if has("redistribution and use in source and binary forms with or without modification are permitted") {
+        Some(if has("neither the name of") || has("the name of the copyright holder nor") {
+            "BSD-3-Clause"
+        } else {
+            "BSD-2-Clause"
+        })
+    } else if has("mozilla public license version 2.0") {
+        Some("MPL-2.0")
+    } else if has("gnu general public license") && has("version 3 29 june 2007") && !has("gnu lesser general public license") && !has("gnu affero") {
+        Some("GPL-3.0")
+    } else if has("gnu general public license") && has("version 2 june 1991") {
+        Some("GPL-2.0")
+    } else if has("this is free and unencumbered software released into the public domain") {
+        Some("Unlicense")
+    } else {
+        None
+    }
+}
+
 impl Documents {
     pub fn stamps(&self) -> (String, String) {
         (
@@ -141,7 +181,8 @@ impl Documents {
             if self.incomplete {
                 String::new()
             } else {
-                stamp(&self.licenses)
+                // The recognizer version: newer rules read licenses again.
+                format!("t2:{}", stamp(&self.licenses))
             },
         )
     }
@@ -194,16 +235,35 @@ impl Documents {
                 labels.insert(label.to_owned());
                 found = true;
             }
-            if !found {
+            let text = if found { None } else { recognize(&body) };
+            if let Some(id) = text {
+                labels.insert(id.to_owned());
+            } else if !found {
                 labels.insert("unrecognized".to_string());
             }
-            evidence.push(if found {
-                format!("{name} (SPDX declaration)")
-            } else {
-                name.to_string()
+            evidence.push(match (found, text) {
+                (true, _) => format!("{name} (SPDX declaration)"),
+                (false, Some(id)) => format!("{name} ({id} text)"),
+                _ => name.to_string(),
             });
         }
-        let label = if labels.len() > 1 {
+        // LICENSE-MIT beside LICENSE-APACHE offers a choice of licenses.
+        let dual = labels.len() > 1
+            && self.licenses.len() == labels.len()
+            && !labels.iter().any(|l| l == "unrecognized" || l == "custom")
+            && self.licenses.iter().all(|p| {
+                let n = p
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_ascii_uppercase();
+                ["LICENSE-", "LICENCE-", "COPYING-"]
+                    .iter()
+                    .any(|prefix| n.starts_with(prefix))
+            });
+        let label = if dual {
+            labels.into_iter().collect::<Vec<_>>().join(" OR ")
+        } else if labels.len() > 1 {
             "conflicting".into()
         } else {
             labels.pop_first().unwrap()

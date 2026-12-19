@@ -125,3 +125,42 @@ The cleanup dialog opens as soon as it is asked for and shows progress until its
 ## PA-8.4 · Recycle Bin for Deep clean (owner approved, 2026-12-19)
 
 Deep clean sends what only `.gitignore` names (entries that are not verified build output) to the Windows Recycle Bin through `IFileOperation` with `FOFX_RECYCLEONDELETE`, silent and without confirmation, on a dedicated COM apartment thread. Verified build output, in either scope, is still deleted permanently. Each item is revalidated immediately before the call (file pin or folder snapshot, local rule, Git state, keep marker, protected locations). The shell call is path based, so a short window remains between that check and the move. A progress sink refuses the delete when Windows signals it would not recycle (no `TSF_DELETE_RECYCLE_IF_POSSIBLE`), so a too-large item, a disabled bin or an unsupported drive leaves the item in place and reports it as not cleaned. If Windows still deletes without a Recycle Bin item, the receipt says so. Receipt status `recycled` with zero reclaimed bytes; history shows "In the Recycle Bin". No new quarantine is created by the desktop. Not yet done from the PA-8.4 plan: Restore and Release for legacy quarantine in history, v2 receipts with a `disposition` field, and the volume fixtures (small bin quota, FAT32 VHD, junction, 100k files, upgrade from 0.2.1). Rust tests use a simulated bin (`simulate_recycle_bin`); one ignored test exercises the real bin.
+
+## Indexing · fast list, saved checks, per-project freshness (2026-12-19)
+
+Full process and metrics: [indexing](indexing.md).
+
+- `discovery::scan_streaming(root, excluded, cancel, progress, found)` hands each folder with a Git marker to one of 8 workers and calls `found` with each finished repository's projects. `discovery::scan` is the same with no callback. Project order in a `Batch` is by path.
+- `index::Publisher` (`begin`, `add`, `finish`) publishes in short transactions while discovery runs. Membership is added as projects are confirmed and pruned only by a complete pass. `index::publish` is unchanged for whole batches.
+- `ScanEvent.started` (Unix seconds) and new `Counters` fields (`projects`, `repositories`, `folders`, `jobs`, `workers`, `first_ms`, `git_ms`, `publish_ms`, `total_ms`) are serde-defaulted, so older saved events still load.
+- Freshness: `ProjectSummary.stale` is true when the root is unavailable or never confirmed, or the project's `checked` time is before the start of the root's latest finished pass (complete, partial or canceled). A `scanning` event keeps the previous state. Seconds resolution: a project confirmed in the same second a pass starts counts as confirmed.
+- Saved analysis: table `analysis(checkout, kind, stamp, measured, ms, value)`, created on first use without changing `user_version`, so an older build still opens the catalog. Kinds `observe:<months>` and `output`. Reuse rules and the stamp are in [indexing](indexing.md#3-and-4-saved-checks-and-sizes). `Observation.protected` is always computed fresh. Cleanup forgets saved results for the projects it touched.
+- Commands: `observe` and `output_bytes` take optional `force`; new `reindex { project?, root? }` and `index_metrics`. Event `analysis-changed` carries checkout IDs the watcher saw change. CLI: `projectarium index [--force] [ROOT_ID]`.
+- `Catalog::refresh_project(id)` rechecks one Git project and its subtree (folder projects: the folder only) without pruning; the next full pass reconciles removals. `Catalog::watch_with(progress, changed)` routes events as described in [indexing](indexing.md#watcher).
+- New roots from the desktop picker use `folders` and `nested` on. Cleanup review no longer treats `*.zip` as data-like; a ZIP named by `.gitignore` is an ordinary ignored file.
+
+## Python environments are one unit (owner request, 2026-12-19)
+
+- Recognized by marker, not name: a folder below the project root holding a regular `pyvenv.cfg` (venv, virtualenv, uv) or a `conda-meta` folder with a regular `history` file (conda). A folder named `env` or `venv` without a marker is ordinary content.
+- `preview::walk` records it as `Entry::Environment(bytes)` from a metadata-only walk and lists nothing inside; a link, junction or unreadable folder inside makes it `Block`. `inspect_tree` reports one item, group `environment`, decision `review`, in both Clean and Deep clean, at any depth, with or without a `.gitignore` rule. It is blocked when the folder or anything inside it is tracked, its parent is a protected location, or the matching rule is negated or external.
+- Engine: `directory_choice` accepts `environment` items without a rule; it checks the keep marker, tracked paths, configured roots inside it, and `trees::inspect_environment` (protected and shared locations, then a summary of file count, bytes and newest modification time; no file is opened). Environments are `recommended`, so Deep clean deletes them permanently like other build output rather than recycling.
+- Delete: `trees::delete_environment` re-summarizes and compares, opens every member for deletion first (a running interpreter or a locked file stops it before anything is removed), then deletes deepest first by handle. Links fail closed. A file with other hard links (conda's package cache) loses only this name.
+- Late changes still stop the batch: any change to the project's review, such as a new file or a replaced member, blocks the item, as for other build output.
+
+## Startup catch-up, listing-only sizes, secrets and locks (2026-12-19)
+
+- `Catalog::catch_up(progress) -> CatchUp { rescanned, changed, unchanged, ms }`; desktop command `catch_up`, CLI `projectarium catch-up`. The UI calls it at startup instead of `scan`.
+- `Batch.walked` (serde default) lists folders outside repositories with their modified time (ms); a complete pass saves them in table `walked(root, path, mtime)`, created on first use. `discovery::modified_ms`.
+- Analysis stamp adds one level inside top-level `target`/`node_modules` and `preview::source_summary` (count, bytes, newest time; listing only). `analyzed` takes a `timeless` predicate; time expiry is gone except for observations with activity inside the window (24 h). `index::cache_stamps`.
+- `preview::output_bytes` is listing-only (`walk::output_bytes`), includes Python environments and Unity `Library/PackageCache` (`preview::unity_package_cache`, `preview::disposable`); a repository inside a build folder is counted.
+- Every index connection has a 15 s busy timeout. Cleanup review and execution take `actions.lock` (waits up to 120 s) instead of the index writer lock.
+- `ArchivePlan.secrets`; `catalog::archive::secret(path)`. Secrets are always omitted and recorded in `ArchiveReceipt.excluded`; restore verification skips the Git status summary only when secrets were omitted. Removal refuses an archive that omitted secrets.
+
+- Write transactions in `index` begin immediate. `index::rules` / `index::set_rules` record a rules version per root; `catalog::RULES` (2). A complete scan records it; `catch_up` rescans roots below it and reports them in `CatchUp.outdated`.
+- `index::metadata::recognize(text)` labels standard license wordings; multiple `LICENSE-*` files with different recognized licenses read "A OR B". License stamps start with `t2:`.
+- Discovery skips Unity `Library` (beside `ProjectSettings/ProjectVersion.txt`), `PackageCache` and Python/conda environments.
+- UI `useOutputSizes` keeps one queue per epoch and exposes `measuring` (ids in flight).
+
+- `Counters.skipped`: folders left out as linked, unreadable or with a broken Git pointer. Subtree errors no longer make a pass partial.
+- `Catalog::remove_missing_below(path)`, `index::remove_projects`, `index::touch_walked`. The watcher drops projects that vanished instead of rescanning, and rate-limits its rescans (3 minutes, `PROJECTARIUM_RESCAN_GAP_MS`).
+- `preview::next_build(dir)`; `.next` joins `preview::disposable`.

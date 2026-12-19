@@ -2,12 +2,13 @@ use super::*;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use std::{
     collections::HashSet,
-    sync::mpsc,
+    sync::{mpsc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 
 pub struct Watcher(Arc<AtomicBool>);
+
 impl Drop for Watcher {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release)
@@ -16,6 +17,15 @@ impl Drop for Watcher {
 
 // The queue stores one dirty bit. Rename, dropped events and overflow all request
 // reconciliation, never a removal inferred from a file event.
+/// Least time between two rescans the watcher starts: 3 minutes, or
+/// `PROJECTARIUM_RESCAN_GAP_MS` (tests).
+fn rescan_gap() -> Duration {
+    std::env::var("PROJECTARIUM_RESCAN_GAP_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(180), Duration::from_millis)
+}
+
 fn relevant(event: notify::Result<Event>) -> bool {
     let Ok(e) = event else { return true };
     if e.need_rescan() {
@@ -53,17 +63,97 @@ fn relevant(event: notify::Result<Event>) -> bool {
     }
 }
 
+/// Changes collected between two watcher ticks.
+#[derive(Default)]
+struct Changes {
+    /// Paths of events that may change discovery or catalog metadata.
+    discovery: HashSet<PathBuf>,
+    /// Paths of any other event: they only make saved sizes and hints old.
+    touched: HashSet<PathBuf>,
+    /// Lost events or overflow: reconcile every root.
+    everything: bool,
+    /// When the last event arrived.
+    latest: Option<Instant>,
+}
+
+fn collect(changes: &Mutex<Changes>, event: notify::Result<Event>) {
+    let Ok(mut c) = changes.lock() else { return };
+    c.latest = Some(Instant::now());
+    let paths = match &event {
+        Ok(e) if !e.need_rescan() && !e.paths.is_empty() => e.paths.clone(),
+        Ok(e) if matches!(e.kind, EventKind::Access(_)) => return,
+        _ => {
+            c.everything = true;
+            return;
+        }
+    };
+    if matches!(event.as_ref().map(|e| e.kind), Ok(EventKind::Access(_))) {
+        return;
+    }
+    let relevant = relevant(event);
+    for p in paths {
+        if relevant {
+            c.discovery.insert(p);
+        } else if !locations::sensitive(&p) {
+            c.touched.insert(p);
+        }
+    }
+}
+
+/// Inside a known project, only these change what discovery and the
+/// catalog record; anything else just makes saved sizes and hints old.
+fn metadata_change(project: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(project) else {
+        return true;
+    };
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    match parts.as_slice() {
+        [] => true,
+        [name] => {
+            matches!(name.as_str(), "readme.md" | ".gitmodules" | ".git")
+                || name.starts_with("licen")
+                || name.starts_with("copying")
+        }
+        [first, ..] if first == ".git" => true,
+        // A repository created deeper inside may be a nested checkout.
+        [.., last] => last == ".git",
+    }
+}
+
+/// The deepest known project containing `path`, if any.
+fn owner<'a>(projects: &'a [(PathBuf, String)], path: &Path) -> Option<&'a (PathBuf, String)> {
+    projects
+        .iter()
+        .filter(|(p, _)| path.starts_with(p))
+        .max_by_key(|(p, _)| p.as_os_str().len())
+}
+
 impl Catalog {
     pub fn watch(&self, progress: Arc<Progress<'static>>) -> Res<Watcher> {
+        self.watch_with(progress, Arc::new(|_| {}))
+    }
+    /// Watch every root. Changes inside a known project mark its saved
+    /// analysis old and call `changed`; Git and README changes recheck that
+    /// project only; anything else rescans the root it belongs to.
+    pub fn watch_with(
+        &self,
+        progress: Arc<Progress<'static>>,
+        changed: Arc<dyn Fn(Vec<String>) + Send + Sync>,
+    ) -> Res<Watcher> {
         let cat = self.clone();
+        self.analysis_watching();
+        let changes = Arc::new(Mutex::new(Changes::default()));
+        let incoming = changes.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let handle = Watcher(stop.clone());
         let (send, recv) = mpsc::sync_channel(1);
         let mut backend = RecommendedWatcher::new(
             move |e| {
-                if relevant(e) {
-                    let _ = send.try_send(());
-                }
+                collect(&incoming, e);
+                let _ = send.try_send(());
             },
             Config::default().with_follow_symlinks(false),
         )
@@ -76,6 +166,14 @@ impl Catalog {
                 let mut dirty = None;
                 let mut offline = HashSet::new();
                 let mut reconnect = HashSet::new();
+                let mut projects: Vec<(PathBuf, String)> = Vec::new();
+                let mut projects_at = Instant::now();
+                let mut recheck = HashSet::<String>::new();
+                let mut scoped = HashSet::<String>::new();
+                let mut all = false;
+                let gap = rescan_gap();
+                let mut last_scan: Option<Instant> = None;
+
                 // Some OS backends can silently drop a burst of notifications.
                 let mut reconcile = Instant::now() + Duration::from_secs(900);
                 while !stop.load(Ordering::Acquire) {
@@ -97,6 +195,7 @@ impl Catalog {
                                 reconnect.extend(offline.difference(&missing).cloned());
                                 if missing.difference(&offline).next().is_some() {
                                     dirty = Some(Instant::now());
+                                    all = true;
                                 }
                                 offline = missing;
                             }
@@ -106,6 +205,7 @@ impl Catalog {
                                 } else {
                                     let _ = backend.unwatch(p);
                                     dirty = Some(Instant::now());
+                                    all = true;
                                     false
                                 }
                             });
@@ -120,13 +220,135 @@ impl Catalog {
                     }
                     if Instant::now() >= reconcile {
                         dirty.get_or_insert_with(Instant::now);
+                        all = true;
                         reconcile = Instant::now() + Duration::from_secs(900);
                     }
-                    if recv.recv_timeout(Duration::from_millis(80)).is_ok() {
-                        dirty.get_or_insert_with(Instant::now);
+                    let _ = recv.recv_timeout(Duration::from_millis(80));
+                    // Let a burst (a build, a checkout) settle first.
+                    let settled = changes.lock().ok().and_then(|mut c| {
+                        c.latest
+                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(400))
+                            .then(|| std::mem::take(&mut *c))
+                    });
+                    if let Some(c) = settled {
+                        if c.everything {
+                            dirty.get_or_insert_with(Instant::now);
+                        }
+                        if !c.discovery.is_empty() || !c.touched.is_empty() {
+                            if projects.is_empty() || projects_at.elapsed() > Duration::from_secs(5)
+                            {
+                                projects = cat
+                                    .search(Query::default())
+                                    .map(|rows| {
+                                        rows.into_iter()
+                                            .map(|r| (r.candidate.path, r.candidate.id))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                projects_at = Instant::now();
+                            }
+                            let mut touched = HashSet::new();
+                            let mut removed = false;
+                            for p in &c.touched {
+                                if let Some((_, id)) = owner(&projects, p) {
+                                    touched.insert(id.clone());
+                                }
+                            }
+                            for p in &c.discovery {
+                                match owner(&projects, p) {
+                                    Some((path, id)) if !metadata_change(path, p) => {
+                                        touched.insert(id.clone());
+                                    }
+                                    Some((path, id)) if p != path => {
+                                        touched.insert(id.clone());
+                                        recheck.insert(id.clone());
+                                    }
+                                    // Something outside every project left (moved
+                                    // or deleted): drop projects that went with
+                                    // it, no scan of the root.
+                                    _ if fs::symlink_metadata(p).is_err()
+                                        && cat.remove_missing_below(p).is_ok() =>
+                                    {
+                                        removed = true;
+                                    }
+                                    _ => {
+                                        dirty.get_or_insert_with(Instant::now);
+                                        if let Ok(roots) = cat.visible_roots() {
+                                            match roots.iter().find(|r| p.starts_with(&r.path)) {
+                                                Some(r) => {
+                                                    scoped.insert(r.id.clone());
+                                                }
+                                                None => all = true,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if removed {
+                                if let Ok(states) = cat.roots() {
+                                    for s in states {
+                                        progress(s.last);
+                                    }
+                                }
+                            }
+                            if !touched.is_empty() {
+                                let ids: Vec<String> = touched.into_iter().collect();
+                                cat.changed(ids.clone());
+                                changed(ids);
+                            }
+                        }
                     }
-                    if dirty.is_some_and(|t| t.elapsed() >= Duration::from_millis(250)) {
-                        match cat.scan(None, false, &*progress) {
+                    if !recheck.is_empty() && dirty.is_none() {
+                        let ids: Vec<String> = recheck.iter().cloned().collect();
+                        for id in ids {
+                            match cat.refresh_project(&id, &*progress) {
+                                Err(e) if e.starts_with("Catalog busy") => break,
+                                Err(_) => {
+                                    recheck.remove(&id);
+                                    // Deleted: drop it without a scan. Replaced
+                                    // or unreadable: let the root decide.
+                                    let gone = projects
+                                        .iter()
+                                        .find(|(_, i)| *i == id)
+                                        .map(|(p, _)| p.clone())
+                                        .filter(|p| fs::symlink_metadata(p).is_err());
+                                    match gone.map(|p| cat.remove_missing_below(&p)) {
+                                        Some(Ok(_)) => {
+                                            if let Ok(states) = cat.roots() {
+                                                for s in states {
+                                                    progress(s.last);
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            dirty.get_or_insert_with(Instant::now);
+                                            all = true;
+                                        }
+                                    }
+                                }
+                                Ok(_) => {
+                                    recheck.remove(&id);
+                                }
+                            }
+                        }
+                    }
+                    // Rescans the watcher starts are rate-limited: a busy
+                    // tree (assets moving, builds) is reconciled at most once
+                    // per interval, with the latest changes.
+                    if dirty.is_some_and(|t| t.elapsed() >= Duration::from_millis(250))
+                        && last_scan.is_none_or(|t| t.elapsed() >= gap)
+                    {
+                        last_scan = Some(Instant::now());
+                        let target = if all || scoped.len() != 1 {
+                            None
+                        } else {
+                            scoped.iter().next().cloned()
+                        };
+                        let result = match &target {
+                            Some(id) => cat.scan(Some(id.clone()), false, &*progress),
+                            None => cat.scan(None, false, &*progress),
+                        };
+                        match result {
                             Err(e) if e.starts_with("Catalog busy") => dirty = Some(Instant::now()),
                             Err(message) => {
                                 progress(ScanEvent {
@@ -134,11 +356,19 @@ impl Catalog {
                                     message,
                                     ..Default::default()
                                 });
-                                dirty = None
+                                dirty = None;
+                                scoped.clear();
+                                all = false;
                             }
                             Ok(_) => {
                                 dirty = None;
-                                reconnect.clear();
+                                scoped.clear();
+                                all = false;
+                                recheck.clear();
+                                projects.clear();
+                                if target.is_none() {
+                                    reconnect.clear();
+                                }
                             }
                         }
                     } else if dirty.is_none() && !reconnect.is_empty() {

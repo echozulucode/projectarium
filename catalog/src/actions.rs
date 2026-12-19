@@ -87,12 +87,16 @@ fn revision_hint(evidence: &Evidence) -> String {
 // Offer only a folder containing a tracked blocker observed by this draft.
 // No caller-provided relative path is accepted.
 fn tracked_parent(report: &ProjectPreview) -> Option<(PathBuf, String)> {
-    let item = report
-        .inspection
-        .items
-        .iter()
-        .find(|item| item.group == "protected" && item.reason == "Tracked by Git")?;
-    let file = report.path.join(&item.path);
+    let relative = report.inspection.items.iter().find_map(|item| {
+        if item.group == "protected" && item.reason == "Tracked by Git" {
+            Some(item.path.clone())
+        } else {
+            item.reason
+                .strip_prefix("Tracked file inside the environment: ")
+                .map(String::from)
+        }
+    })?;
+    let file = report.path.join(relative);
     let path = file.parent()?.components().collect::<PathBuf>();
     if !path.starts_with(&report.path)
         || path == report.path
@@ -256,10 +260,39 @@ impl Catalog {
             .iter()
             .find(|i| {
                 i.path == relative
-                    && matches!(i.group.as_str(), "artifact" | "ignored_folder")
+                    && matches!(
+                        i.group.as_str(),
+                        "artifact" | "ignored_folder" | "environment"
+                    )
                     && i.decision == "review"
             })
             .ok_or("Folder is protected")?;
+        if item.group == "environment" {
+            // Recognized by its marker; deleted whole in Clean and Deep clean
+            // without an ignore rule or a look inside. Tracked files and keep
+            // markers still protect it.
+            check_keep(&source)?;
+            if self
+                .configured()?
+                .iter()
+                .any(|r| r.path.starts_with(&source))
+            {
+                return Err("A configured location lies inside this environment".into());
+            }
+            let key = relative.to_lowercase();
+            let prefix = format!("{key}/");
+            if tracked(root, report.head.is_some())?
+                .iter()
+                .any(|p| p == &key || p.starts_with(&prefix) || key.starts_with(&format!("{p}/")))
+            {
+                return Err("Tracked files must stay in place".into());
+            }
+            let tree = trees::inspect_environment(root, relative)?;
+            if Some(tree.bytes) != item.bytes {
+                return Err("Environment changed during inspection. Review again.".into());
+            }
+            return Ok(tree);
+        }
         let scratch = item.group == "ignored_folder";
         // Avoid a fresh set of Git subprocesses for every unrelated ignored
         // directory. No independent file evidence means no possible choice.
@@ -313,7 +346,7 @@ impl Catalog {
         if !cfg!(windows) {
             return Err("Quarantine requires Windows NTFS".into());
         }
-        let _guard = self.writer()?;
+        let _guard = self.action_lock()?;
         self.storage_check()?;
         let snapshot = self.preview_chunks(ids, mode, progress)?;
         let operation_id = nonce();
@@ -360,6 +393,7 @@ impl Catalog {
             let mut groups = BTreeSet::new();
             for item in &report.inspection.items {
                 if item.group == "ignored_folder"
+                    || item.group == "environment"
                     || (item.group == "artifact"
                         && matches!(
                             item.path.as_str(),
@@ -368,6 +402,13 @@ impl Catalog {
                 {
                     groups.insert(item.path.as_str());
                     if item.decision != "review" {
+                        // Say why a whole dependency or build folder stays.
+                        if item.group == "environment" && item.decision == "blocked" {
+                            pending.plan.warnings.push(format!(
+                                "{label} / {} cannot be cleaned as a whole — {}",
+                                item.path, item.reason
+                            ));
+                        }
                         continue;
                     }
                     let prefix = format!("{}/", item.path);
@@ -452,7 +493,7 @@ impl Catalog {
                 pending.plan.entries.push(CleanupEntry {
                     object_id: identity(&source)?,
                     revision_hint: revision_hint(&stamp),
-                    recommended: item.group == "artifact",
+                    recommended: matches!(item.group.as_str(), "artifact" | "environment"),
                     directory,
                     head: report.head.clone().unwrap_or_default(),
                     index_stamp: report
@@ -582,7 +623,7 @@ impl Catalog {
         if !confirmed {
             return Err("Confirm quarantine first".into());
         }
-        let _guard = self.writer()?;
+        let _guard = self.action_lock()?;
         let pending = {
             let mut slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
             Self::select_cleanup(&mut slot, &operation_id, &selected, true)?
@@ -604,7 +645,7 @@ impl Catalog {
     ) -> Res<ActionReceipt> {
         self.activate(&operation_id)?;
         let (operation_id, selected, risky) = self.refresh_draft(operation_id, selected, risky)?;
-        let _guard = self.writer()?;
+        let _guard = self.action_lock()?;
         let mut pending = {
             let mut slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
             let p = slot
@@ -787,7 +828,7 @@ impl Catalog {
         selected: Vec<String>,
         deleting: bool,
     ) -> Res<CleanupReview> {
-        let _guard = self.writer()?;
+        let _guard = self.action_lock()?;
         let mut slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
         let mut pending = Self::select_cleanup(&mut slot, &operation_id, &selected, false)?;
         let p = &mut pending;
@@ -850,7 +891,7 @@ impl Catalog {
         if !confirmed {
             return Err("Confirm permanent deletion first".into());
         }
-        let _guard = self.writer()?;
+        let _guard = self.action_lock()?;
         let mut slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
         let pending = if let Some(phrase) = confirmation {
             if !slot.as_ref().is_some_and(|p| {
@@ -877,7 +918,7 @@ impl Catalog {
         confirmation: String,
         progress: impl Fn(usize, usize, &str),
     ) -> Res<ActionReceipt> {
-        let _guard = self.writer()?;
+        let _guard = self.action_lock()?;
         let mut slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
         if !slot.as_ref().is_some_and(|p| {
             !p.deleting
@@ -892,6 +933,17 @@ impl Catalog {
     }
 
     fn execute_cleanup(
+        &self,
+        p: Pending,
+        progress: impl Fn(usize, usize, &str),
+    ) -> Res<ActionReceipt> {
+        let ids: Vec<String> = p.reports.keys().cloned().collect();
+        let result = self.execute_cleanup_inner(p, progress);
+        // Sizes and hints for these projects are measured again next pass.
+        let _ = index::cache_forget(&self.db, &ids, None);
+        result
+    }
+    fn execute_cleanup_inner(
         &self,
         mut p: Pending,
         progress: impl Fn(usize, usize, &str),
@@ -988,7 +1040,7 @@ impl Catalog {
                         .find(|i| i.path == file.relative && i.decision == "review")
                         .ok_or("Reviewed evidence missing")?;
                     match (item.group.as_str(), p.plan.mode) {
-                        ("artifact", _) => (),
+                        ("artifact" | "environment", _) => (),
                         ("ignored" | "ignored_folder", PreviewMode::Squeaky) => {
                             preview::recheck_local_rule(
                                 &report.path,
@@ -1036,11 +1088,13 @@ impl Catalog {
                         }
                         (Evidence::Directory(tree), None) if entry.recycle => {
                             trees::final_check(&report.path, &file.relative, tree, &|| {
-                                preview::recheck_local_rule(
-                                    &report.path,
-                                    &file.relative,
-                                    item.rule.as_deref().ok_or("Missing repository rule")?,
-                                )?;
+                                if item.group != "environment" || item.rule.is_some() {
+                                    preview::recheck_local_rule(
+                                        &report.path,
+                                        &file.relative,
+                                        item.rule.as_deref().ok_or("Missing repository rule")?,
+                                    )?;
+                                }
                                 check()
                             })?;
                             let outcome = self.send_to_bin(&entry.source)?;
@@ -1057,11 +1111,13 @@ impl Catalog {
                                 {
                                     return Err("Project configuration changed".into());
                                 }
-                                preview::recheck_local_rule(
-                                    &report.path,
-                                    &file.relative,
-                                    item.rule.as_deref().ok_or("Missing repository rule")?,
-                                )?;
+                                if item.group != "environment" || item.rule.is_some() {
+                                    preview::recheck_local_rule(
+                                        &report.path,
+                                        &file.relative,
+                                        item.rule.as_deref().ok_or("Missing repository rule")?,
+                                    )?;
+                                }
                                 check()
                             };
                             trees::delete_output(
@@ -1092,13 +1148,15 @@ impl Catalog {
                                             {
                                                 return Err("Project configuration changed".into());
                                             }
-                                            preview::recheck_local_rule(
-                                                &report.path,
-                                                &file.relative,
-                                                item.rule
-                                                    .as_deref()
-                                                    .ok_or("Missing repository rule")?,
-                                            )?;
+                                            if item.group != "environment" || item.rule.is_some() {
+                                                preview::recheck_local_rule(
+                                                    &report.path,
+                                                    &file.relative,
+                                                    item.rule
+                                                        .as_deref()
+                                                        .ok_or("Missing repository rule")?,
+                                                )?;
+                                            }
                                             check()
                                         },
                                     )?;

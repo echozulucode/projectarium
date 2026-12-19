@@ -28,6 +28,7 @@ async fn output_bytes(
     state: State<'_, SizeCheck>,
     run: u64,
     id: CheckoutId,
+    force: Option<bool>,
 ) -> Res<u64> {
     let cat = cat.inner().clone();
     let current = state.0.clone();
@@ -36,7 +37,7 @@ async fn output_bytes(
         if canceled() {
             return Err("Size check canceled".into());
         }
-        cat.output_bytes(&id, canceled)
+        cat.output_bytes_with(&id, force.unwrap_or(false), canceled)
     })
     .await
 }
@@ -140,7 +141,8 @@ async fn add(cat: State<'_, Catalog>) -> Res<Option<Root>> {
                     }
                     return Ok(r.root);
                 }
-                cat.add(path, false, false)
+                // Standalone folder projects and nested repositories are on by default.
+                cat.add(path, true, true)
             })
             .transpose()
     })
@@ -263,6 +265,18 @@ async fn scan(
     .await
 }
 
+/// Startup: update only what changed while the app was closed.
+#[tauri::command]
+async fn catch_up(app: AppHandle, cat: State<'_, Catalog>) -> Res<catalog::CatchUp> {
+    let cat = cat.inner().clone();
+    blocking(move || {
+        cat.catch_up(&|e| {
+            let _ = app.emit("progress", e);
+        })
+    })
+    .await
+}
+
 #[tauri::command]
 fn cancel(cat: State<'_, Catalog>) {
     cat.cancel()
@@ -281,9 +295,31 @@ async fn detail(cat: State<'_, Catalog>, id: CheckoutId) -> Res<Detail> {
 }
 
 #[tauri::command]
-async fn observe(cat: State<'_, Catalog>, id: CheckoutId, months: u32) -> Res<Observation> {
+async fn observe(
+    cat: State<'_, Catalog>,
+    id: CheckoutId,
+    months: u32,
+    force: Option<bool>,
+) -> Res<Observation> {
     let cat = cat.inner().clone();
-    blocking(move || cat.observe(&id, months)).await
+    blocking(move || cat.observe_with(&id, months, force.unwrap_or(false))).await
+}
+
+/// Forget saved sizes and hints for one project or every project of a root.
+#[tauri::command]
+async fn reindex(
+    cat: State<'_, Catalog>,
+    project: Option<CheckoutId>,
+    root: Option<RootId>,
+) -> Res<()> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.reindex(project.as_deref(), root.as_deref())).await
+}
+
+#[tauri::command]
+async fn index_metrics(cat: State<'_, Catalog>) -> Res<catalog::AnalysisMetrics> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.analysis_metrics()).await
 }
 
 #[tauri::command]
@@ -472,9 +508,15 @@ fn reveal(path: std::path::PathBuf) -> Res<()> {
 #[tauri::command]
 fn watch(app: AppHandle, cat: State<'_, Catalog>) -> Res<()> {
     let handle = app.clone();
-    let watcher = cat.watch(Arc::new(move |e| {
-        let _ = handle.emit("progress", e);
-    }))?;
+    let changed = app.clone();
+    let watcher = cat.watch_with(
+        Arc::new(move |e| {
+            let _ = handle.emit("progress", e);
+        }),
+        Arc::new(move |ids| {
+            let _ = changed.emit("analysis-changed", ids);
+        }),
+    )?;
     app.manage(std::sync::Mutex::new(watcher));
     Ok(())
 }
@@ -541,6 +583,8 @@ fn main() {
             begin_sizes,
             cancel_sizes,
             output_bytes,
+            reindex,
+            index_metrics,
             add,
             root_options,
             add_project,
@@ -561,6 +605,7 @@ fn main() {
             cancel_archive,
             forget,
             scan,
+            catch_up,
             cancel,
             search,
             detail,

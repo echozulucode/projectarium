@@ -8,13 +8,13 @@ Feature: Add a project root in one step
     Given I opened the folder picker from Add root
     When I select a new root
     Then scanning starts with Git discovery
-    And standalone README folders and nested repositories are off
+    And standalone folder projects and nested repositories are included
 
   Scenario: Change an existing root
     Given a selected root using default discovery
-    When I enable standalone README folders in Root settings
+    When I turn off standalone folder projects in Root settings
     And I save and refresh
-    Then the root includes folder projects
+    Then the root lists only Git projects
     And ignored reference repositories remain hidden
 
   @pa_7_1

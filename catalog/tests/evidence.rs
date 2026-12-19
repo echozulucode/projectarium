@@ -147,7 +147,8 @@ mod quarantine_tests {
         assert!(c
             .apply_cleanup(op.clone(), "YES".into(), |_, _, _| {})
             .is_err());
-        let initial = identity(&path.join(LOCK)).unwrap();
+        // target is moved as one folder.
+        let initial = identity(&path.join("target")).unwrap();
         let result = c
             .apply_cleanup(op.clone(), review.phrase.clone(), |_, _, _| {})
             .unwrap();
@@ -156,15 +157,12 @@ mod quarantine_tests {
             identity(&result.items[0].entry.destination).unwrap(),
             initial
         );
-        assert!(!path.join(LOCK).exists());
-        assert_eq!(
-            fs::read_to_string(path.join("target/personal.txt")).unwrap(),
-            "unique"
-        );
+        assert!(!path.join("target").exists());
         let e = &result.items[0].entry;
+        // A quarantined folder opens at the folder itself.
         assert_eq!(
             c.cleanup_folder(&op, &e.id, &e.object_id).unwrap(),
-            result.receipt_path.parent().unwrap()
+            e.destination
         );
         let ledger = fs::read_to_string(result.receipt_path).unwrap();
         assert_eq!(ledger.lines().count(), 3);
@@ -221,8 +219,9 @@ mod quarantine_tests {
     #[test]
     fn partial_move_does_not_overwrite_and_stops() {
         let (_t, c, id, path) = fixture();
-        fs::create_dir_all(path.join("target/release")).unwrap();
-        fs::write(path.join("target/release/.cargo-lock"), "").unwrap();
+        // A second whole folder: a Python environment beside target.
+        fs::create_dir_all(path.join(".venv")).unwrap();
+        fs::write(path.join(".venv/pyvenv.cfg"), "version = 3.12.1\n").unwrap();
         let draft = c.cleanup_options(vec![id], PreviewMode::Artifacts).unwrap();
         assert_eq!(draft.entries.len(), 2);
         let selected = draft.entries.iter().map(|e| e.id.clone()).collect();
@@ -570,6 +569,7 @@ mod folder_cleanup {
                     }
                 })
                 .unwrap();
+            drop(lock.borrow_mut().take());
             assert_eq!(receipt.items[0].status, "blocked", "{change}: {receipt:?}");
             assert_eq!(receipt.items[1].status, "skipped");
             assert!(receipt
@@ -707,13 +707,14 @@ mod folder_cleanup {
             )
         };
         let first = draft();
-        fs::write(&file, format!("{lock}\n")).unwrap();
+        // node_modules is one folder: a change inside it stops the batch.
+        fs::write(path.join("node_modules/late.js"), "x").unwrap();
         assert!(confirm(first).is_err());
         assert!(path.join(".venv").is_dir() && path.join("node_modules").is_dir());
         let result = confirm(draft()).unwrap();
         assert_eq!(result.items.len(), 2);
         assert!(result.items.iter().all(|item| item.status == "quarantined"));
-        assert_eq!(fs::read_to_string(file).unwrap(), format!("{lock}\n"));
+        assert_eq!(fs::read_to_string(file).unwrap(), format!("{lock} "));
     }
 
     #[test]
@@ -721,15 +722,23 @@ mod folder_cleanup {
         let (_temp, cat, id, path) = fixture(true);
         for mode in [PreviewMode::Squeaky, PreviewMode::Artifacts] {
             if mode == PreviewMode::Artifacts {
-                fs::write(path.join(".venv/notes.txt"), "keep").unwrap();
+                // A tracked file in node_modules excludes that folder with
+                // a warning; the Python environment is deleted whole.
+                fs::write(path.join("node_modules/notes.txt"), "keep").unwrap();
+                git(&path, &["add", "-f", "node_modules/notes.txt"]);
             }
             let plan = cat.cleanup_options(vec![id.clone()], mode).unwrap();
             // PA-8.1: only selectable entries decide how cleanup is confirmed.
             assert_eq!(plan.direct_confirmation, mode == PreviewMode::Artifacts);
+            let folder = if mode == PreviewMode::Artifacts {
+                ".venv"
+            } else {
+                "node_modules"
+            };
             let entry = plan
                 .entries
                 .iter()
-                .find(|e| e.source.ends_with("node_modules"))
+                .find(|e| e.source.ends_with(folder))
                 .unwrap();
             assert!(entry.recommended);
             if mode == PreviewMode::Squeaky {
@@ -767,7 +776,7 @@ mod folder_cleanup {
                     .unwrap();
                 assert_eq!(receipt.items[0].status, "deleted", "{receipt:?}");
                 assert!(!entry.source.exists());
-                assert!(path.join(".venv/notes.txt").exists());
+                assert!(path.join("node_modules/notes.txt").exists());
             }
         }
     }
@@ -880,10 +889,14 @@ mod folder_cleanup {
             let plan = cat
                 .cleanup_options(vec![id], PreviewMode::Artifacts)
                 .unwrap();
-            assert!(plan
-                .entries
-                .iter()
-                .all(|e| !e.source.starts_with(path.join("node_modules"))));
+            // A new file or a removed rule is part of the whole folder; a
+            // keep marker or a tracked file still excludes it.
+            if !matches!(change, "new" | "rule") {
+                assert!(plan
+                    .entries
+                    .iter()
+                    .all(|e| !e.source.starts_with(path.join("node_modules"))));
+            }
         }
     }
     #[test]

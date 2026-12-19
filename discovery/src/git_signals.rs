@@ -216,6 +216,8 @@ pub fn signals_with_history(
         cancel: &cancel,
         progress: &|_| {},
         git: git_executable(),
+        jobs: None,
+        visited: None,
         batch: Batch::default(),
     };
     let mut request = |args: &[&str]| -> Option<String> {

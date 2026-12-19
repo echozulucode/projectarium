@@ -3,7 +3,7 @@ type: status
 ---
 # Projectarium status
 
-M1–M5, PA-6.1 through PA-6.7, PA-7.1 through PA-7.5 and [PA-8.1](#pa-81-cleanup-without-typed-codes) are integrated on Windows. Verified ZIP and restore are available for supported projects. See [run instructions](../README.md) and the latest fixture results below. Desktop file quarantine and whole-checkout quarantine each require separate confirmation. CLI and MCP remain read-only. See [PA-7.5](#pa-75-permanent-build-cleanup) and the [productivity review](#productivity-review-for-pa-7).
+M1–M5, PA-6.1 through PA-6.7, PA-7.1 through PA-7.5, [PA-8.1](#pa-81-cleanup-without-typed-codes) and the [indexing rework](#fast-first-list-and-background-indexing-2026-12-19) are integrated on Windows. Verified ZIP and restore are available for supported projects. See [run instructions](../README.md) and the latest fixture results below. Desktop file quarantine and whole-checkout quarantine each require separate confirmation. CLI and MCP remain read-only. See [PA-7.5](#pa-75-permanent-build-cleanup) and the [productivity review](#productivity-review-for-pa-7).
 
 ## M1 catalog
 
@@ -408,4 +408,121 @@ What ran on Windows build 26300: fmt, workspace Clippy `-D warnings` and `cargo 
 Not done yet from the PA-8.4 plan: Restore and Release for legacy quarantine in history, v2 receipts with a `disposition` field, staging by handle before recycling, and the volume fixtures (small bin quota, FAT32 VHD, junction, 100k-file tree, upgrade from a 0.2.1 catalog with quarantine). The refusal path is covered only by the simulated bin; a real too-large item was not tested.
 
 Next gate: owner review in the app of PA-8.1 and this slice, then the rest of PA-8.4 or PA-8.2.
+
+
+## Fast first list and background indexing (2026-12-19)
+
+Owner feedback after trying a large root: the first list took long, every project showed as stale, the older-projects view was empty, and sizes needed a button. Built in response, overlapping PA-8.2 (background sizing) and PA-8.9; the defined process and metrics are in [indexing](indexing.md).
+
+- Discovery checks repositories with 8 parallel workers and publishes projects as they are found. The app re-reads the list during a scan; search and details stay available, actions wait for the scan to end.
+- Stale bug: any partial pass (one unreadable folder or broken Git pointer anywhere under a root) marked every project of that root stale, and stale projects are skipped by checks, so the activity views were empty. Freshness is now per project: confirmed by the latest finished pass, partial or not. A pass in progress no longer makes anything stale.
+- Checks and build output sizes are saved per project with a metadata stamp and reused until the project changes, the watcher reports a change, or they age out (30 min and 6 h). Sizes are measured automatically for every Git checkout; **Check output sizes** is gone and **Largest first** sorts. **Reindex** for a location (footer, replaces Force refresh) and for a project (details) forgets saved results.
+- The watcher no longer rescans every root on any file event. Ordinary changes inside a project mark only that project; README, license and Git changes recheck that project; anything else rescans only its root.
+- New roots include standalone folder projects and nested repositories by default (desktop picker; the CLI `add` flags are unchanged).
+- ZIP: nothing in indexing reads archive contents. The only ZIP rule was in cleanup review, which kept `*.zip` files named by `.gitignore` as "looks like data". That rule is removed; a ZIP is now an ordinary file there. ZIPs that Archive creates and verifies are a separate feature.
+- Metrics: every pass records projects by kind, folders visited, Git processes and waiting time, workers, README reads, time to first project, publish time and total. Background checks record reused versus measured, average and slowest time, and why a saved result was not reused. Shown under **Indexing details** in the location bar; `projectarium index` prints them; `just index-bench` times both on a synthetic tree.
+
+What ran on Windows build 26300 (debug): fmt, workspace Clippy `-D warnings` and `cargo test --workspace` passed, including new `catalog/tests/indexing.rs` (partial pass keeps projects current, projects listed during a scan, saved checks reused until a change, watcher marks one project without a rescan) and updated freshness tests in `index/tests/library.rs` and `catalog/tests/service.rs`. Walks passed against a separate build: `--desktop --native` (new-root defaults), `--output-sizes` (sizes appear without a click), `--continuity`, `--recommended`, `--cargo-cleanup`, `--python-cleanup`, `--dependency-cleanup`, `--actions`, `--history`, `--retry-root`. One `--desktop --native` run failed on a WebView connection error and passed on rerun.
+
+Synthetic benchmark (254 projects, 220 Git): scan 40.0 s to 10.7 s with the first project after 0.1 s; first background pass 55 s; repeat pass 2.4 s with every result reused. Not run: the owner's real root (any real-root timing must be read-only and authorized), `scale.mjs`, archive and removal walks, installer.
+
+Remaining risk: the first background pass on a large root is still dominated by about 13 Git hint commands per repository; a project recheck from the watcher walks that project's subtree for nested repositories; the 30-minute and 6-hour limits are first guesses. Next gate: owner tries the large root again and reads Indexing details; then batch the Git hint commands.
+
+## Indexing ring, README tables and Python environments (2026-12-19)
+
+Owner feedback on the indexing build: the first list is much faster, but progress and problems were hard to see, README tables did not render, and Clean on a small project spent a long time inside `.venv` and then found nothing to clean.
+
+- Python environments: Clean walked and opened every file in `.venv`, ran `.gitignore` checks over all of them, then verified each file against pip's install records; one extra file (hidden, scratch, not from pip) made the whole folder ineligible. Now an environment is recognized by `pyvenv.cfg` or `conda-meta/history`, sized from metadata only, reviewed as one preselected folder in Clean and Deep clean at any depth, and deleted whole. Tracked files, keep markers and protected locations still protect it. Details in the [contract](contract.md#python-environments-are-one-unit-owner-request-2026-12-19).
+- Progress: a ring in the left pane with the whole-number percentage, the running stage, the checked count and a problems list with reasons. Indexing details moved under it from the location bar. See [indexing](indexing.md#progress-and-problems).
+- README: a new renderer shows tables (with alignment), paragraphs, lists, task boxes, quotes, rules, bold, italics, strikethrough and code. Links stay text, images show as a label and raw HTML as text.
+
+What ran on Windows build 26300 (debug): `cargo test --workspace` passed, including new `python_environments_are_deleted_whole_by_marker_in_clean_and_deep_clean` (pyvenv and conda environments with hidden files, an unmarked `env` folder kept, a tracked environment kept) and a rewritten policy test; older evidence tests now put the unrecognized work in `node_modules`. Walks against a separate build: `--python-cleanup` (a real `python -m venv` deleted whole), `--output-sizes` (ring reaches 100%, Up to date, details list the last pass), `--desktop --native` (README table renders, links and images stay inert), `--recommended`, `--cargo-cleanup`, `--actions`, `--dependency-cleanup`, `--history`, `--retry-root`.
+
+Remaining risk: a conda environment that hard-links its packages releases little space; the percentage during a first scan has no earlier total to compare against. Next gate: owner runs Clean on the project that showed "Nothing to clean" and reads the ring on the large root.
+
+## Startup changes only, faster sizes, Clean during indexing (2026-12-19)
+
+Owner feedback: indexing still long; on the next start only changed projects should be rescanned; a "database is locked" banner; "Projects: stale" shown as a warning; the ring went from 60% to 50%; Clean could not be run; PackageCache; secrets in archives; projects removed outside the app.
+
+- Startup no longer scans every root. `catch_up` rescans a root only when a folder its last complete pass listed changed, a project is gone or the pass never finished; other projects are compared with their saved stamp (directory listings only) and only changed ones are rechecked. Saved checks and sizes no longer expire after 30 minutes or 6 hours; activity older than its window never expires, recent activity after a day. Details in [indexing](indexing.md#startup-only-what-changed).
+- Sizes come from directory listings: no file is opened (before: every file was opened twice, once for metadata and once for its link count) and the 100,000-entry limit no longer applies to sizes.
+- Nested repositories: one Git listing per repository instead of `check-ignore` for each folder level, up to 1,024 folders per repository.
+- "database is locked": most catalog connections failed at once when another one was writing (scan, background check, watcher, CLI). Every connection now waits up to 15 s.
+- Clean: cleanup used the same lock as scans, so Clean failed with "Catalog busy" whenever a scan or watcher refresh ran, and the Clean buttons were disabled during scans. Cleanup now has its own lock, and Clean from details or the right-click menu works during a scan. After startup, changed projects are rechecked without closing an open review.
+- Ring: never moves back during a pass; "stale" and "canceled" are no longer problems.
+- Unity `Library/PackageCache` (next to `ProjectSettings/ProjectVersion.txt` and `Packages/manifest.json`) is deleted whole in Clean and Deep clean, like Python environments; the rest of `Library` stays.
+- Archive leaves out secret files (`.env` and variants except templates such as `.env.example`, private keys and certificates, `.npmrc`, `.pypirc`, `.netrc`, credential files). The review lists them; they stay in the project. Remove Redundant Checkout refuses an archive that left secrets out, since removing the checkout would delete them.
+- Projects removed outside the app: the parent folder's time changes, so the next start rescans that root and the project leaves the catalog. While the app runs, the watcher does the same.
+
+What ran on Windows build 26300 (debug): workspace tests and Clippy `-D warnings` passed. New tests: `startup_updates_only_what_changed_while_closed` (unchanged restart, deep edit, build, removed and added project), `sizes_come_from_listings_and_include_environments_and_unity_package_cache`, `unity_package_cache_is_cleaned_as_one_folder`, `secret_files_stay_out_of_the_archive`; a size test now expects a repository inside a build folder to be counted. Benchmark on the 254-project synthetic tree: scan 7.2 s (was 10.7 s, Git calls 920 to 680), first background pass 47 s (was 55 s; activity checks 35 s of it), restart with nothing changed 0.8 s, one edited project 0.9 s plus 3.8 s to remeasure it. Walks passed against a separate build: `--desktop --native`, `--output-sizes`, `--recommended`, `--retry-root`, `--history`, `--archive` (secret left out of the restored copy), `--individual`, `--relink`, `--python-cleanup`, `--cargo-cleanup`, `--dependency-cleanup`, `--continuity`, and `--actions` three times in a row (it failed once before a fix: finishing the startup catch-up closed an open review).
+
+Remaining risk: the first background pass is still dominated by about 13 Git commands per repository for activity hints (PA-I32). A change inside a nested repository deeper than the top level is found by the watcher or Refresh, not at startup. A project deeper than 32 folders is not summarized below that depth.
+
+## Lock, licenses, PackageCache entries, 90% stall (2026-12-19)
+
+Owner feedback after the previous round: "database is locked" still mid-scan; every license unrecognized; PackageCache contents listed as projects; progress stuck at 90%.
+
+- "database is locked": every connection had a busy timeout, but write transactions began deferred and read before writing. SQLite fails such an upgrade at once when another writer committed meanwhile, without waiting. All write transactions now begin immediate, so they wait for the lock.
+- Licenses: only `SPDX-License-Identifier:` lines were recognized, so ordinary license texts were "unrecognized". The standard wording of MIT, Apache 2.0, BSD 2/3-clause, ISC, MPL 2.0, GPL 2/3 and the Unlicense is now recognized (case, punctuation and line breaks ignored). `LICENSE-MIT` beside `LICENSE-APACHE` reads "Apache-2.0 OR MIT". The license stamp carries a recognizer version, so existing projects are read again on the next scan.
+- PackageCache: discovery now skips generated package folders: Unity's `Library` next to `ProjectSettings/ProjectVersion.txt`, any folder named `PackageCache`, Python and conda environments. Each root records the rules version of its last complete pass (table `rules`); at startup a root scanned under older rules is scanned again once, which removes entries the new rules no longer list. No need to remove and re-add the root.
+- 90%: the size queue was canceled and restarted whenever the project list refreshed (scan progress, watcher), so a large project measured near the end started over each time. The queue now lives for the whole pass and new lists only add to it. The panel shows activity checks left, sizes measured and the project being measured.
+
+What ran on Windows build 26300 (debug): workspace tests and Clippy `-D warnings` passed. New tests: `common_license_texts_are_recognized_without_spdx_lines`, `package_caches_are_not_projects_and_older_entries_leave_at_startup`. All 13 UI walks passed against a separate build (desktop/native, output-sizes, actions, recommended, retry-root, history, archive, individual, relink, python, cargo and dependency cleanup, continuity).
+
+Remaining risk: the lock fix is reasoned from SQLite's documented behavior, not reproduced against the owner's catalog. License texts with heavily edited wording stay "unrecognized".
+
+## Left-out folders, .next, background rate limit, steady side pane (2026-12-19)
+
+Owner feedback: side pane flickers; "Projects: partial · Linked or unavailable directory" after a large root; PackageCache entries still listed; is a Qt folder a cache; `.next/cache`; how each cache should be deleted; deletions inside a root rescanned it and took long; rate-limit background updates.
+
+- "partial · Linked or unavailable directory" came from a folder whose `.git` file points to a Git directory that no longer exists (for example a worktree or submodule whose repository was moved). Any folder like that made the whole pass partial, and a partial pass never removes entries, which is why the PackageCache entries stayed after the rules change. Folders that are linked, unreadable or hold a broken Git pointer are now left out and counted (`Counters.skipped`, shown in Indexing details); the pass completes and removes entries it no longer finds.
+- The Qt folder (checked read-only): `qt6` is the Qt 6 source super-repository; `qtmqtt` is one of its 51 registered submodules (`.gitmodules`, mode 160000). It is source, not a cache. Submodules are listed as their own projects.
+- `.next` beside a Next.js project (`package.json` with a `next` dependency or a `next.config.*`) is cleaned as one folder in Clean and Deep clean, like Python environments and Unity's PackageCache.
+- Watcher: a folder outside every project that disappears (moved out or deleted) no longer rescans its root: projects that were inside it leave the catalog directly, and the parent's saved listing time is updated so the next start does not rescan either. A project folder deleted while the app runs is dropped the same way. Other rescans the watcher starts happen at most once every 3 minutes (`PROJECTARIUM_RESCAN_GAP_MS` overrides for tests), covering every change seen meanwhile.
+- Side pane: the indexing panel always has four one-line text rows with fixed-width digits, long names end in an ellipsis, and the pane reserves room for its scrollbar, so changing numbers no longer resize it.
+
+Deletion notes (from vendor docs and issue trackers): Unity's Library/PackageCache must be deleted with the Unity editor closed; deleting while it is open can crash the editor. Unity rebuilds it on the next open. `.next` should be deleted with `next dev` stopped; the next build is slower, and a deployed build must be rebuilt first. pnpm's `node_modules` holds hard links and, on Windows, junctions into a shared store; removing it must not follow junctions (the cleanup engine never follows links). Python virtual environments can be deleted whole; a conda environment created with `conda create -n` stays listed in conda's environments.txt until `conda env remove`. Cargo `target` should not be deleted during a build (Cargo holds `.cargo-lock`).
+
+What ran: workspace tests and Clippy `-D warnings` passed; new tests `a_broken_git_pointer_is_left_out_without_a_warning`, `next_build_output_is_cleaned_as_one_folder`, `removing_a_folder_outside_projects_needs_no_scan`; three discovery tests now expect left-out folders to be counted, not a partial pass; the watcher tests passed three times in a row. All 13 UI walks passed; `--retry-root` sets `PROJECTARIUM_RESCAN_GAP_MS=0` because it checks that a background rescan reaches an open review.
+
+Remaining risk: Clean does not yet detect a running Unity editor or `next dev`; it relies on the review text. A broken Git pointer that the owner would want fixed is only visible as a count in Indexing details.
+
+## Tool folders, submodules, right-click Clean, faster review and restart (2026-12-19)
+
+Owner feedback: licenses fixed. `.agents` and `.devenv` listed as projects (PA-I38), Qt submodules listed (PA-I39), right-click Clean named another project (PA-I40), Clean slow although indexed (PA-I41), restart looked like a full re-index (PA-I42). The owner's first bullet was cut off.
+
+- PA-I38: dot folders are never folder projects, and no folder below a folder project is one (repositories inside still are). Rules version 3: each root is scanned once more at the next start.
+- PA-I39: the Qt `qtmqtt` folder is a registered submodule of the Qt 6 source repository. Submodules are now hidden in the list unless Filters › Show submodules is on.
+- PA-I40: reproduced in the desktop walk. Clean from the right-click menu did not change the selection, so the details pane kept the previously selected project, and its heading showed a README title (copies share README titles). Clean now selects the right-clicked project; the details heading is the folder name, with a different README title shown beneath it.
+- PA-I41: indexing measures sizes from listings, but Clean must still prove each item is safe to delete (Git ignore rules, tracked files, links, locked files), so it cannot reuse the size pass. Faster now: files checked on 8 threads; ignore rules asked once per ignored folder and inherited below it. Synthetic 9,000-file project (release build): 2.6 s to 1.2 s.
+- PA-I42: startup listed each project's files three times (change check, activity check, size). While the watcher runs, a project's stamp is kept until the watcher reports a change (15-minute cap). The first start after this update rescans every root once (rules 3); later starts with nothing changed only compare stamps.
+
+What ran: workspace tests and Clippy `-D warnings`; new test `tool_folders_and_folders_inside_a_folder_project_are_not_projects`; the desktop walk now right-clicks a project other than the selected one and checks the dialog and details name it. All 13 walks pass after removing the background review.
+
+Tried and removed: preparing the review in the background while a project is viewed. It held the action lock and raced a changed-folder recheck in the recommended walk. Remaining risk: Restart time on the owner's real roots is not measured here (no real-root runs).
+
+## pnpm and Next.js reviews, skill folders, folder project nesting, indexing rules (2026-12-19)
+
+Owner feedback: Deep clean on one project took very long (PA-I43); check skill folders; below a non-Git folder project only Git repositories are projects (PA-I44); write detailed indexing rules and research weak spots.
+
+- PA-I43, measured read-only on the owner's project: pnpm `node_modules` (38,000 files hard-linked into pnpm's store, 2,100 junctions) and five Next.js build folders under other `distDir` names. Every linked file became a blocked item, so after 53 s (Clean) or 84 s (Deep clean) the review hit the 5,000-item limit and offered nothing. Now pnpm `node_modules` is one entry, left alone and not sized, and `.next-*` build folders are recognized by Next's own files. Same project: 1.7 s and 1.1 s. Its Next.js 16 build folders contain Turbopack junctions to packages, so they are shown with that reason and not cleaned (decision R4.7).
+- PA-I44: folders with `SKILL.md` are never projects; below a folder project only Git repositories are, also when the selected location is one. Rules version 4 rescans each root once.
+- [Indexing rules](indexing-rules.md): every rule with its state, plus researched weak spots (pnpm, Next.js 16, worktrees, CACHEDIR.TAG, other ecosystems).
+
+What ran: discovery and cleanup tests including the new pnpm and second-build-folder test, full workspace tests, Clippy and fmt; walks below. The owner's project was only listed and timed through the read-only review (no cleanup).
+
+Next: owner decides R4.7. Then R2.10 (Git repositories inside `docs`) and one ecosystem at a time from section 7.
+
+## node_modules and build folders cleaned whole (2026-12-19)
+
+Owner: after the previous fix, Deep clean on the pnpm project offered only 7.6 MB because `node_modules` was set aside, which missed the point of the app (PA-I45).
+
+- Cause: the delete step refused any folder containing a link, and checked `node_modules` and `target` file by file with hashes, capped at 32,768 files and 4 GB. pnpm `node_modules` (junctions and store hard links) and Next.js 16 build folders (Turbopack package links) could never pass, and large npm or Cargo folders hit the cap.
+- Now `node_modules` beside `package.json` or `pnpm-workspace.yaml`, `target` beside `Cargo.toml`, and `.next`/`.next-*` build folders are whole units, like Python environments: listed by metadata, revalidated before deletion, every member opened for deletion first so a locked file stops it before anything goes. Junctions and symbolic links inside are deleted as links (handle opened on the link itself, tag must be a junction or symbolic link); hard-linked files lose only this name. Cloud placeholders, protected locations, tracked files, a nested Git repository or a `.projectarium-keep` marker inside still stop it, and a review warning says which. Revalidation fingerprints every member (path, size, time), so any change after the review stops the deletion. Archives leave out every file of a whole folder.
+- Owner's project, read-only review: Clean now offers `node_modules` (781 MB apparent) and six Next.js build folders (about 1.3 GB) in 7 s. pnpm shares many package files with its store, so the result reports what was actually freed.
+- AGENTS.md now starts with the main objectives (reclaim space first, never lose user work, fast discovery, real layouts); CLAUDE.md added; [hand-off](handoff.md) prompt written for a review and gap-closing round with subagents.
+
+What ran: new test `pnpm_packages_and_a_second_next_build_are_cleaned_without_touching_link_targets` (junctions into the package tree and to a store outside the project, 50 hard links; the store is intact afterwards); older per-file tests in `policy`, `evidence`, `cleanup_flow` and `preview/tests/real_git.rs` rewritten for whole folders (a locked file, a hard link outside, a junction outside, a tracked file, a nested repository); the `--actions` walk now expects `target` deleted whole. Full workspace tests, Clippy, fmt, prettier and all 13 walks pass. No cleanup ran on a real project.
+
+Remaining risk: a read-only file inside a unit stops the deletion part-way (Windows refuses delete on read-only files); not seen in fixtures. The review shows apparent size; actual freed space for pnpm is known only afterwards.
 

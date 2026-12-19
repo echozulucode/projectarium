@@ -73,19 +73,10 @@ Feature: Review a large project collection
     Then neither project is checked automatically
     And the old approval cannot authorize cleanup in either project
 
-  @pa_7_2
+  @pa_7_2 @indexing
   Scenario: Find the largest build folders without opening every project
-    Given two older projects have measured build output of 800 MB and 4 GB
+    Given two older projects have build output of 800 MB and 4 GB
     And another project has no size estimate
-    When I sort the results by build output size
-    Then the 4 GB project comes first and the unmeasured project appears last as unknown
+    When I sort the results largest first
+    Then the 4 GB project comes first and the unmeasured project appears last
     And the sizes are labeled as apparent build output without promising savings
-
-  @pa_7_2
-  Scenario: Cancel a size check without disturbing the shortlist
-    Given I have filtered the library to older projects
-    And a size check is in progress
-    When I cancel the check
-    Then the older projects remain available in their previous order
-    And partial measurements do not replace the results
-    And I can start another size check
