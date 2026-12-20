@@ -182,11 +182,45 @@ mod shell {
         }
     }
 
-    pub(super) fn recycle(path: &Path) -> Res<Outcome> {
+    fn shell_item(path: &Path) -> Res<IShellItem> {
         if !path.is_absolute() {
             return Err("Recycle Bin path must be absolute".into());
         }
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // Git relative paths use '/', which the shell parser rejects. Preserve
+        // every other UTF-16 unit and never resolve links or simplify the path.
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .map(|unit| {
+                if unit == b'/' as u16 {
+                    b'\\' as u16
+                } else {
+                    unit
+                }
+            })
+            .chain([0])
+            .collect();
+        unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }
+            .map_err(|e| format!("Item unavailable: {e}"))
+    }
+
+    #[test]
+    fn shell_parses_root_and_nested_reviewed_paths_without_deleting() {
+        let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        let _apartment = Apartment;
+        for relative in ["root.tmp", "sub dir/深い/scratch.tmp"] {
+            let path = temp.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "keep").unwrap();
+            shell_item(&path).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        }
+    }
+
+    pub(super) fn recycle(path: &Path) -> Res<Outcome> {
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
                 .ok()
@@ -204,8 +238,7 @@ mod shell {
                         | FOF_SILENT,
                 )
                 .map_err(|e| e.to_string())?;
-            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
-                .map_err(|e| format!("Item unavailable: {e}"))?;
+            let item = shell_item(path)?;
             let state = Rc::new(State::default());
             let sink: IFileOperationProgressSink = Sink(state.clone()).into();
             operation

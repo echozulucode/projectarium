@@ -157,6 +157,8 @@ const twins = [join(a, "Twin"), join(a, "Skip"), join(b, "Twin")];
 const continuity = process.argv.includes("--continuity");
 const retryRoot = process.argv.includes("--retry-root");
 const outputSizes = process.argv.includes("--output-sizes");
+const reviewSpeed = process.argv.includes("--review-speed");
+const alreadyAbsent = process.argv.includes("--already-absent");
 const recommended = process.argv.includes("--recommended");
 const dependencies =
   recommended ||
@@ -226,11 +228,10 @@ function digest() {
   return h.digest("hex");
 }
 async function wait(fn, label) {
-  for (
-    let i = 0;
-    i < (continuity ? 2400 : removal || retryRoot || historyCheck ? 1200 : 200);
-    i++
-  ) {
+  const longWalk =
+    removal || retryRoot || historyCheck || process.argv.includes("--actions");
+  const attempts = continuity ? 2400 : longWalk ? 1200 : 200;
+  for (let i = 0; i < attempts; i++) {
     const result = await fn();
     if (result) return result;
     await delay(75);
@@ -687,6 +688,7 @@ async function desktop(rows, assessment, reopened = false) {
     let seq = 0;
     function command(method, params) {
       return new Promise((ok, no) => {
+        ws.onclose = () => no(Error("WebView closed during " + method));
         ws.onmessage = (e) => {
           const msg = JSON.parse(e.data);
           if (msg.id !== seq) return;
@@ -1121,7 +1123,7 @@ async function desktop(rows, assessment, reopened = false) {
       assert(!(await evaluate("!!" + el("cleanup-phrase"))));
       const label = await evaluate(el("cleanup-apply") + ".innerText");
       assert.match(label, /^Clean 35 projects · /);
-      console.log("35 fresh choices in one review");
+      console.log("35 fresh choices in one review, preparation (ms)", Math.round(performance.now() - started));
       await press("cleanup-apply");
       await until("!!" + el("cleanup-receipt"));
       assert.match(
@@ -1144,7 +1146,29 @@ async function desktop(rows, assessment, reopened = false) {
         await evaluate(el(id) + ".click()");
       };
       const start = performance.now();
+      const geometry = `Array.from(document.querySelectorAll('.list .card'), c => {
+        const { x, y, width, height } = c.getBoundingClientRect();
+        return [c.dataset.checkout, x, y, width, height, c.querySelector("strong").getBoundingClientRect().y];
+      })`;
+      await until("document.querySelectorAll('.list .card').length===4");
+      const first = await evaluate(geometry);
       await until(el("coverage") + "?.textContent.includes('4 of 4 checked')");
+      await until("document.querySelectorAll('.list .output-size').length===3");
+      console.log(
+        "Sizes shown without a click (ms)",
+        Math.round(performance.now() - start),
+      );
+      assert.deepEqual(await evaluate(geometry), first, "Tiles moved during startup");
+      // Explicitly remeasure a nonzero reading. It stays visible while the
+      // new result is pending and geometry is independent of either value.
+      await evaluate("document.querySelector('.list .output-size').closest('.card').click()");
+      await until("document.querySelector('article code')?.textContent === document.querySelector('.list .card[aria-pressed=true]').title");
+      await press("reindex-project");
+      await until("!!document.querySelector('.list .output-size[data-saved=true]')");
+      assert.deepEqual(await evaluate(geometry), first, "Tiles moved on saved size");
+      await until("document.querySelectorAll('.list .output-size[data-saved=false]').length===3");
+      assert.deepEqual(await evaluate(geometry), first, "Tiles moved on recheck");
+      console.log("Stable startup grid and saved size during reindex OK");
       await press("older");
       await until("document.querySelectorAll('.age-row').length===3");
       // Sizes arrive by themselves; no button to measure them.
@@ -1152,10 +1176,6 @@ async function desktop(rows, assessment, reopened = false) {
       await until(
         "document.querySelectorAll('.age-row .output-size').length===2 && !" +
           el("sizing"),
-      );
-      console.log(
-        "Sizes shown without a click (ms)",
-        Math.round(performance.now() - start),
       );
       await press("sort-size");
       await until(el("sort-size") + ".getAttribute('aria-pressed')==='true'");
@@ -1425,8 +1445,14 @@ async function desktop(rows, assessment, reopened = false) {
         assert(existsSync(join(repo, dependencyFolder, dependencyFile)));
         await press("cleanup-entry");
       }
+      if (alreadyAbsent) renameSync(join(repo,dependencyFolder),join(dir,"moved-by-tool"));
       await press("cleanup-apply");
       await until("!!" + el("cleanup-success"));
+      if (alreadyAbsent) {
+        assert.match(await evaluate(el("cleanup-summary")+".textContent"), /1 folder already gone/);
+        assert(!(await evaluate("!!"+el("cleanup-failure"))));
+        return;
+      }
       assert.doesNotMatch(
         await evaluate(el("cleanup-receipt") + ".innerText"),
         /Receipt file|Free before|Free after|Index stamp/,
@@ -2003,6 +2029,39 @@ async function desktop(rows, assessment, reopened = false) {
             test +
             "]:not(:disabled)')",
         );
+      if (reviewSpeed) {
+        for (const pass of ["first", "repeat"]) {
+          await evaluate(
+            "document.querySelector('.card').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:400,clientY:240}))",
+          );
+          await ready("deep-clean-folder");
+          const start = performance.now();
+          await button("deep-clean-folder");
+          await ready("cleanup-apply");
+          const elapsed = Math.round(performance.now() - start);
+          const count = await evaluate(
+            "document.querySelectorAll('[data-testid=cleanup-entry]:checked').length",
+          );
+          const reused = await evaluate(
+            "Number(document.querySelector('[data-testid=inventory-source]').dataset.reused)",
+          );
+          console.log("Deep clean ready (ms)", pass, elapsed, "selected", count, "reused", reused);
+          // Five compiler/build units, three ignored files, ten ignored folders.
+          assert.equal(count, 18);
+          if (pass === "repeat") {
+            assert.equal(reused, 1);
+            await button("recheck-output");
+            await until("document.querySelector('[data-testid=inventory-source]')?.dataset.reused==='0'");
+            await ready("cleanup-apply");
+            assert.equal(await evaluate(
+              "document.querySelectorAll('[data-testid=cleanup-entry]:checked').length",
+            ), count);
+          }
+          await button("close-report");
+          await until("!document.querySelector('[data-testid=close-report]')");
+        }
+        return;
+      }
       const action = async (mode, source) => {
         await ready("review-cleanup");
         await button("review-cleanup");
@@ -2015,7 +2074,7 @@ async function desktop(rows, assessment, reopened = false) {
         }
         await ready("cleanup-entry");
         if (mode === "artifacts") {
-          // target is offered whole (2026-12-19), with nothing held back.
+          // Cargo and four compiler units share one confirmation.
           assert(
             !(await evaluate(
               "document.querySelector('[data-testid=cleanup-evidence]').open",
@@ -2025,8 +2084,18 @@ async function desktop(rows, assessment, reopened = false) {
         const entries = await evaluate(
           "document.querySelectorAll('[data-testid=cleanup-entry]').length",
         );
-        if (mode === "artifacts") assert.equal(entries, 1);
-        else assert(entries >= 1);
+        if (mode === "artifacts") assert.equal(entries, 5);
+        else {
+          assert.equal(entries, 3);
+          assert.match(
+            await evaluate(
+              "document.querySelector('[data-testid=cleanup-ready]').innerText",
+            ),
+            /21 bytes to the Recycle Bin/,
+          );
+          if (process.env.PA_CLEANUP_CAPTURE === "1")
+            await captureFixture(command, evaluate, "deep-review", true);
+        }
         // Everything offered starts ticked, Deep clean included.
         assert(
           await evaluate(
@@ -2046,7 +2115,7 @@ async function desktop(rows, assessment, reopened = false) {
           review.includes(repo) &&
             (mode === "artifacts"
               ? review.includes("deleted and can be rebuilt")
-              : review.includes("goes to the Recycle Bin")) &&
+              : review.includes("Recycled files still use space")) &&
             review.includes(source.split("/").at(-1)),
         );
         assert(
@@ -2071,9 +2140,24 @@ async function desktop(rows, assessment, reopened = false) {
         await until("!document.querySelector('dialog[open]')");
       };
       await action("artifacts", "target");
+      for (const folder of ["bin", "obj", "build", ".dart_tool"]) {
+        assert(!existsSync(join(repo, folder)), folder);
+      }
+      assert.equal(readFileSync(join(repo, "App.cs"), "utf8"), "keep");
       await new Promise((resolve) => setTimeout(resolve, 1000));
       await until("!document.querySelector('[role=status]')");
       await action("squeaky", "scratch.tmp");
+      for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+        assert.equal(readFileSync(join(repo, "data", "demo.sqlite" + suffix), "utf8"), "keep");
+      }
+      console.log("Ignored database, write-ahead log, shared memory and journal preserved");
+      for (const folder of ["sub", "nested dir"]) {
+        assert(!existsSync(join(repo, folder, "scratch.tmp")));
+        assert.equal(
+          readFileSync(join(repo, folder, "notes.txt"), "utf8"),
+          "keep",
+        );
+      }
       assert.equal(readFileSync(join(repo, ".env.local"), "utf8"), "protected");
       assert.equal(
         readFileSync(join(repo, "reference", "scratch.tmp"), "utf8"),
@@ -2340,6 +2424,7 @@ async function desktop(rows, assessment, reopened = false) {
     await delay(900);
   }
 }
+let walkFailure;
 try {
   if (relink) {
     mkdirSync(design, { recursive: true });
@@ -2642,22 +2727,32 @@ try {
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
-    assert.equal(plan.entries.length, 1);
-    const [entry] = plan.entries;
-    assert(entry.directory && entry.source === source);
-    assert.equal(result.status, "deleted");
-    assert.equal(result.deleted_bytes, entry.bytes);
-    assert(summary.permanent && result.reclaimed_bytes >= 0);
-    if (cargoCleanup) assert(result.reclaimed_bytes >= 8 * 1024 * 1024);
-    assert(!entry.destination);
-    assert.deepEqual(result.entry, entry);
-    assert.deepEqual(summary.items, [result]);
-    assert.deepEqual(contents(join(repo, ".git")), before);
-    console.log(
-      "Native " +
-        dependencyFolder +
-        " permanent cleanup, receipt, no retained copy and unchanged Git hashes OK",
-    );
+    if (alreadyAbsent) {
+      assert.equal(result.status,"already_absent");
+      assert.equal(result.deleted_bytes,0);
+      assert.equal(result.reclaimed_bytes,0);
+      assert.deepEqual(summary.items,[result]);
+      assert(existsSync(join(dir,"moved-by-tool",dependencyFile)));
+      assert.deepEqual(contents(join(repo,".git")),before);
+      console.log("Absent package folder acknowledged once, zero bytes claimed, moved folder untouched");
+    } else {
+      assert.equal(plan.entries.length, 1);
+      const [entry] = plan.entries;
+      assert(entry.directory && entry.source === source);
+      assert.equal(result.status, "deleted");
+      assert.equal(result.deleted_bytes, entry.bytes);
+      assert(summary.permanent && result.reclaimed_bytes >= 0);
+      if (cargoCleanup) assert(result.reclaimed_bytes >= 8 * 1024 * 1024);
+      assert(!entry.destination);
+      assert.deepEqual(result.entry, entry);
+      assert.deepEqual(summary.items, [result]);
+      assert.deepEqual(contents(join(repo, ".git")), before);
+      console.log(
+        "Native " +
+          dependencyFolder +
+          " permanent cleanup, receipt, no retained copy and unchanged Git hashes OK",
+      );
+    }
   } else if (emptyRoot) {
     mkdirSync(b, { recursive: true });
     doc(design, "Selected artwork");
@@ -2912,7 +3007,8 @@ try {
     writeFileSync(join(repo, "Cargo.toml"), "[workspace]\n");
     writeFileSync(
       join(repo, ".gitignore"),
-      "target/\n*.tmp\n.env*\nreference/\n",
+      "target/\n*.tmp\n.env*\nreference/\n" +
+        (reviewSpeed ? "/cache*/\n" : process.argv.includes("--actions") ? "/data/\n" : ""),
     );
     git(repo, "-c", "core.autocrlf=false", "add", "Cargo.toml", ".gitignore");
     git(repo, "commit", "-qm", "fixture");
@@ -2922,6 +3018,43 @@ try {
     writeFileSync(join(repo, "scratch.tmp"), "scratch");
     writeFileSync(join(repo, ".env.local"), "protected");
     if (!process.argv.includes("--archive")) {
+      for (const file of [
+        "App.csproj",
+        "App.cs",
+        "bin/Debug/net8.0/App.dll",
+        "bin/Debug/net8.0/App.deps.json",
+        "obj/project.assets.json",
+        "obj/Debug/net8.0/App.dll",
+        "build.gradle.kts",
+        "build/classes/java/main/App.class",
+        "build/libs/demo.jar",
+        "pubspec.yaml",
+        ".dart_tool/package_config.json",
+        ".dart_tool/flutter_build/hash/app.dill",
+      ]) {
+        const path = join(repo, file);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, "keep");
+      }
+      if (reviewSpeed) {
+        for (let i = 0; i < 10; i++) {
+          mkdirSync(join(repo, "cache" + i));
+          writeFileSync(join(repo, "cache" + i, "notes.tmp"), "sample");
+        }
+      }
+      if (!reviewSpeed) {
+        mkdirSync(join(repo, "data"));
+        for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+          writeFileSync(join(repo, "data", "demo.sqlite" + suffix), "keep");
+        }
+      }
+      // Exercise the real Shell parser with nested Git paths. Root files
+      // alone never introduce a slash into a Windows checkout path.
+      for (const folder of ["sub", "nested dir"]) {
+        mkdirSync(join(repo, folder));
+        writeFileSync(join(repo, folder, "scratch.tmp"), "scratch");
+        writeFileSync(join(repo, folder, "notes.txt"), "keep");
+      }
       mkdirSync(join(repo, "reference"));
       git(join(repo, "reference"), "init", "-q");
       writeFileSync(join(repo, "reference", "scratch.tmp"), "unique");
@@ -2934,7 +3067,8 @@ try {
     assert.equal(rows.length, 1);
     assert.equal(rows[0].candidate.path, repo);
     await desktop(rows);
-    if (process.argv.includes("--archive")) assert.equal(original, digest());
+    if (reviewSpeed || process.argv.includes("--archive"))
+      assert.equal(original, digest());
   } else {
     doc(repo, "# Observatory\nTelescope");
     writeFileSync(join(repo, "LICENSE"), "SPDX-License-Identifier: MIT\n");
@@ -3037,6 +3171,25 @@ try {
       "CLI overlap, offline, edit, rename, add and unchanged SHA-256 OK",
     );
   }
+} catch (error) {
+  walkFailure = error;
+  throw error;
 } finally {
-  rmSync(dir, { recursive: true, maxRetries: 10, retryDelay: 300 });
+  // WebView subprocesses can retain profile locks after the desktop exits.
+  // Only retry disposal of this walk's own generated scratch directory.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      break;
+    } catch (error) {
+      if (
+        attempt >= 30 ||
+        !["EBUSY", "EPERM", "ENOTEMPTY", "EACCES"].includes(error.code)
+      ) {
+        if (walkFailure) throw new AggregateError([walkFailure, error]);
+        throw error;
+      }
+      await delay(1000);
+    }
+  }
 }

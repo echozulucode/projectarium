@@ -27,14 +27,15 @@ export function remainingQueue(
 type Entry = { id: string; checkout_id: string };
 type Outcome = { entry: Entry; status: string };
 
+export const cleanupSucceeded = (status: string) =>
+  ["quarantined", "deleted", "recycled", "already_absent"].includes(status);
+
 // Keep projects with declined, skipped or failed outputs available for review.
 // An empty receipt is never proof of completion.
 export function completedProjects(entries: Entry[], items: Outcome[]) {
   const moved = new Map(
     items
-      .filter((item) =>
-        ["quarantined", "deleted", "recycled"].includes(item.status),
-      )
+      .filter((item) => cleanupSucceeded(item.status))
       .map((item) => [item.entry.id, item.entry.checkout_id]),
   );
   const completed = new Set(entries.map((e) => e.checkout_id));

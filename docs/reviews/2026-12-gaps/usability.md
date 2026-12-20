@@ -1,0 +1,10 @@
+# Usability review · Windows WebView2
+
+- High. The standard --actions walk at verification/walk.mjs:2076 recycles a root file. Repeating it via stdin with sub/scratch.tmp instead produced zero cleaned, one blocked and “Item unavailable” with 0x80070057. The receipt showed a mixed separator. The Windows parser probe in safety.md isolated this from Git handling.
+- Medium. The masked dialog captures gap-artifacts and gap-squeaky from --actions show one selected item and one confirmation each. The latter says 7 bytes to delete when all 7 go to the Recycle Bin. Details gives no per-item distinction (ui/main.tsx:1199–1212,1246–1297). The empty state hides reasons in closed Details (1224–1242,1307).
+- Passed. --desktop --native checked the project context menu, both modes and root exclusion (verification/walk.mjs:584–653). --recommended showed stale output refused and a fresh review retaining the opt-out. --output-sizes displayed sizes after 3821 ms. The masked indexing-ring capture showed the completed ring, four measured projects, the last pass and reuse counts. Screenshots are local build artifacts only.
+- Medium. Substituting nested dir/scratch.tmp instead reached the exclusions list as requiring individual review, with no entry to select. This is separate from the shell failure.
+
+## Integrated checks
+
+The updated --actions walk passed on a separate retry after an initial timeout awaiting the Clean receipt under load. It kept a root scratch file in the test and added two nested files, one beneath a folder with an interior space. One Deep clean confirmation recycled all three and retained neighboring notes, a private file and nested repository contents. The masked deep-review capture shows 0 bytes for permanent removal and 21 bytes for recycling. A real-Git combined receipt test checks both projected dispositions. The empty review now surfaces a reason when one is available (source inspection). The --output-sizes walk showed sizes in 2780 ms versus 3821 ms before. The --desktop --native and --recommended walks passed again.

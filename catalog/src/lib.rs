@@ -11,6 +11,8 @@ use std::{
 
 mod actions;
 mod analysis;
+mod dirty;
+mod journal;
 pub use analysis::{AnalysisMetrics, KindMetrics};
 mod recycle;
 pub use actions::CHANGED;
@@ -43,6 +45,7 @@ pub struct Catalog {
     cancel: Arc<AtomicBool>,
     preservation: Arc<archive::Session>,
     actions: Arc<actions::Session>,
+    dirty: Arc<dirty::Session>,
     removal: Arc<removal::Session>,
     relink: Arc<relink::Session>,
     analysis: Arc<analysis::Session>,
@@ -124,6 +127,7 @@ impl Catalog {
             cancel: Arc::default(),
             preservation: Arc::default(),
             actions: Arc::default(),
+            dirty: Arc::default(),
             removal: Arc::default(),
             relink: Arc::default(),
             analysis: Arc::default(),
@@ -522,8 +526,9 @@ mod observations;
 /// folders (Unity Library, PackageCache, environments) and recognizes
 /// license texts; 3 stops listing dot folders and folders inside folder
 /// projects; 4 stops listing skill folders and any folder below a folder
-/// project, including a selected location that is itself one.
-pub const RULES: i64 = 4;
+/// project, including a selected location that is itself one. Version 5
+/// also suppresses folder projects inside tool and skill directories.
+pub const RULES: i64 = 5;
 
 /// What `Catalog::catch_up` found when the app started.
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -535,9 +540,52 @@ pub struct CatchUp {
     pub changed: Vec<CheckoutId>,
     /// Projects checked and found unchanged.
     pub unchanged: u64,
+    /// Projects awaiting their first background measurement.
+    pub unstamped: u64,
+    /// Wall-clock milliseconds per stage, rounded down independently.
+    pub load_ms: u64,
+    pub roots_ms: u64,
+    pub scan_ms: u64,
+    pub stamps_ms: u64,
+    pub compare_ms: u64,
+    pub refresh_ms: u64,
     /// Roots scanned under older discovery or license rules.
     pub outdated: Vec<RootId>,
     pub ms: u64,
+}
+
+/// Discovery stops at an ordinary Git checkout with no nested search or
+/// submodules. In that case there are legitimately no walked parent folders.
+/// Require the previously indexed Git directory identity, not just its name.
+fn sole_checkout(root: &Root, rows: &[ProjectSummary]) -> bool {
+    if root.nested {
+        return false;
+    }
+    let mut members = rows.iter().filter(|r| r.roots.contains(&root.id));
+    let Some(row) = members.next() else {
+        return false;
+    };
+    let c = &row.candidate;
+    if row.stale
+        || members.next().is_some()
+        || c.id != root.id
+        || c.path != root.path
+        || c.kind != DiscoveryKind::Git
+        || c.parent.is_some()
+    {
+        return false;
+    }
+    let git = root.path.join(".git");
+    let absent = |path: PathBuf| {
+        fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    checked_directory(&git).is_ok_and(|id| c.group.as_ref() == Some(&id))
+        && absent(root.path.join(".gitmodules"))
+        && absent(git.join("commondir"))
+        && fs::symlink_metadata(git.join("HEAD")).is_ok_and(|m| m.is_file() && !linked(&m))
+        && ["objects", "refs"].iter().all(|part| {
+            fs::symlink_metadata(git.join(part)).is_ok_and(|m| m.is_dir() && !linked(&m))
+        })
 }
 
 impl Catalog {
@@ -583,8 +631,13 @@ impl Catalog {
         locations::refresh();
         let roots = self.visible_roots()?;
         let states = index::states(&self.db, &roots)?;
-        let rows = self.search(Query::default())?;
-        let mut report = CatchUp::default();
+        let mut rows = index::search(&self.db, &Query::default())?;
+        rows.retain_mut(|p| Self::visible(p, &roots));
+        let mut report = CatchUp {
+            load_ms: clock.elapsed().as_millis() as u64,
+            ..CatchUp::default()
+        };
+        let stage = std::time::Instant::now();
         for root in &roots {
             let last = states.iter().find(|s| s.root.id == root.id);
             let complete = last.is_some_and(|s| s.last.outcome == ScanOutcome::Complete);
@@ -596,7 +649,7 @@ impl Catalog {
                 false
             } else {
                 match index::walked(&self.db, &root.id)? {
-                    None => true,
+                    None => gone || !complete || !sole_checkout(root, &rows),
                     Some(list) => list
                         .iter()
                         .any(|(p, ms)| discovery::modified_ms(Path::new(p)) != *ms),
@@ -615,26 +668,44 @@ impl Catalog {
                 report.rescanned.push(root.id.clone());
             }
         }
+        report.roots_ms = stage.elapsed().as_millis() as u64;
+        let stage = std::time::Instant::now();
         for id in &report.rescanned {
             self.scan(Some(id.clone()), false, progress)?;
         }
-        // Projects in roots that were not scanned again: compare stamps in
-        // parallel, from directory listings only.
-        let rows = self.search(Query::default())?;
-        let todo: Vec<_> = rows
-            .into_iter()
-            .filter(|r| !r.stale && !r.roots.iter().any(|id| report.rescanned.contains(id)))
-            .collect();
+        if !report.rescanned.is_empty() {
+            rows = self.search(Query::default())?;
+        }
+        report.scan_ms = stage.elapsed().as_millis() as u64;
+        let stage = std::time::Instant::now();
+        // One bulk read before starting workers. Projects with no saved
+        // analysis belong to the initial measurement pass, not the comparison.
+        let saved = index::cache_stamps(&self.db)?;
+        let mut todo = Vec::new();
+        for row in rows {
+            if row.stale || row.roots.iter().any(|id| report.rescanned.contains(id)) {
+                continue;
+            }
+            if let Some(stamps) = saved.get(&row.candidate.id) {
+                todo.push((row.candidate, stamps));
+            } else {
+                report.unstamped += 1;
+            }
+        }
+        report.stamps_ms = stage.elapsed().as_millis() as u64;
+        let stage = std::time::Instant::now();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let changed = std::sync::Mutex::new(Vec::new());
         std::thread::scope(|threads| {
-            for _ in 0..8 {
+            for _ in 0..todo.len().min(8) {
                 threads.spawn(|| loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(row) = todo.get(i) else { break };
-                    if self.changed_since_saved(&row.candidate) {
+                    let Some((candidate, stamps)) = todo.get(i) else {
+                        break;
+                    };
+                    if self.changed_since_saved(candidate, stamps) {
                         if let Ok(mut c) = changed.lock() {
-                            c.push(row.candidate.id.clone());
+                            c.push(candidate.id.clone());
                         }
                     }
                 });
@@ -642,12 +713,15 @@ impl Catalog {
         });
         report.changed = changed.into_inner().unwrap_or_default();
         report.unchanged = (todo.len() - report.changed.len()) as u64;
+        report.compare_ms = stage.elapsed().as_millis() as u64;
+        let stage = std::time::Instant::now();
         for id in &report.changed {
             // README, license and Git details; ignore a project that
             // vanished meanwhile, the next pass of its root reconciles it.
             let _ = self.refresh_project(id, &|_| {});
         }
         self.changed(report.changed.iter().cloned());
+        report.refresh_ms = stage.elapsed().as_millis() as u64;
         report.ms = clock.elapsed().as_millis() as u64;
         Ok(report)
     }

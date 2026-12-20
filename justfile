@@ -46,6 +46,10 @@ benchmark:
 index-bench: build
     node verification/index-bench.mjs --index
 
+review-speed: frontend
+    cargo build --locked --offline --target-dir target/pa81 -p desktop -p cli
+    $env:PA_FIXTURE_BIN='target/pa81/debug'; node verification/walk.mjs --actions --review-speed
+
 action-check: build
     node verification/walk.mjs --actions
     node verification/walk.mjs --recommended
@@ -135,3 +139,17 @@ git-calls:
     cargo test --locked -p activity --test local compare_git_calls -- --ignored --test-threads=1 --nocapture
 
 scale: git-calls git-scale desktop-scale
+
+inventory-speed:
+    cargo test --locked --offline --target-dir target/pa81t -p catalog --test inventory inventory_speed -- --ignored --nocapture --test-threads=1
+
+absent-check: frontend
+    cargo build --locked --offline --target-dir target/pa81 -p desktop -p cli
+    $env:PA_FIXTURE_BIN='target/pa81/debug'; node verification/walk.mjs --dependency-cleanup --already-absent
+
+startup-speed:
+    cargo build --locked --offline --target-dir target/pa81 -p cli
+    $env:PA_FIXTURE_BIN='target/pa81/debug'; node verification/index-bench.mjs --repos 40 --index --catch-up
+
+confirmation-speed:
+    cargo test --locked --offline --target-dir target/pa81t -p catalog --test inventory confirmation_speed -- --ignored --nocapture --test-threads=1

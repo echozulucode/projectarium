@@ -349,6 +349,13 @@ struct CleanupInspection {
     #[serde(flatten)]
     options: CleanupOptions,
     snapshot: PreviewPlan,
+    reused: usize,
+}
+
+#[tauri::command]
+async fn warm_cleanup(cat: State<'_, Catalog>, id: CheckoutId, mode: PreviewMode) -> Res<()> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.warm_cleanup(vec![id], mode)).await
 }
 
 #[tauri::command]
@@ -357,13 +364,24 @@ async fn cleanup_options(
     cat: State<'_, Catalog>,
     ids: Vec<CheckoutId>,
     mode: PreviewMode,
+    refresh: Option<bool>,
 ) -> Res<CleanupInspection> {
     let cat = cat.inner().clone();
     blocking(move || {
-        let (options, snapshot) = cat.cleanup_inspection(ids, mode, |ordinal, total, id| {
+        let progress = |ordinal: usize, total: usize, id: &str| {
             let _ = app.emit("inspecting", (ordinal, total, id));
-        })?;
-        Ok(CleanupInspection { options, snapshot })
+        };
+        let (options, snapshot, reused) = if refresh.unwrap_or(false) {
+            let (options, snapshot) = cat.cleanup_inspection(ids, mode, progress)?;
+            (options, snapshot, 0)
+        } else {
+            cat.cleanup_inventory(ids, mode, progress)?
+        };
+        Ok(CleanupInspection {
+            options,
+            snapshot,
+            reused,
+        })
     })
     .await
 }
@@ -613,6 +631,7 @@ fn main() {
             assess,
             preview,
             cleanup_options,
+            warm_cleanup,
             confirm_artifacts,
             confirm_cleanup,
             review_deletion,

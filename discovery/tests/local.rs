@@ -427,6 +427,16 @@ fn tool_folders_and_folders_inside_a_folder_project_are_not_projects() {
     // A skill outside any project is not a project either.
     fs::create_dir_all(tmp.path().join("skills/lint")).unwrap();
     fs::write(tmp.path().join("skills/lint/SKILL.md"), "x").unwrap();
+    for child in [
+        ".agents/tools",
+        ".claude/hooks",
+        "tools/.hidden/sub",
+        "skills/lint/notes",
+    ] {
+        let folder = tmp.path().join(child);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("README.md"), "x").unwrap();
+    }
     // A repository inside a folder project is still listed.
     let repo = project.join("tools/repo");
     fs::create_dir_all(&repo).unwrap();
@@ -439,4 +449,12 @@ fn tool_folders_and_folders_inside_a_folder_project_are_not_projects() {
     let cards = read(&project, true, true);
     let paths: Vec<_> = cards.iter().map(|c| c.path.clone()).collect();
     assert_eq!(paths, [project, repo], "{paths:?}");
+    for child in [".agents/tools/real", "skills/lint/notes/real"] {
+        let git_repo = tmp.path().join(child);
+        fs::create_dir_all(&git_repo).unwrap();
+        git(&git_repo, &["init", "-q"]);
+        assert!(read(tmp.path(), true, true)
+            .iter()
+            .any(|c| c.path == git_repo));
+    }
 }

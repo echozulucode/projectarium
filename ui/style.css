@@ -319,6 +319,7 @@ main,
   color: #ff998d;
 }
 .list {
+  scrollbar-gutter: stable;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--size)), 1fr));
   align-content: start;
@@ -863,7 +864,11 @@ dialog.report {
   color: var(--muted);
 }
 .signal {
-  display: block;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  height: calc(2lh + 4px);
+  overflow: hidden;
   font-size: 11px;
   padding: 4px 5px 0;
   color: var(--muted);
@@ -1242,8 +1247,24 @@ dialog.report.cleanup:has([data-testid="cleanup-success"][open]) {
   color: var(--accent);
 }
 
+/* Neither a size nor an activity result should move the next tile. */
+.size-slot {
+  display: block;
+  padding-inline: 5px;
+  font-size: 12px;
+  height: 1lh;
+}
+.list .keeper-tag {
+  position: absolute;
+  top: 32px;
+  left: 10px;
+  background: var(--surface);
+}
 .output-size {
   display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   color: var(--accent);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
@@ -1396,10 +1417,17 @@ dialog.report.cleanup:has([data-testid="cleanup-success"][open]) {
   margin: 0 0 4px;
   color: var(--muted);
 }
+.output-size[data-saved="true"] {
+  color: var(--muted);
+}
+/* Visible progress is in the indexing pane. Keep the live announcement
+   out of the wrapping toolbar so the grid stays at the same offset. */
 .sizing {
-  font-size: 12px;
-  color: var(--muted, #666);
-  align-self: center;
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
 }
 
 /* README preview */

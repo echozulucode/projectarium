@@ -735,16 +735,21 @@ pub fn set_rules(db: &Path, root: &str, version: i64) -> Res<()> {
     Ok(())
 }
 
-/// Every saved stamp for one project, across kinds.
-pub fn cache_stamps(db: &Path, checkout: &str) -> Res<Vec<String>> {
+/// One read snapshot across all projects. Cleanup inventory policy keys and
+/// large review payloads do not belong in the startup comparison.
+pub fn cache_stamps(db: &Path) -> Res<std::collections::HashMap<CheckoutId, Vec<String>>> {
     let c = cache(db)?;
     let mut q = c
-        .prepare("SELECT stamp FROM analysis WHERE checkout=?")
+        .prepare("SELECT checkout,stamp FROM analysis WHERE kind NOT LIKE 'cleanup-%'")
         .map_err(err)?;
-    let rows = q
-        .query_map([checkout], |r| r.get::<_, String>(0))
-        .map_err(err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(err);
-    rows
+    let mut result = std::collections::HashMap::<CheckoutId, Vec<String>>::new();
+    let mut rows = q.query([]).map_err(err)?;
+    while let Some(row) = rows.next().map_err(err)? {
+        let stamps = result.entry(row.get(0).map_err(err)?).or_default();
+        let stamp = row.get(1).map_err(err)?;
+        if !stamps.contains(&stamp) {
+            stamps.push(stamp);
+        }
+    }
+    Ok(result)
 }

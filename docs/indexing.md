@@ -41,7 +41,8 @@ Each check and size is saved in the catalog database (table `analysis`) with a *
 - the checkout's file identity,
 - name, size and modified time of each top-level entry (not inside `.git`),
 - size and modified time of Git's `HEAD`, `index`, `packed-refs`, `config`, `FETCH_HEAD`, `logs/HEAD`, `refs/heads`, `refs/remotes` and `refs/stash`,
-- one level inside a top-level `target` or `node_modules` (a build moves these),
+- metadata of the package folder itself and direct metadata checks of Cargo debug and release directories, without listing their contents,
+- the combined byte count of recognized .NET, Gradle and Flutter units when present, obtained while checking the compiler layouts,
 - a summary of the project's own files: count, total size and newest modification time, with build output, environments, `.git` and nested repositories left out. Folder times count too, so a deletion is seen.
 
 The stamp comes from directory listings only: no file is opened or read. A saved result is reused when all of these hold:
@@ -52,13 +53,25 @@ The stamp comes from directory listings only: no file is opened or read. A saved
 
 A result is saved only if the stamp did not move while measuring. Cleanup forgets the saved results of every project it touched.
 
+### Cleanup inventory
+
+The desktop prepares Deep clean and Clean for an explicitly selected checkout after two idle seconds. Each scope has a separate SQLite analysis row keyed by checkout identity and format version. It holds the inspection report, Git state, choices with byte counts and evidence fingerprints, reasons for exclusions and an optional journal cursor. Operation IDs, action destinations, live file evidence and approval stay out of storage. Changes to configured roots or shared cache paths invalidate reuse. Bump the inventory format in catalog/src/actions/inventory.rs when eligibility rules change. Discovery has its own version.
+
+The watcher marks affected paths immediately, before the discovery debounce. The session keeps up to 64 recent project and scope pairs. A source edit can reuse unchanged generated trees and their sizes across scopes while refreshing Git and the rest of the project. Ordinary ignored files and scratch folders get fresh evidence on a miss. A missed subscription, overflow or periodic reconciliation invalidates session coverage. Directory timestamp hints alone cannot prove freshness.
+
+Clean can reuse an estimate without an age limit after a restart when its project stamp matches. A change inside a generated folder can leave its top-level timestamp unchanged. Treat the bytes as an estimate and compare live evidence before acting. Clean reviews with tracked-folder navigation need live Git evidence on restart.
+
+For Deep clean on Windows, a bounded listing gathers numeric file and directory IDs for optional NTFS replay. It skips reparse targets and abandons capture on placeholders. On reopening under watch, the engine checks the checkout, journal instance and saved position, then compares changed file and parent IDs. It retains no journal paths. Missing access, discontinuities, changes or a limit of 100,000 listing records or 1 MiB of replay cause fresh inspection. The app never creates a journal or requests elevation. Other drives retain same-session reuse where watched.
+
+Saved results are estimates. External Git settings, writes through other hard-link names and delayed filesystem events can make them stale. Check again forces live inspection. Every disk-only selection must match a freshly built choice including Git state, identity and the evidence fingerprint. Confirmation rechecks the tree and each action even when the review was prepared in memory.
+
 ### Sizes
 
-Sizes come from directory listings only. On Windows a listing carries each file's size, so no file is opened. The walk lists source folders to find output, and sums Cargo `target` (next to `Cargo.toml`), `node_modules` (next to `package.json` or `pnpm-workspace.yaml`), Python environments (`pyvenv.cfg`, `conda-meta/history`) and Unity's `Library/PackageCache`. Links and junctions are not followed. A project without recognized output shows no size label.
+Sizes come from directory listings only. On Windows a listing carries each file's size, so no file is opened. The walk lists source folders to find output, and sums Cargo `target` (next to `Cargo.toml`), `node_modules` (next to `package.json` or `pnpm-workspace.yaml`), Python environments (`pyvenv.cfg`, `conda-meta/history`), Unity's `Library/PackageCache`, Next.js, CMake, Godot and the [recognized compiler layouts](indexing-rules.md#4-build-output-clean). Links and junctions are not followed. A project without recognized output shows no size label.
 
 ### Startup: only what changed
 
-The app no longer scans every root when it starts. It catches up instead (`catch_up`, CLI `projectarium catch-up`):
+A Git checkout configured as a root without nested discovery can have no recorded parent directories. A completed scan with a matching ordinary Git directory and no submodule configuration qualifies for direct change comparison. Other empty records still require discovery. The app loads all saved comparison stamps in one query. The app no longer scans every root when it starts. It catches up instead (`catch_up`, CLI `projectarium catch-up`):
 
 1. A root is scanned again only if its last pass did not finish, one of its projects is gone, or one of the folders its last complete pass listed outside repositories has a different modified time. A folder's time moves when an entry in it is added, removed or renamed, so new, moved and deleted projects are found without walking the root.
 2. Every other project's stamp is compared with its saved one, 8 at a time. Changed projects get their README, license and Git details read again, and their checks and sizes measured again. Unchanged projects keep everything from the database.

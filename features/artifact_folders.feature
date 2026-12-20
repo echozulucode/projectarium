@@ -95,3 +95,46 @@ Feature: Review complete build and dependency folders
     When I clean the project
     Then the packages folder is deleted
     And the shared store is left untouched
+
+  @pa_8_9
+  Scenario: A package ships sample settings and database scripts
+    Given installed packages include sample credentials and database scripts
+    When I review Clean or Deep clean
+    Then the package folder is offered as a whole
+    And the project's own private settings stay protected
+
+  @pa_8_9
+  Scenario: The build tool removed the selected output
+    Given I selected a generated folder that the build tool has since removed
+    When I confirm Clean
+    Then the receipt shows that the folder was already gone
+    And no freed space is attributed to it
+
+  @pa_8_9
+  Scenario: A saved estimate is still useful after a long break
+    Given I have a saved estimate for an unchanged project
+    When I reopen Clean after a long break
+    Then the review shows my saved estimate
+    And I can request a fresh measurement
+
+  @pa_8_5
+  Scenario: Recognizable generated folders
+    Given a project has a separate build folder with its tool's output markers
+    When I review Clean
+    Then I can select the entire build folder
+    And a similarly named source folder is left alone
+
+  @pa_8_6
+  Scenario: A dependency tree contains a bare repository
+    Given I keep a bare Git repository inside a dependency folder
+    When I review Clean or Deep clean
+    Then the entire dependency folder is kept
+    And the review explains that it contains a repository
+
+  @pa_8_6
+  Scenario: Clean compiler output from a mixed workspace
+    Given my workspace contains .NET, Gradle and Flutter compiler output
+    And a similarly named folder contains my source
+    When I confirm the recommended cleanup once
+    Then the recognized output is removed together
+    And my source stays in place

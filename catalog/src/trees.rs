@@ -10,73 +10,158 @@ pub(super) struct Tree {
     pub id: String,
     pub bytes: u64,
     entries: BTreeMap<String, (String, std::time::SystemTime, Option<[u8; 32]>)>,
-    /// A Python environment deleted as one unit: file count and newest
-    /// modification (ms). Its members are not listed, pinned or hashed.
-    environment: Option<(u64, u128)>,
+    /// Shared across draft copies. Paths and metadata only, never file contents.
+    environment: Option<std::sync::Arc<Members>>,
 }
 
-/// Metadata summary of a Python environment. No file is opened or read.
+impl Tree {
+    pub(super) fn is_unit(&self) -> bool {
+        self.environment.is_some()
+    }
+}
+
+// Keys are produced by identical directory walks. Compare their exact spelling
+// without reparsing every component at each ordered-map comparison.
+type Members = BTreeMap<std::ffi::OsString, Member>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Member {
+    directory: bool,
+    link: bool,
+    size: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+}
+
+impl Member {
+    fn read(m: &fs::Metadata) -> Res<Self> {
+        Ok(Self {
+            directory: m.is_dir(),
+            link: plain_link(m),
+            size: m.len(),
+            modified: m.modified().map_err(err)?,
+            created: m.created().ok(),
+        })
+    }
+}
+
+// Generated trees often contain .gitignore files, vendored packages and
+// media. Keep private data without applying the generic ignored-file policy.
+fn private_member(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    preview::database_member(&name)
+        || name.starts_with(".env")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+        || name.starts_with("id_ecdsa")
+        || name.starts_with("id_dsa")
+        || matches!(
+            name.as_str(),
+            ".ssh"
+                | ".npmrc"
+                | ".pypirc"
+                | ".netrc"
+                | "credentials"
+                | "credentials.json"
+                | "secrets.json"
+        )
+        || matches!(
+            name.rsplit_once('.').map(|(_, ext)| ext),
+            Some(
+                "pem"
+                    | "key"
+                    | "pfx"
+                    | "p12"
+                    | "kdbx"
+                    | "db"
+                    | "sqlite"
+                    | "sqlite3"
+                    | "sql"
+                    | "db-wal"
+                    | "sqlite-wal"
+                    | "sqlite3-wal"
+            )
+        )
+}
+
 /// A junction or symbolic link (never a cloud placeholder). Inside a
 /// disposable folder it is removed as a link; its target is never entered.
 pub(super) fn plain_link(m: &fs::Metadata) -> bool {
     m.file_type().is_symlink() && !locations::placeholder(m)
 }
 
-fn environment_tree(root: &Path, relative: &str) -> Res<Tree> {
+fn environment_tree(root: &Path, relative: &str, draft: bool) -> Res<Tree> {
     let dir = root.join(relative);
     let m = fs::symlink_metadata(&dir).map_err(err)?;
     if linked(&m) || !m.is_dir() || !preview::disposable(&dir) {
         return Err("Not a Python environment or package cache".into());
     }
-    let (mut files, mut bytes, mut newest) = (0u64, 0u64, 0u128);
-    let mut pending = vec![dir.clone()];
-    while let Some(next) = pending.pop() {
-        for entry in fs::read_dir(&next).map_err(err)? {
-            let path = entry.map_err(err)?.path();
-            let m = fs::symlink_metadata(&path).map_err(err)?;
-            if locations::sensitive(&path) || locations::inventory_only(&path) {
-                return Err("Protected location inside the folder".into());
-            }
-            if path
-                .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case(".projectarium-keep"))
-            {
-                return Err("A .projectarium-keep marker protects this folder".into());
-            }
-            if path
-                .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
-            {
-                return Err("Nested repository inside the folder".into());
-            }
-            let time = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            // Any added, removed, resized or retimed entry changes this
-            // fingerprint, whatever its order in the listing.
-            let mut entry_hash = <sha2::Sha256 as sha2::Digest>::new();
-            sha2::Digest::update(&mut entry_hash, path.as_os_str().as_encoded_bytes());
-            sha2::Digest::update(&mut entry_hash, m.len().to_le_bytes());
-            sha2::Digest::update(&mut entry_hash, time.to_le_bytes());
-            let digest = sha2::Digest::finalize(entry_hash);
-            newest = newest.wrapping_add(u128::from_le_bytes(
-                digest[..16].try_into().map_err(|_| "Digest")?,
-            ));
-            if plain_link(&m) {
-                files += 1;
-                continue;
-            }
-            if linked(&m) {
-                return Err("Cloud placeholder or unsupported link inside the folder".into());
-            }
-            if m.is_dir() {
-                pending.push(path);
-            } else {
-                files += 1;
-                bytes = bytes.checked_add(m.len()).ok_or("Size overflow")?;
-            }
+    // A package may ship SQL migrations, key fixtures or settings examples.
+    // Only recognized tool-owned outputs have whole-cache semantics.
+    let whole_cache = preview::dependency_folder(&dir)
+        || preview::unity_package_cache(&dir)
+        || preview::next_build(&dir);
+    let mut members = Members::new();
+    let mut bytes = 0u64;
+    // Keep the parent handle live until every child has been inspected.
+    let mut stack: Vec<(fs::ReadDir, Option<File>)> =
+        vec![(fs::read_dir(&dir).map_err(err)?, None)];
+    while let Some((entries, _)) = stack.last_mut() {
+        let Some(entry) = entries.next() else {
+            stack.pop();
+            continue;
+        };
+        let entry = entry.map_err(err)?;
+        let path = entry.path();
+        // Windows already returned non-following metadata in the listing.
+        // Only the initial review can use it. Confirmation re-stats each
+        // name, then checks the actual handles before and during removal.
+        // NTFS directory lengths in a listing can differ from handle metadata.
+        let m = if draft && entry.file_type().map_err(err)?.is_file() {
+            entry.metadata()
+        } else {
+            fs::symlink_metadata(&path)
+        }
+        .map_err(err)?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("Invalid filename")?;
+        if !whole_cache && private_member(name) {
+            return Err(
+                "Private settings, credentials or a database are inside this folder".into(),
+            );
+        }
+        if locations::protected_for_cleanup(&path) {
+            return Err("Protected location inside the folder".into());
+        }
+        if path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(".projectarium-keep"))
+        {
+            return Err("A .projectarium-keep marker protects this folder".into());
+        }
+        if name.eq_ignore_ascii_case(".git")
+            || (name.eq_ignore_ascii_case("HEAD")
+                && discovery::repository_marker(path.parent().ok_or("Missing member parent")?)?)
+        {
+            return Err("Nested repository inside the folder".into());
+        }
+        members.insert(path.as_os_str().to_owned(), Member::read(&m)?);
+        if plain_link(&m) {
+            continue;
+        }
+        if linked(&m) {
+            return Err("Cloud placeholder or unsupported link inside the folder".into());
+        }
+        if m.is_dir() {
+            #[cfg(windows)]
+            let guard = Some(quarantine::checked_member(&path, true)?.0);
+            #[cfg(not(windows))]
+            let guard = None;
+            stack.push((fs::read_dir(&path).map_err(err)?, guard));
+        } else {
+            bytes = bytes.checked_add(m.len()).ok_or("Size overflow")?;
         }
     }
     Ok(Tree {
@@ -85,13 +170,13 @@ fn environment_tree(root: &Path, relative: &str) -> Res<Tree> {
         id: identity(&dir)?,
         bytes,
         entries: BTreeMap::new(),
-        environment: Some((files, newest)),
+        environment: Some(std::sync::Arc::new(members)),
     })
 }
 
 /// A Python virtual or conda environment anywhere in the project, recognized
 /// by its marker rather than its name. Reviewed by metadata only.
-pub(super) fn inspect_environment(root: &Path, relative: &str) -> Res<Tree> {
+pub(super) fn inspect_environment(root: &Path, relative: &str, draft: bool) -> Res<Tree> {
     if !codec::safe_name(relative) {
         return Err("Unsupported environment path".into());
     }
@@ -100,8 +185,10 @@ pub(super) fn inspect_environment(root: &Path, relative: &str) -> Res<Tree> {
     if shared.contains(&dir) || locations::sensitive(&dir) || locations::inventory_only(&dir) {
         return Err("Shared or protected environment location".into());
     }
+    #[cfg(windows)]
+    let _hold = quarantine::archive_directory(&dir)?;
     actions::check_keep(&dir)?;
-    environment_tree(root, relative)
+    environment_tree(root, relative, draft)
 }
 
 pub(super) fn inspect(root: &Path, relative: &str) -> Res<Tree> {
@@ -130,7 +217,13 @@ pub(super) fn inspect_scratch(root: &Path, relative: &str, allowed: &[String]) -
             return Err("No verified scratch output in this folder".into());
         }
         let _hold = quarantine::archive_directory(&root.join(relative))?;
-        windows::snapshot_with(root, relative, Some(members), &|| Ok(()))
+        windows::snapshot_with(root, relative, Some(members), &|| Ok(())).map_err(|e| {
+            if e == windows::UNKNOWN {
+                "This ignored folder contains protected or unverified items. Eligible files can be recycled separately.".into()
+            } else {
+                e
+            }
+        })
     }
     #[cfg(not(windows))]
     {
@@ -154,7 +247,7 @@ pub(super) fn final_check(
     check_policy: &dyn Fn() -> Res<()>,
 ) -> Res<()> {
     if expected.environment.is_some() {
-        if environment_tree(root, relative)? != *expected {
+        if environment_tree(root, relative, false)? != *expected {
             return Err("Environment changed after review".into());
         }
         return check_policy();
@@ -216,7 +309,8 @@ mod windows {
     use std::{collections::BTreeSet, io::Read, os::windows::fs::MetadataExt};
     use windows_sys::Win32::Storage::FileSystem::*;
 
-    const UNKNOWN: &str = "The folder contains unverified files or an unsupported layout";
+    pub(super) const UNKNOWN: &str =
+        "The folder contains unverified files or an unsupported layout";
     const MAX_MEMBERS: usize = 32_768;
     const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -451,8 +545,8 @@ mod windows {
         if expected.scratch.is_none() {
             validate_name(relative)?;
         }
-        let _parents = quarantine::archive_directory(root)?;
         let dir = root.join(relative);
+        let _parents = quarantine::archive_directory(dir.parent().ok_or("Missing output parent")?)?;
         let top = quarantine::deletion_handle(&dir, true, 0)?;
         if !expected.id.starts_with("w-") || identity(&dir)? != expected.id {
             return Err(UNKNOWN.into());
@@ -547,9 +641,45 @@ mod windows {
         quarantine::dispose(top).map(|_| ())
     }
 
-    /// Delete a reviewed Python environment, deepest entries first, by
-    /// handle. Links fail closed; a file with other hard links loses only
-    /// this name (conda links packages from its cache).
+    /// Walk once for preflight and again for removal. Bind every decision to
+    /// metadata on the handle used for disposal, including links. A directory
+    /// handle denies replacement throughout recursion.
+    fn visit_unit(dir: &Path, members: &Members, mut removal: Option<&mut Removed>) -> Res<usize> {
+        let mut count = 0;
+        for entry in fs::read_dir(dir).map_err(err)? {
+            let path = entry.map_err(err)?.path();
+            let expected = members
+                .get(path.as_os_str())
+                .ok_or("New member after review")?;
+            let handle = if expected.link {
+                quarantine::link_handle(&path)?
+            } else if expected.directory {
+                quarantine::deletion_handle(&path, true, 0)?
+            } else {
+                let (probe, links) = quarantine::checked_member(&path, false)?;
+                drop(probe);
+                quarantine::deletion_handle(&path, false, links)?
+            };
+            let m = handle.metadata().map_err(err)?;
+            if locations::placeholder(&m) || Member::read(&m)? != *expected {
+                return Err("Folder member changed after review".into());
+            }
+            count += 1;
+            if expected.directory && !expected.link {
+                count += visit_unit(&path, members, removal.as_deref_mut())?;
+            }
+            if let Some(removed) = removal.as_deref_mut() {
+                let allocation = quarantine::dispose(handle)?;
+                if !expected.directory && !expected.link {
+                    removed.allocated += allocation;
+                    removed.logical += expected.size;
+                }
+                removed.members += 1;
+            }
+        }
+        Ok(count)
+    }
+
     pub(super) fn delete_environment(
         root: &Path,
         relative: &str,
@@ -557,68 +687,30 @@ mod windows {
         check: &dyn Fn() -> Res<()>,
         removed: &mut Removed,
     ) -> Res<()> {
-        let _parents = quarantine::archive_directory(root)?;
         let dir = root.join(relative);
+        let _parents = quarantine::archive_directory(dir.parent().ok_or("Missing output parent")?)?;
         let top = quarantine::deletion_handle(&dir, true, 0)?;
-        if identity(&dir)? != expected.id || super::environment_tree(root, relative)? != *expected {
+        if identity(&dir)? != expected.id
+            || super::environment_tree(root, relative, false)? != *expected
+        {
             return Err("Environment changed after review".into());
         }
         check()?;
         actions::check_keep(&dir)?;
-        // Open every member for deletion first, so a running interpreter or
-        // a locked file stops the cleanup before anything is removed.
-        fn preflight(dir: &Path) -> Res<()> {
-            for entry in fs::read_dir(dir).map_err(err)? {
-                let path = entry.map_err(err)?.path();
-                let m = fs::symlink_metadata(&path).map_err(err)?;
-                if super::plain_link(&m) {
-                    drop(quarantine::link_handle(&path)?);
-                    continue;
-                }
-                if linked(&m) {
-                    return Err("Unsupported link inside the folder".into());
-                }
-                if m.is_dir() {
-                    preflight(&path)?;
-                    drop(quarantine::deletion_handle(&path, true, 0)?);
-                } else {
-                    let (probe, links) = quarantine::checked_member(&path, false)?;
-                    drop(probe);
-                    drop(quarantine::deletion_handle(&path, false, links)?);
-                }
-            }
-            Ok(())
+        let members = expected
+            .environment
+            .as_deref()
+            .ok_or("Missing reviewed members")?;
+        if visit_unit(&dir, members, None)
+            .map_err(|e| format!("Folder in use or protected: {e}"))?
+            != members.len()
+        {
+            return Err("Folder changed before deletion".into());
         }
-        preflight(&dir).map_err(|e| format!("Environment in use or protected: {e}"))?;
         check()?;
-        fn remove(dir: &Path, removed: &mut Removed) -> Res<()> {
-            for entry in fs::read_dir(dir).map_err(err)? {
-                let path = entry.map_err(err)?.path();
-                let m = fs::symlink_metadata(&path).map_err(err)?;
-                if super::plain_link(&m) {
-                    // The link itself goes; what it points to is untouched.
-                    quarantine::dispose(quarantine::link_handle(&path)?)?;
-                    removed.members += 1;
-                    continue;
-                }
-                if linked(&m) {
-                    return Err("Unsupported link inside the folder".into());
-                }
-                if m.is_dir() {
-                    remove(&path, removed)?;
-                    quarantine::dispose(quarantine::deletion_handle(&path, true, 0)?)?;
-                } else {
-                    let (probe, links) = quarantine::checked_member(&path, false)?;
-                    drop(probe);
-                    let file = quarantine::deletion_handle(&path, false, links)?;
-                    removed.allocated += quarantine::dispose(file)?;
-                    removed.logical += m.len();
-                }
-                removed.members += 1;
-            }
-            Ok(())
+        if visit_unit(&dir, members, Some(removed))? != members.len() {
+            return Err("Folder changed during deletion".into());
         }
-        remove(&dir, removed)?;
         quarantine::dispose(top).map(|_| ())
     }
 
@@ -708,6 +800,32 @@ mod tests {
         .unwrap();
         fs::write(dir.join("demo/index.js"), "export default 1").unwrap();
         dir
+    }
+
+    #[test]
+    fn late_member_after_preflight_survives() {
+        let tmp = fixture();
+        let root = tmp.path().join("project");
+        let dir = npm(&root);
+        fs::write(root.join("package.json"), "{}").unwrap();
+        let tree = inspect_environment(&root, "node_modules", true).unwrap();
+        let late = dir.join("demo/work.txt");
+        let calls = std::cell::Cell::new(0);
+        let result = delete_output(
+            &root,
+            "node_modules",
+            &tree,
+            &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    fs::write(&late, "mine").map_err(err)?;
+                }
+                Ok(())
+            },
+            &mut Removed::default(),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(late).unwrap(), "mine");
     }
 
     #[test]

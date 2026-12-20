@@ -7,11 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub struct Watcher(Arc<AtomicBool>);
+pub struct Watcher {
+    stop: Arc<AtomicBool>,
+    _coverage: dirty::Coverage,
+}
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release)
+        self.stop.store(true, Ordering::Release)
     }
 }
 
@@ -26,12 +29,16 @@ fn rescan_gap() -> Duration {
         .map_or(Duration::from_secs(180), Duration::from_millis)
 }
 
-fn relevant(event: notify::Result<Event>) -> bool {
-    let Ok(e) = event else { return true };
-    if e.need_rescan() {
-        return true;
-    }
-    if !e.paths.is_empty() && e.paths.iter().all(|p| locations::sensitive(p)) {
+fn directory_hint(e: &Event) -> bool {
+    matches!(e.kind, EventKind::Modify(notify::event::ModifyKind::Any))
+        && !e.paths.is_empty()
+        && e.paths
+            .iter()
+            .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !linked(&m)))
+}
+
+fn discover(e: &Event, hint: bool) -> bool {
+    if e.paths.iter().all(|p| locations::sensitive(p)) {
         return false;
     }
     match e.kind {
@@ -40,12 +47,7 @@ fn relevant(event: notify::Result<Event>) -> bool {
         // reference checkout. Retain file events, unknown paths, reparse points,
         // creates, removals, renames and overflow. Periodic reconciliation still
         // covers dropped notifications and directory permission changes.
-        EventKind::Modify(notify::event::ModifyKind::Any) => {
-            e.paths.is_empty()
-                || e.paths
-                    .iter()
-                    .any(|p| !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !linked(&m)))
-        }
+        EventKind::Modify(notify::event::ModifyKind::Any) => !hint,
         EventKind::Modify(notify::event::ModifyKind::Data(_)) => e.paths.iter().any(|p| {
             let s = p
                 .file_name()
@@ -76,22 +78,31 @@ struct Changes {
     latest: Option<Instant>,
 }
 
-fn collect(changes: &Mutex<Changes>, event: notify::Result<Event>) {
-    let Ok(mut c) = changes.lock() else { return };
-    c.latest = Some(Instant::now());
-    let paths = match &event {
-        Ok(e) if !e.need_rescan() && !e.paths.is_empty() => e.paths.clone(),
-        Ok(e) if matches!(e.kind, EventKind::Access(_)) => return,
+fn collect(coverage: &dirty::Coverage, changes: &Mutex<Changes>, event: notify::Result<Event>) {
+    // Invalidate even sensitive paths and ordinary writes before discovery
+    // filtering or debounce. A rename invalidates both old and new locations.
+    let e = match event {
+        Ok(e) if !e.need_rescan() && matches!(e.kind, EventKind::Access(_)) => return,
+        Ok(e) if !e.need_rescan() && !e.paths.is_empty() => e,
         _ => {
-            c.everything = true;
+            coverage.interrupt();
+            if let Ok(mut c) = changes.lock() {
+                c.latest = Some(Instant::now());
+                c.everything = true;
+            }
             return;
         }
     };
-    if matches!(event.as_ref().map(|e| e.kind), Ok(EventKind::Access(_))) {
-        return;
+    let hint = directory_hint(&e);
+    if !hint {
+        for path in &e.paths {
+            coverage.session.invalidate(path);
+        }
     }
-    let relevant = relevant(event);
-    for p in paths {
+    let relevant = discover(&e, hint);
+    let Ok(mut c) = changes.lock() else { return };
+    c.latest = Some(Instant::now());
+    for p in e.paths {
         if relevant {
             c.discovery.insert(p);
         } else if !locations::sensitive(&p) {
@@ -148,11 +159,16 @@ impl Catalog {
         let changes = Arc::new(Mutex::new(Changes::default()));
         let incoming = changes.clone();
         let stop = Arc::new(AtomicBool::new(false));
-        let handle = Watcher(stop.clone());
+        let coverage = self.dirty.register()?;
+        let handle = Watcher {
+            stop: stop.clone(),
+            _coverage: coverage.clone(),
+        };
+        let callback = coverage.clone();
         let (send, recv) = mpsc::sync_channel(1);
         let mut backend = RecommendedWatcher::new(
             move |e| {
-                collect(&incoming, e);
+                collect(&callback, &incoming, e);
                 let _ = send.try_send(());
             },
             Config::default().with_follow_symlinks(false),
@@ -203,6 +219,7 @@ impl Catalog {
                                 if paths.contains(p) {
                                     true
                                 } else {
+                                    coverage.set(p, false);
                                     let _ = backend.unwatch(p);
                                     dirty = Some(Instant::now());
                                     all = true;
@@ -213,12 +230,14 @@ impl Catalog {
                                 if !watched.contains(&p)
                                     && backend.watch(&p, RecursiveMode::Recursive).is_ok()
                                 {
+                                    coverage.set(&p, true);
                                     watched.insert(p);
                                 }
                             }
                         }
                     }
                     if Instant::now() >= reconcile {
+                        cat.dirty.gap();
                         dirty.get_or_insert_with(Instant::now);
                         all = true;
                         reconcile = Instant::now() + Duration::from_secs(900);
@@ -232,6 +251,13 @@ impl Catalog {
                     });
                     if let Some(c) = settled {
                         if c.everything {
+                            // A backend error can also mean a dead subscription.
+                            // Re-establish watches on the following root tick.
+                            for p in watched.drain() {
+                                coverage.set(&p, false);
+                                let _ = backend.unwatch(&p);
+                            }
+                            all = true;
                             dirty.get_or_insert_with(Instant::now);
                         }
                         if !c.discovery.is_empty() || !c.touched.is_empty() {
@@ -395,8 +421,12 @@ impl Catalog {
 #[test]
 fn overflow_requests_reconciliation_even_without_paths() {
     let overflow = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
-    assert!(relevant(Ok(overflow)));
-    assert!(relevant(Err(notify::Error::generic("lost events"))));
+    for event in [Ok(overflow), Err(notify::Error::generic("lost events"))] {
+        let changes = Mutex::new(Changes::default());
+        let coverage = Arc::new(dirty::Session::default()).register().unwrap();
+        collect(&coverage, &changes, event);
+        assert!(changes.lock().unwrap().everything);
+    }
 }
 
 #[cfg(test)]
@@ -404,17 +434,65 @@ mod tests {
     use super::*;
     use notify::event::{ModifyKind, RemoveKind};
     #[test]
+    fn rename_invalidates_both_trees() {
+        let changes = Mutex::new(Changes::default());
+        let session = Arc::new(dirty::Session::default());
+        let callback = session.register().unwrap();
+        let cursor = session.generation();
+        let rename = Event::new(EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::Both,
+        )))
+        .add_path("app/old".into())
+        .add_path("app/new".into());
+        collect(&callback, &changes, Ok(rename));
+        assert!(session.changed(Path::new("app/old/module"), cursor));
+        assert!(session.changed(Path::new("app/new/module"), cursor));
+        assert!(!session.changed(Path::new("app/other/module"), cursor));
+    }
+    #[test]
+    fn cleanup_invalidation_precedes_discovery_filters_and_debounce() {
+        let changes = Mutex::new(Changes::default());
+        let session = Arc::new(dirty::Session::default());
+        let callback = session.register().unwrap();
+        callback.set(Path::new("app"), true);
+        let cursor = session.generation();
+        for name in [
+            "app/.git/index",
+            "app/src/main.rs",
+            "app/node_modules/pkg/.env",
+        ] {
+            let write = Event::new(EventKind::Modify(ModifyKind::Data(
+                notify::event::DataChange::Any,
+            )));
+            collect(&callback, &changes, Ok(write.add_path(name.into())));
+            assert!(session.changed(Path::new(name), cursor));
+        }
+        assert!(!session.changed(Path::new("app/target"), cursor));
+        let overflow = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        collect(&callback, &changes, Ok(overflow));
+        assert!(session.changed(Path::new("app/target"), cursor));
+        assert!(!session.covered(Path::new("app")));
+    }
+
+    #[test]
     fn directory_timestamp_hints_do_not_dismiss_a_preview() {
         let root = tempfile::tempdir_in(model::fixture_base()).unwrap();
         let file = root.path().join(".gitignore");
         fs::write(&file, "reference/").unwrap();
         let change = Event::new(EventKind::Modify(ModifyKind::Any));
-        assert!(!relevant(Ok(change.clone().add_path(root.path().into()))));
-        assert!(relevant(Ok(change.clone().add_path(file))));
-        assert!(relevant(Ok(change.add_path(root.path().join("missing")))));
-        assert!(relevant(Ok(Event::new(EventKind::Remove(
-            RemoveKind::Folder
-        ))
-        .add_path(root.path().into()))));
+        let hint = change.clone().add_path(root.path().into());
+        let session = Arc::new(dirty::Session::default());
+        let callback = session.register().unwrap();
+        let cursor = session.generation();
+        collect(&callback, &Mutex::new(Changes::default()), Ok(hint.clone()));
+        assert!(!session.changed(&file, cursor));
+        assert!(directory_hint(&hint));
+        assert!(!directory_hint(&change.clone().add_path(file)));
+        assert!(!directory_hint(
+            &change.add_path(root.path().join("missing"))
+        ));
+        assert!(!directory_hint(
+            &Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(root.path().into())
+        ));
     }
 }

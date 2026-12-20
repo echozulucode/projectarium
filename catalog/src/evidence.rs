@@ -233,12 +233,20 @@ impl Catalog {
     }
 
     fn inspect_live(&self, c: &Candidate, mode: PreviewMode) -> Res<(Revision, Inspection)> {
+        self.inspect_inventory(c, mode, &mut |_| None)
+    }
+    pub(super) fn inspect_inventory(
+        &self,
+        c: &Candidate,
+        mode: PreviewMode,
+        sizes: &mut dyn FnMut(&str) -> Option<u64>,
+    ) -> Res<(Revision, Inspection)> {
         if !matches!(c.kind, DiscoveryKind::Git | DiscoveryKind::Nested) {
             return Err("Preview requires an independent Git checkout. Folder projects, bare repositories, linked worktrees and submodules are protected.".into());
         }
         self.live(c)?;
         let before = revision(&c.path)?;
-        let mut report = preview::inspect(c, mode)?;
+        let mut report = preview::inspect_with_sizes(c, mode, sizes)?;
         self.live(c)?;
         if revision(&c.path)? != before {
             return Err("HEAD or tracked index changed during inspection. Retry.".into());

@@ -11,6 +11,10 @@ pub fn sensitive(path: &Path) -> bool {
 pub fn inventory_only(path: &Path) -> bool {
     test(path, Scope::Sync)
 }
+/// Check both cleanup vetoes with one Windows volume lookup and policy read.
+pub fn protected_for_cleanup(path: &Path) -> bool {
+    test(path, Scope::Cleanup)
+}
 pub fn refresh() {
     #[cfg(windows)]
     win::refresh();
@@ -33,6 +37,7 @@ enum Scope {
     Discovery,
     Content,
     Sync,
+    Cleanup,
 }
 fn test(path: &Path, scope: Scope) -> bool {
     #[cfg(windows)]
@@ -138,6 +143,9 @@ mod win {
 
     impl Rules {
         fn matches(&self, path: &str, scope: Scope) -> bool {
+            if matches!(scope, Scope::Cleanup) {
+                return self.matches(path, Scope::Content) || self.matches(path, Scope::Sync);
+            }
             let Some((_, relative)) = path.split_once('/') else {
                 return true;
             };

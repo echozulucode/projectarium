@@ -3,9 +3,9 @@ type: plan
 ---
 # Projectarium: find, reclaim, and archive development projects
 
-**Status:** M1–M5, PA-6.1 through PA-6.7, PA-7.1 through PA-7.5 and PA-8.1 are integrated on Windows. PA-8.1 follows the [UI/UX review](reviews/ui-ux/README.md): cleanup has no typed codes, one review for any selection size, and Deep clean (formerly Squeaky Clean) as the deeper scope. The last installer rehearsal predates the new views. Archiving preserves the original. Checkout quarantine requires a separate review. See [contract](contract.md) and [verification](status.md).
+**Status:** M1–M5, PA-6.1 through PA-6.7, PA-7.1 through PA-7.5 and PA-8.1 through PA-8.9 are integrated on Windows. PA-8.1 follows the [UI/UX review](reviews/ui-ux/README.md): cleanup has no typed codes, one review for any selection size, and Deep clean (formerly Squeaky Clean) as the deeper scope. The last installer rehearsal predates the new views. Archiving preserves the original. Checkout quarantine requires a separate review. See [contract](contract.md) and [verification](status.md).
 **Main objective** (owner, 2026-12-19): reclaim space. Clean offers whole regenerable folders, including pnpm `node_modules` and Next.js build folders with links, in one review; caution protects user work, not generated folders. See [AGENTS.md](../AGENTS.md) and the [review hand-off](handoff.md).
-**Next step** is the review and gap-closing round in [handoff](handoff.md). Then decide whether to rehearse an unsigned Windows upgrade with the new history views and earlier receipts. Signing is on hold. Keep the CLI read-only and checkout quarantine individually confirmed. Permanent project deletion remains disabled.
+**Next step** after PA-8.9 is to reduce repeated Git launches during live confirmation and initial activity checks. Reproduce the per-item cost with `just confirmation-speed`. Then decide whether to rehearse an unsigned Windows upgrade with the new history views and earlier receipts. Signing is on hold. Keep the CLI read-only and checkout quarantine individually confirmed. Permanent project deletion remains disabled.
 
 ## Productivity priorities
 
@@ -261,3 +261,65 @@ Add one selected project independently of root discovery. Verify persisted scope
 ## PA-6.7 · Recommended cleanup
 
 [Scenarios](../features/recommended_cleanup.feature). Broaden npm, Python and Cargo coverage with disposable fixtures. Verify defaults, opt-out, single confirmation, changed plans and protected work through the Windows app. Windows gate passed for supported layouts. See [evidence](status.md#pa-67-recommended-cleanup). No purge.
+
+## PA-8.5 Windows review and gap closure
+
+Four [reviews](reviews/2026-12-gaps/usability.md) put reclaimable output and nested recycling first, with protection a release gate for every unit. Then correct discovery and confirmation text. The issue register starts this round at PA-I46.
+
+- Space owns preview/src/walk.rs and lib.rs, catalog/tests/generated_units.rs and docs/indexing-rules.md for marked Godot, CMake and custom Next units (I47). Gate on positive and lookalike Git fixtures and repeat all 18 measurements.
+- Safety owns catalog/src/trees.rs, quarantine.rs and catalog/tests/cleanup_flow.rs (I48–49). Prove private data survives both modes and guard the final recursive walk.
+- Discovery reviewer owns two consecutive packages. First Windows shell paths in catalog/src/recycle.rs and review clarity in ui/main.tsx (I46, I51). Then discovery/src/lib.rs, discovery/tests/local.rs and catalog/src/lib.rs rules version (I50). Gate on shell parsing and exactly 309 expected projects.
+- Lead owns integration, verification/walk.mjs, features, shared contracts and registers. Space integrates rule text supplied by the other owners to keep a single writer. Gate on fmt, strict Clippy, workspace tests, UI and isolated desktop builds and all 13 walks. Defer ambiguous caches, saves and weaker markers.
+- I52 joins the Windows path package. The discovery reviewer also owns catalog/src/policy.rs for interior spaces in ordinary ignored-file parents. Keep device, traversal, shared and private names blocked. The lead tests both nested cases in the native walk.
+- Integration for I51 belongs to the lead in catalog/src/actions.rs and the combined receipt assertion in catalog/tests/cleanup_flow.rs after safety handoff. Return the projected Recycle Bin flag on the review copy only, keeping pending quarantine actions unchanged.
+
+PA-8.5 closed for the selected layouts on Windows. [Integrated results](status.md#pa-85-integrated-windows-gate) cover all four reviews and the walk retry. Next, measure large-tree confirmation in release mode, test late changes and provider placeholders (I54), and add fixture-backed recognition for the remaining ecosystems (I47, I53).
+
+## PA-8.6 · Generated output and nested repositories
+
+Goal for the next test build is to reclaim common generated output in one confirmation without widening deletion to source, local data or an embedded repository. PA-I47, PA-I53 and PA-I54 remain the backlog. The lead owns this sequential package.
+
+1. Protect bare Git repositories anywhere in whole output units. Use real Git to reproduce, then require a blocked review in both modes and repeat checks before removal (PA-I55).
+2. Add the first PA-I47 layouts with strong evidence. Require a matching .NET project and generated files for bin and obj, Gradle configuration plus compiler and archive output for build, and Dart package metadata and compiler output for Flutter. Reject mixed and linked marker paths. Exercise both review modes, apparent bytes, a changed marker and actual confirmation in disposable Git projects. Keep discovery unchanged.
+3. Verify through the native actions walk, all 13 walks, workspace tests, strict Clippy and formatting. Keep the owner app running. Record synthetic results and residual gaps before handoff.
+
+Next slices in order
+- Extend coverage to Flutter app builds, Vite dist, Unity Artifacts, Unreal Intermediate and DerivedDataCache, and more CMake and Next layouts. Require reliable origin markers and negative fixtures for source, editor data, local saves and customization. Exclude Unreal Saved.
+- Investigate Yarn PnP offline cache provenance (PA-I53). Keep offline-only packages and checked-in archives protected.
+- Measure release-mode confirmation on the 40,000-file and 35-project fixtures before changing the repeated Git and filesystem checks. For PA-I54 test partial receipts, handle identity during replacement, and a disposable live provider. Preserve revalidation.
+- For the next usability pass, distinguish apparent size, shared storage and the estimated allocation reclaimed in the review and receipt. Give a specific explanation for rejected output layouts.
+
+Integration addition for PA-I56. The new compiler units must contribute their byte totals to the restart stamp because an in-place rewrite need not update a parent directory timestamp. Reuse the layout metadata already collected. Gate on unchanged restart, one resized nested DLL and a fresh review. Leave the fast paths for other generated trees alone.
+
+PA-8.6 closed for this first set of compiler layouts. [Windows checks and test guidance](status.md#pa-86-windows-compiler-and-safety-checks) cover the selected fixes. Prioritize batch latency and repeatability (PA-I57) before broader recognition. Measure the review, revalidation and removal stages separately under quiet and busy conditions without weakening safety checks.
+
+## PA-8.7 · Deep clean preparation
+
+Measure from opening Deep clean to an enabled review separately from confirmation. Use a synthetic Windows Git project with whole units, ignored folders, a nested repository and private settings. Time the catalog independently on pnpm junctions and a 40,000-file tree. The lead owns this sequential change. Share Git evidence within a single draft, reduce duplicate metadata work, and preserve fresh checks at confirmation. Retain all eligible folders, sizes, vetoes and dispositions. Run real Git regressions and the native review benchmark, then verify the action path. No owner checkout is needed for the synthetic measurements.
+PA-8.7 [synthetic gate](status.md#pa-87-deep-clean-preparation-measurements) passed. Follow up on PA-I58 with a named layout. Measure multi-project queueing and alternative-mode prefetch separately before increasing concurrency.
+
+## PA-8.8 · Reuse cleanup inventory
+Windows synthetic baseline 1460 ms for an 18-item Deep clean. Target warm preparation under 200 ms and under 250 ms for 40k files. Measure separately from confirmation. Preserve live validation and separate modes. No discovery changes.
+- A lead owns catalog actions, inventory, index storage, model, integration, docs, features, justfile and catalog benchmarks.
+- B watcher agent owns catalog/src/watch.rs and catalog/src/dirty.rs. Record changes before debounce, support per-folder reuse and fail closed on gaps.
+- C journal agent owns catalog/src/journal.rs and catalog/Cargo.toml Windows features. Probe without elevation and replay bounded changes with conservative discontinuity handling.
+- D desktop agent owns desktop/src/main.rs, ui and verification/walk.mjs. Surface freshness, background refresh and repeat-open measurements.
+Gate on unchanged, changed, restart, overflow and stale confirmation fixtures plus workspace and isolated desktop walks.
+
+PA-8.8 follow-up. The [Windows measurements](status.md#pa-88--saved-cleanup-reviews-on-windows) separate the cold, warm and restart cases. Prioritize the cold batch and confirmation path in PA-I58. Profile Git process launches, duplicate walks during live validation and the cost of journal capture on large outputs. Keep fresh confirmation and bounded fallback. Check the actual owner layout only when explicitly named.
+
+PA-8.8 A–D integrated. Both warm preparation targets passed on synthetic Windows fixtures. The cold and confirmation timings remain open under PA-I58. Keep the release installer gate separate.
+
+## PA-8.9 · Faster change checks and whole-folder cleanup
+
+Use PA-8.8 review timings and a repeatable 40-repository startup probe. The owner wants generated package trees treated as units and already absent output treated as success. Keep independent Git, link, placeholder, location, nested repository and keep-marker checks. Ordinary data and ignored files stay protected.
+- Startup owns catalog/src/analysis.rs, catalog/src/lib.rs, index/src/lib.rs and startup tests. Remove package descent from change stamps, measure catch-up stages and avoid repeated database work.
+- Desktop owns ui and verification/walk.mjs. Stabilize list geometry while loading sizes, show saved estimates and verify startup with a fixture.
+- Completion owns new catalog/src/actions/absent.rs and new catalog/tests/absent.rs. Verify safely absent generated directories and reconcile the reviewed selection. Lead wires calls and receipts.
+- Lead owns remaining files, inventory and preview fast paths, confirmation integration, policy, observability, rules, fixtures, justfile and docs. Recheck changed and protected cases and compare timing before and after.
+
+PA-8.9 integration. Retain the active watch and matching project stamp for age-independent Clean estimates. Require fresh matching when using restored evidence. Only an independently verified missing generated leaf counts as complete. Preserve the reviewed IDs in the receipt. Treat manifest-backed tool output as a unit while protecting ordinary database families. No discovery classification or schema change.
+
+## Next gate · PA-I58
+
+Measure Git command counts by operation without collecting paths or command arguments. On a four-checkout Windows fixture, confirmation alone launched 136 processes in each mode. Start with repeated tracked-path and revision queries inside a single live inspection. Keep the index and HEAD checks at mutation, the pinned parent chain and the final tree comparison. Compare the 35-project wall clock, first background checks and changed-file refusal alongside the call count. Recheck junctions, changed Git state and mixed absent selections before widening reuse.

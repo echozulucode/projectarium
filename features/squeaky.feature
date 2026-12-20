@@ -65,3 +65,47 @@ Feature: Deep clean
     When I run Deep clean
     Then that item stays in place
     And the result says why it was not cleaned
+
+  @pa_8_5
+  Scenario: Recycle ignored files in several folders together
+    Given a project ignores temporary files in its root and in folders with spaces
+    When I review Deep clean
+    Then I see how much will be deleted permanently and how much will go to the Recycle Bin
+    When I confirm once
+    Then the ignored temporary files go to the Recycle Bin
+    And my other files stay in place
+
+  Scenario: Review several generated and ignored folders together
+    Given a checkout has build output, ignored temporary folders and private files
+    When I open Deep clean from the project menu
+    Then one review offers the build output and eligible temporary folders
+    And private files and nested repositories stay protected
+    And opening the review leaves the checkout unchanged
+
+  @pa_8_8
+  Scenario: Reopen an unchanged cleanup review
+    Given I reviewed Deep clean and left the project unchanged
+    When I open Deep clean again
+    Then the review identifies the saved results
+    And I can check the project again before confirming
+
+  @pa_8_8
+  Scenario: Work changes after a saved review opens
+    Given I reopened a saved cleanup review
+    And a selected folder has since gained a tracked file
+    When I confirm cleanup
+    Then the folder stays in place
+    And I am asked to review the changes
+
+  @pa_8_8
+  Scenario: A build runs while Projectarium is closed
+    Given a build changed a dependency folder while Projectarium was closed
+    When I review the project after reopening Projectarium
+    Then the review shows the updated folder size
+
+  @pa_8_9
+  Scenario: Ignored database files stay together
+    Given an ignored folder contains a database, its logs and an unrelated temporary file
+    When I confirm Deep clean
+    Then the database and its companion files stay in place
+    And only the eligible temporary file goes to the Recycle Bin

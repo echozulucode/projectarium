@@ -2,7 +2,7 @@ import { useOutputSizes } from "./OutputSizes";
 import { type Counters } from "./IndexingDetails";
 import { IndexingPanel, indexingPercent, type Problem } from "./IndexingPanel";
 import { Markdown } from "./Markdown";
-import { completedProjects, reconcile, type Batch } from "./continuity";
+import { cleanupSucceeded, completedProjects, reconcile, type Batch } from "./continuity";
 import { useReadingPosition } from "./useReadingPosition";
 import { FolderMenu } from "./FolderMenu";
 import { Removal } from "./Removal";
@@ -490,6 +490,7 @@ function CheckoutReport({ project }: { project: Inspection }) {
   );
 }
 type CleanupEntry = {
+  recycle: boolean;
   revision_hint: string;
   recommended: boolean;
   directory: boolean;
@@ -503,6 +504,7 @@ type CleanupEntry = {
   reason: string;
 };
 type CleanupOptions = {
+  reused: number;
   direct_confirmation: boolean;
   warnings: string[];
   version: number;
@@ -642,23 +644,25 @@ function CleanupResult({
   compact?: boolean;
 }) {
   const deleting = receipt.permanent;
-  const reclaimed = receipt.items.reduce(
+  const absent = receipt.items.filter((i) => i.status === "already_absent");
+  const performed = receipt.items.filter((i) => i.status !== "already_absent");
+  const reclaimed = performed.reduce(
     (sum, item) => sum + item.reclaimed_bytes,
     0,
   );
   const success = deleting ? "deleted" : "quarantined";
   const ok = (status: string) => status === success || status === "recycled";
   const moved = receipt.items.filter((item) => ok(item.status));
-  const failed = receipt.items.filter((item) => !ok(item.status));
+  const failed = performed.filter((item) => !ok(item.status));
   const recycled = receipt.items
     .filter((i) => i.status === "recycled")
     .reduce((n, i) => n + i.entry.bytes, 0);
   const onlyRecycled =
     deleting && moved.length > 0 && moved.every((i) => i.status === "recycled");
-  const cleanedProjects = new Set(moved.map((i) => i.entry.checkout_id)).size;
+  const cleanedProjects = new Set([...moved, ...absent].map((i) => i.entry.checkout_id)).size;
   const failedProjects = new Set(failed.map((i) => i.entry.checkout_id)).size;
   const total = deleting
-    ? receipt.items
+    ? performed
         .filter((i) => i.status !== "recycled")
         .reduce((n, i) => n + i.deleted_bytes, 0)
     : moved.reduce((n, i) => n + i.entry.bytes, 0);
@@ -680,6 +684,8 @@ function CleanupResult({
           </>
         )}
         {recycled > 0 && " · " + size(recycled) + " to the Recycle Bin"}
+        {absent.length > 0 &&
+          " · " + absent.length + (absent.length === 1 ? " folder" : " folders") + " already gone"}
         {failed.length > 0 &&
           " · " + failedProjects + " not cleaned, see below"}
       </p>
@@ -716,6 +722,11 @@ function CleanupResult({
 
         {moved.map(({ entry }) => (
           <FileMove key={entry.id} entry={entry} deleting={deleting} />
+        ))}
+        {absent.map(({ entry }) => (
+          <p key={entry.id} data-testid="already-absent">
+            Already gone · <bdi>{entry.source}</bdi> · No space counted
+          </p>
         ))}
 
         <Exclusions items={receipt.exclusions} />
@@ -990,6 +1001,7 @@ function Cleanup({
   const chosen = plan?.entries.filter((e) => selected.includes(e.id)) ?? [];
   const risky = chosen.filter((e) => !e.recommended);
   const bytes = chosen.reduce((sum, e) => sum + e.bytes, 0);
+  const recycled = chosen.reduce((sum, e) => sum + (e.recycle ? e.bytes : 0), 0);
   const projects = new Set(chosen.map((e) => e.checkout_id)).size;
   const skipped = notCleaned(snapshot, plan);
   const reject = (e: unknown) => {
@@ -1040,9 +1052,7 @@ function Cleanup({
       setStage("");
       refresh();
       if (
-        result.items.every((i) =>
-          ["deleted", "quarantined", "recycled"].includes(i.status),
-        )
+        result.items.every((i) => cleanupSucceeded(i.status))
       ) {
         done(result, readings);
         return;
@@ -1098,9 +1108,7 @@ function Cleanup({
       );
     });
   const title = receipt
-    ? receipt.items.some(
-        (i) => !["deleted", "quarantined", "recycled"].includes(i.status),
-      )
+    ? receipt.items.some((i) => !cleanupSucceeded(i.status))
       ? "Cleanup finished with problems"
       : "Cleanup complete"
     : cleanupTitle(snapshot.projects.map((p) => p.path));
@@ -1172,7 +1180,17 @@ function Cleanup({
               {CHANGED} Changed items are marked. Nothing was cleaned yet.
             </p>
           )}
-          {(stale || failure || !!error) && !scopeChanged && !stage && (
+          {plan && !stale && !scopeChanged && !applying && (
+            <small data-testid="inventory-source" data-reused={plan.reused}>
+              {plan.reused
+                ? plan.reused === snapshot.projects.length
+                  ? "Saved results. Selected items will be checked again."
+                  : `Saved results for ${plan.reused} of ${snapshot.projects.length} projects. Selected items will be checked again.`
+                : "Checked when opened."}
+            </small>
+          )}
+          {(stale || failure || !!error || !!plan?.reused) &&
+            !scopeChanged && !stage && (
             <button
               data-testid="recheck-output"
               disabled={checking}
@@ -1197,8 +1215,15 @@ function Cleanup({
             (plan.entries.length ? (
               <>
                 <p className="cleanup-headline" data-testid="cleanup-ready">
-                  <strong>{size(bytes)}</strong>{" "}
-                  {deep ? "to delete" : "of build output to delete"}
+                  <strong>{size(bytes - recycled)}</strong>{" "}
+                  {deep ? (
+                    <>
+                      to delete permanently · <strong>{size(recycled)}</strong>{" "}
+                      to the Recycle Bin
+                    </>
+                  ) : (
+                    "of build output to delete"
+                  )}
                   {projects > 1 && " from " + projects + " projects"}
                   {chosen.length < plan.entries.length &&
                     " · " +
@@ -1208,7 +1233,7 @@ function Cleanup({
                 <div className="cleanup-controls">
                   <small data-testid="move-impact">
                     {deep
-                      ? "Build output is deleted. Everything else your .gitignore matches goes to the Recycle Bin, so you can restore it. Tracked files, nested repositories and files that look like keys or .env settings stay."
+                      ? "Recycled files still use space until you empty the Recycle Bin. See Details for each item's destination."
                       : "Build output is deleted and can be rebuilt. It isn't moved to the Recycle Bin."}
                   </small>
                   <button
@@ -1226,6 +1251,10 @@ function Cleanup({
                 {deep
                   ? "Nothing that .gitignore matches can be removed."
                   : "Nothing to clean."}
+                <small data-testid="cleanup-reason">
+                  {" "}
+                  {plan.warnings[0] ?? plan.exclusions[0] ?? skipped[0]?.reason}
+                </small>
               </p>
             ))}
           <details
@@ -1243,7 +1272,7 @@ function Cleanup({
             </summary>
             {!!plan?.entries.length && (
               <section data-testid="cleanup-items">
-                <h3 className="cleanup-group">What will be deleted</h3>
+                <h3 className="cleanup-group">Items to clean</h3>
                 <div className="move-list">
                   {plan.entries.map((entry) => (
                     <section key={entry.id}>
@@ -1294,6 +1323,8 @@ function Cleanup({
                         <span>
                           {entry.directory ? "Folder" : "File"} ·{" "}
                           {size(entry.bytes)}
+                          {deep &&
+                            (entry.recycle ? " · Recycle Bin" : " · Permanent")}
                         </span>
                       </label>
                       <small className="output-path">
@@ -1938,6 +1969,8 @@ function App() {
     space?: Readings;
   }>();
   const inflight = useRef(new Map<string, Promise<InspectionResult>>());
+  const speculative = useRef<number>();
+  const warming = useRef<Promise<void>>();
 
   const [job, setJob] = useState("");
   const epoch = useRef(0);
@@ -2115,6 +2148,16 @@ function App() {
     );
   }
   if (output.ranked && !comparing) rows.sort(output.compare);
+  function signalLabel(row: Project) {
+    const report = reports[row.candidate.id];
+    if (!report) return "";
+    const activity = lastSignal(report)
+      ? date(lastSignal(report))
+      : ageSignal(report)
+        ? "Folder estimate · " + date(ageSignal(report))
+        : "No dated signal";
+    return report.rating + (matches(row, "changes") ? " · Local changes?" : "") + " · " + activity;
+  }
   const checkedCount = results.filter(
     (row) => !row.stale && fresh[row.candidate.id],
   ).length;
@@ -2515,10 +2558,33 @@ function App() {
     setFinding((prev) => (prev === "duplicates" ? prev : ""));
     setBatch({});
   }, [text, license, root]);
+  // Warm only an explicitly selected, settled checkout. Never walk a search
+  // result list or replace a live draft to speculate about a later review.
+  useEffect(() => {
+    if (
+      !id || selected !== id || !fresh[id] || fresh[id].protected ||
+      individual(current) || current.stale || locked || cleanup || paused || !ready
+    ) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      await warming.current;
+      for (const mode of ["squeaky", "artifacts"]) {
+        if (cancelled || document.hidden || inflight.current.size) return;
+        warming.current = invoke<void>("warm_cleanup", { id, mode })
+          .catch(() => undefined);
+        await warming.current;
+      }
+    }, 2000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [id, selected, fresh[id], current?.stale, locked, cleanup, paused, ready]);
   async function inspection(
     mode: Mode,
     targets: string[],
     token: number,
+    refresh = false,
   ): Promise<InspectionResult> {
     const key = token + "|" + mode + "|" + targets.join("\n");
     const running = inflight.current.get(key);
@@ -2530,7 +2596,7 @@ function App() {
       try {
         const { snapshot, ...options } = await invoke<CleanupDraft>(
           "cleanup_options",
-          { ids: targets, mode },
+          { ids: targets, mode, refresh },
         );
         return { snapshot, options };
       } catch (e) {
@@ -2557,6 +2623,7 @@ function App() {
     const same = (c?: { targets: string[]; token: number }) =>
       !!c && c.token === token && c.targets.join("\n") === targets.join("\n");
     setError("");
+    clearTimeout(speculative.current);
     setCleanupNotice(undefined);
     // Open the dialog at once; it shows progress until the scope is ready.
     setCleanup((c) => ({
@@ -2573,7 +2640,7 @@ function App() {
     );
     try {
       // A refresh meanwhile leaves the review stale; it offers Check again.
-      const result = await inspection(mode, targets, token);
+      const result = await inspection(mode, targets, token, !!prior);
       setCleanup((c) =>
         same(c)
           ? { ...c!, results: { ...c!.results, [mode]: { ...result, prior } } }
@@ -2586,22 +2653,30 @@ function App() {
     } finally {
       setJob("");
     }
-    // Measure the other scope quietly so the toggle can show both totals.
-    // Large selections skip this, so confirming never waits on it.
-    if (prior || targets.length > 8) return;
-    const other: Mode = mode === "artifacts" ? "squeaky" : "artifacts";
-    try {
-      const result = await inspection(other, targets, token);
-      if (token !== epoch.current) return;
-      setCleanup((c) =>
-        same(c) && !c!.results[other]
-          ? { ...c!, results: { ...c!.results, [other]: result } }
-          : c,
-      );
-    } catch {
-      // The other scope is inspected again if it is chosen.
-    }
   }
+  // Delay the second scope so closing or confirming a quick review does
+  // not enqueue another full inspection ahead of the next action.
+  useEffect(() => {
+    if (!cleanup) return;
+    const { mode, targets, token, results } = cleanup;
+    const other: Mode = mode === "artifacts" ? "squeaky" : "artifacts";
+    if (
+      !results[mode]?.options || results[mode]?.prior ||
+      results[other] || targets.length > 8
+    ) return;
+    speculative.current = window.setTimeout(async () => {
+      if (token !== epoch.current) return;
+      try {
+        const result = await inspection(other, targets, token);
+        setCleanup((c) => c?.results === results && token === epoch.current
+          ? { ...c, results: { ...results, [other]: result } }
+          : c);
+      } catch {
+        // The other scope is inspected again if it is chosen.
+      }
+    }, 600);
+    return () => clearTimeout(speculative.current);
+  }, [cleanup]);
   function pickScope(mode: Mode) {
     const c = cleanup;
     if (!c) return;
@@ -3225,6 +3300,7 @@ function App() {
                   }
                   switchMode={pickScope}
                   idle={async () => {
+                    clearTimeout(speculative.current);
                     await Promise.allSettled([...inflight.current.values()]);
                   }}
                   done={(receipt, space) => {
@@ -3737,7 +3813,9 @@ function App() {
                           onDoubleClick={() => setInspector(true)}
                         >
                           <ProjectTile project={row} />
-                          {output.label(row.candidate.id)}
+                          <span className="size-slot">
+                            {output.label(row.candidate.id)}
+                          </span>
                           {keeperIds.has(row.candidate.id) && (
                             <span className="keeper-tag">Keeper</span>
                           )}
@@ -3751,21 +3829,13 @@ function App() {
                                 ? "License unknown"
                                 : row.license}
                           </span>
-                          {reports[row.candidate.id] && (
-                            <span
-                              className="signal"
-                              data-rating={reports[row.candidate.id].rating}
-                            >
-                              {reports[row.candidate.id].rating} ·{" "}
-                              {lastSignal(reports[row.candidate.id])
-                                ? date(lastSignal(reports[row.candidate.id]))
-                                : ageSignal(reports[row.candidate.id])
-                                  ? "Folder estimate · " +
-                                    date(ageSignal(reports[row.candidate.id]))
-                                  : "No dated signal"}
-                              {matches(row, "changes") && " · Local changes?"}
-                            </span>
-                          )}
+                          <span
+                            className="signal"
+                            title={signalLabel(row)}
+                            data-rating={reports[row.candidate.id]?.rating}
+                          >
+                            {signalLabel(row)}
+                          </span>
                           {text && (
                             <span className="snippet">
                               {row.snippet || row.title || row.candidate.path}

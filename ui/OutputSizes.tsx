@@ -12,14 +12,15 @@ const sized = (row: Project) =>
 
 // Build output sizes are measured in the background for every project in the
 // catalog. The engine reuses a saved size until the project changes, so a
-// pass after a refresh is quick. `epoch` restarts the pass; `drop` forgets
-// sizes the watcher reported as changed.
+// pass after a refresh is quick. A prior reading can still be shown and
+// sorted during a recheck but never counts as completed work.
 export function useOutputSizes(
   catalog: Project[] | undefined,
   epoch: number,
   enabled: boolean,
 ) {
   const [sizes, setSizes] = useState<Sizes>(new Map());
+  const [previous, setPrevious] = useState<Sizes>(new Map());
   const [progress, setProgress] = useState("");
   const [ranked, setRanked] = useState(false);
   const [changed, setChanged] = useState(0);
@@ -32,12 +33,22 @@ export function useOutputSizes(
   // restarts every time the list refreshes and progress seems to stall.
   const queue = useRef<string[]>([]);
   const inFlight = useRef<Set<string>>(new Set());
+  const invalidated = useRef(new Set<string>());
   const done = useRef(0);
   const run = useRef<{ live: boolean; token?: number } | undefined>(undefined);
   const [busyIds, setBusyIds] = useState<string[]>([]);
+  const pending = useRef(false);
 
   const flush = () => {
-    setSizes(new Map(known.current));
+    pending.current = false;
+    const measured = new Map(known.current);
+    setSizes(measured);
+    setPrevious((old) => {
+      if (!old.size) return old;
+      const next = new Map(old);
+      for (const id of measured.keys()) next.delete(id);
+      return next.size === old.size ? old : next;
+    });
     setFailed(new Map(failures.current));
     const left = queue.current.length + inFlight.current.size;
     setProgress(left ? done.current + " of " + (done.current + left) : "");
@@ -46,14 +57,19 @@ export function useOutputSizes(
 
   useEffect(() => {
     // A refresh rechecks every size; saved ones come back at once.
+    const saved = known.current;
+    setPrevious((old) => new Map([...old, ...saved]));
     known.current = new Map();
+    invalidated.current.clear();
+    setSizes(new Map());
+    setFailed(new Map());
     failures.current = new Map();
     queue.current = [];
     done.current = 0;
     if (!enabled) return;
     const current = { live: true } as { live: boolean; token?: number };
     run.current = current;
-    const timer = setInterval(() => current.live && flush(), 300);
+    const timer = setInterval(() => current.live && pending.current && flush(), 300);
     return () => {
       current.live = false;
       clearInterval(timer);
@@ -69,6 +85,11 @@ export function useOutputSizes(
   useEffect(() => {
     const current = run.current;
     if (!enabled || !catalog || !current?.live) return;
+    const liveIds = new Set(catalog.filter(sized).map((row) => row.candidate.id));
+    setPrevious((old) => {
+      const next = new Map([...old].filter(([id]) => liveIds.has(id)));
+      return next.size === old.size ? old : next;
+    });
     const waiting = new Set(queue.current);
     for (const row of catalog) {
       const id = row.candidate.id;
@@ -86,6 +107,7 @@ export function useOutputSizes(
       while (current.live && queue.current.length) {
         const id = queue.current.shift()!;
         inFlight.current.add(id);
+        pending.current = true;
         let reason = "";
         const bytes = await invoke<number>("output_bytes", {
           run: current.token,
@@ -94,8 +116,12 @@ export function useOutputSizes(
           reason = String(e);
           return null;
         });
-        inFlight.current.delete(id);
         if (!current.live) return;
+        inFlight.current.delete(id);
+        if (invalidated.current.delete(id)) {
+          queue.current.push(id);
+          continue;
+        }
         if (bytes !== null && Number.isSafeInteger(bytes))
           known.current.set(id, bytes);
         else if (!/cancel/i.test(reason))
@@ -134,30 +160,39 @@ export function useOutputSizes(
   }, [catalog, epoch, enabled, changed]);
 
   function drop(ids: string[]) {
+    const saved: Sizes = new Map();
     for (const id of ids) {
+      const reading = known.current.get(id);
+      if (reading !== undefined) saved.set(id, reading);
+      if (inFlight.current.has(id)) invalidated.current.add(id);
       known.current.delete(id);
       failures.current.delete(id);
     }
+    setPrevious((old) => new Map([...old, ...saved]));
     setSizes(new Map(known.current));
     setFailed(new Map(failures.current));
     setChanged((n) => n + 1);
   }
+  const reading = (id: string) => sizes.get(id) ?? previous.get(id);
   function compare(a: Project, b: Project) {
-    return (
-      (sizes.get(b.candidate.id) ?? -1) - (sizes.get(a.candidate.id) ?? -1)
-    );
+    return (reading(b.candidate.id) ?? -1) - (reading(a.candidate.id) ?? -1);
   }
   function label(id: string) {
-    const bytes = sizes.get(id);
+    const bytes = reading(id);
     // No recognized build output: nothing worth a label.
     if (bytes === undefined || bytes === 0) return null;
+    const saved = !sizes.has(id);
     return (
       <span
         className="output-size"
         data-testid="output-size"
-        title="Apparent size in recognized build folders, including protected files. Cleanup eligibility is checked separately."
+        data-saved={saved}
+        title={
+          (saved ? (failed.has(id) ? "Last reading. Refresh failed. " : "Last reading. Checking again. ") : "") +
+          "Apparent size in recognized build folders, including protected files. Cleanup eligibility is checked separately."
+        }
       >
-        Output · {size(bytes)}
+        {saved ? "Saved" : "Output"} · {size(bytes)}
       </span>
     );
   }

@@ -78,7 +78,7 @@ fn mark(meta: Option<fs::Metadata>, out: &mut String) {
 }
 
 /// Metadata only: no file contents are read.
-fn stamp(c: &Candidate) -> Res<String> {
+pub(super) fn stamp(c: &Candidate) -> Res<String> {
     if identity(&c.path)? != c.id {
         return Err("Checkout identity changed. Refresh the catalog.".into());
     }
@@ -97,26 +97,15 @@ fn stamp(c: &Candidate) -> Res<String> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, m) in entries {
         out.push_str(&name.to_string_lossy());
-        // File sizes at the top level, directory timestamps: enough to see
-        // a build folder appear, disappear or be rewritten.
-        let output = m.as_ref().is_some_and(|m| m.is_dir())
-            && ["target", "node_modules"]
-                .iter()
-                .any(|n| name.eq_ignore_ascii_case(n));
+        // Never list packages or build profiles during catch-up. Windows
+        // does not propagate a new binary's timestamp to the target root,
+        // so check the two standard Cargo profile folders directly.
+        let cargo = name.eq_ignore_ascii_case("target")
+            && m.as_ref().is_some_and(|m| m.is_dir() && !linked(m));
         mark(m, &mut out);
-        if output {
-            // One level inside a build folder (target/debug, a package):
-            // a build moves these, so its size is measured again.
-            let mut inner = fs::read_dir(c.path.join(&name))
-                .map_err(err)?
-                .take(4096)
-                .filter_map(|e| e.ok())
-                .map(|e| (e.file_name(), fs::symlink_metadata(e.path()).ok()))
-                .collect::<Vec<_>>();
-            inner.sort_by(|a, b| a.0.cmp(&b.0));
-            for (n, m) in inner {
-                out.push_str(&n.to_string_lossy());
-                mark(m, &mut out);
+        if cargo {
+            for profile in ["debug", "release"] {
+                mark(meta(&c.path.join(&name).join(profile)), &mut out);
             }
         }
     }
@@ -216,7 +205,23 @@ impl Catalog {
         Ok(value)
     }
 
-    fn count(&self, kind: &str, f: impl FnOnce(&mut KindMetrics)) {
+    /// Aggregate local wall time without collecting checkout names or paths.
+    pub(super) fn measured_stage<T>(&self, kind: &str, run: impl FnOnce() -> Res<T>) -> Res<T> {
+        let start = Instant::now();
+        let result = run();
+        let elapsed = start.elapsed().as_millis() as u64;
+        self.count(kind, |m| {
+            m.measured += 1;
+            m.measured_ms += elapsed;
+            m.slowest_ms = m.slowest_ms.max(elapsed);
+            if result.is_err() {
+                m.failed += 1;
+            }
+        });
+        result
+    }
+
+    pub(super) fn count(&self, kind: &str, f: impl FnOnce(&mut KindMetrics)) {
         let key = if kind.starts_with("observe") {
             "observe"
         } else {
@@ -243,6 +248,11 @@ impl Catalog {
     /// Forget saved analysis for one project, or for every project of a root,
     /// so the next pass measures again.
     pub fn reindex(&self, project: Option<&str>, root: Option<&str>) -> Res<()> {
+        if let Some(path) = project.and_then(|id| self.folder(id).ok()) {
+            self.dirty.invalidate(&path);
+        } else {
+            self.dirty.gap();
+        }
         let ids: Vec<String> = project.map(String::from).into_iter().collect();
         index::cache_forget(&self.db, &ids, root)
     }
@@ -294,14 +304,8 @@ impl Catalog {
     /// measuring anything: used at startup to find projects that changed
     /// while the app was closed. A project with nothing saved yet is left to
     /// the background pass, which measures it anyway.
-    pub(super) fn changed_since_saved(&self, c: &Candidate) -> bool {
-        let Ok(saved) = index::cache_stamps(&self.db, &c.id) else {
-            return false;
-        };
-        if saved.is_empty() {
-            return false;
-        }
-        match self.stamp_now(c) {
+    pub(super) fn changed_since_saved(&self, c: &Candidate, saved: &[String]) -> bool {
+        match self.stamp_fresh(c) {
             Ok(now) => !saved.contains(&now),
             Err(_) => true,
         }

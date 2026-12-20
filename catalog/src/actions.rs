@@ -1,5 +1,7 @@
 //! Backend-only, one-shot plans. No path, receipt or inspection is accepted as input.
 use super::*;
+mod absent;
+mod inventory;
 use crate::{
     evidence::{now, revision},
     quarantine::{self, Stamp},
@@ -11,6 +13,25 @@ use std::{
 use uuid::Uuid;
 
 const MAX_FILES: usize = 4096;
+
+// Bound simultaneous Git processes and retain the caller's order. Only
+// independent, read-only inspections are parallel. Mutations stay sequential.
+fn inspect_batch<T: Send>(ids: &[String], inspect: impl Fn(&str) -> Res<T> + Sync) -> Res<Vec<T>> {
+    if ids.len() <= 1 {
+        return ids.iter().map(|id| inspect(id)).collect();
+    }
+    std::thread::scope(|s| {
+        let tasks = ids
+            .iter()
+            .map(|id| s.spawn(|| inspect(id)))
+            .collect::<Vec<_>>();
+        tasks
+            .into_iter()
+            .map(|t| t.join().map_err(|_| "Inspection worker stopped")?)
+            .collect()
+    })
+}
+const REVIEW_WORKERS: usize = 4;
 /// How long a draft is used as-is. After that, confirming rebuilds it
 /// silently; the user is asked again only if a selected item changed.
 const DRAFT_SECONDS: i64 = 300;
@@ -46,6 +67,7 @@ pub(super) struct Session(
     Mutex<Option<Pending>>,
     Mutex<Option<Pending>>,
     Mutex<Option<SimulatedBin>>,
+    inventory::Cache,
 );
 
 /// Test seam: Rust tests stand in for the Recycle Bin so they never touch
@@ -63,31 +85,47 @@ struct Pending {
     reports: BTreeMap<String, ProjectPreview>,
     phrase: Option<String>,
     deleting: bool,
+    absent: Vec<CleanupEntry>,
     directory: PathBuf,
     tracked_folders: BTreeMap<CheckoutId, (PathBuf, String)>,
 }
 
+#[derive(Clone)]
 struct Choice {
     relative: String,
     stamp: Evidence,
 }
 
-#[derive(PartialEq, Hash)]
+#[derive(Clone, PartialEq, Hash)]
 enum Evidence {
     File(Stamp),
     Directory(trees::Tree),
 }
 
 fn revision_hint(evidence: &Evidence) -> String {
-    use std::hash::{BuildHasher, RandomState};
-    static KEY: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
-    format!("{:016x}", KEY.hash_one(evidence))
+    // Stable across launches of the same inventory format. Used only to
+    // carry a selection over to independently rebuilt, live evidence.
+    use sha2::{Digest, Sha256};
+    use std::hash::{Hash, Hasher};
+    #[derive(Default)]
+    struct Fingerprint(Sha256);
+    impl Hasher for Fingerprint {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.update(bytes);
+        }
+        fn finish(&self) -> u64 {
+            u64::from_le_bytes(self.0.clone().finalize()[..8].try_into().unwrap())
+        }
+    }
+    let mut fingerprint = Fingerprint::default();
+    evidence.hash(&mut fingerprint);
+    format!("{:x}", fingerprint.0.finalize())
 }
 
 // Offer only a folder containing a tracked blocker observed by this draft.
 // No caller-provided relative path is accepted.
-fn tracked_parent(report: &ProjectPreview) -> Option<(PathBuf, String)> {
-    let relative = report.inspection.items.iter().find_map(|item| {
+fn tracked_relative(report: &ProjectPreview) -> Option<String> {
+    report.inspection.items.iter().find_map(|item| {
         if item.group == "protected" && item.reason == "Tracked by Git" {
             Some(item.path.clone())
         } else {
@@ -95,7 +133,11 @@ fn tracked_parent(report: &ProjectPreview) -> Option<(PathBuf, String)> {
                 .strip_prefix("Tracked file inside the environment: ")
                 .map(String::from)
         }
-    })?;
+    })
+}
+
+fn tracked_parent(report: &ProjectPreview) -> Option<(PathBuf, String)> {
+    let relative = tracked_relative(report)?;
     let file = report.path.join(relative);
     let path = file.parent()?.components().collect::<PathBuf>();
     if !path.starts_with(&report.path)
@@ -146,6 +188,19 @@ fn tracked(path: &Path, committed: bool) -> Res<BTreeSet<String>> {
         }
     }
     Ok(paths)
+}
+
+fn overlaps_tracked(tracked: &BTreeSet<String>, path: &str) -> bool {
+    let key = path.to_lowercase();
+    let prefix = format!("{key}/");
+    tracked.contains(&key)
+        || key
+            .match_indices('/')
+            .any(|(i, _)| tracked.contains(&key[..i]))
+        || tracked
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|p| p.starts_with(&prefix))
 }
 
 fn expiration(plan: &CleanupOptions) -> Res<()> {
@@ -199,6 +254,16 @@ impl Catalog {
         Ok(())
     }
     pub(super) fn choices(&self, report: &ProjectPreview, mode: PreviewMode) -> Res<Vec<String>> {
+        self.project_choices(report, mode, false)
+            .map(|(paths, _)| paths)
+    }
+
+    fn project_choices(
+        &self,
+        report: &ProjectPreview,
+        mode: PreviewMode,
+        fresh_draft: bool,
+    ) -> Res<(Vec<String>, BTreeSet<String>)> {
         let c = self.detail(&report.id)?.project.candidate;
         if c.kind != DiscoveryKind::Git || c.parent.is_some() {
             return Err("Only independent Git checkouts are supported".into());
@@ -212,7 +277,11 @@ impl Catalog {
         if c.path.components().next() != self.home.components().next() {
             return Err("Quarantine must be on the same local volume".into());
         }
-        let eligible = policy::eligible(&c, report, mode)?;
+        let mut eligible = if fresh_draft {
+            policy::eligible_from_inspection(&c, report, mode)?
+        } else {
+            policy::eligible(&c, report, mode)?
+        };
         for relative in &eligible {
             check_keep(
                 c.path
@@ -222,21 +291,8 @@ impl Catalog {
             )?;
         }
         let tracked = tracked(&c.path, report.head.is_some())?;
-        Ok(eligible
-            .into_iter()
-            .filter(|path| {
-                let key = path.to_lowercase();
-                let prefix = format!("{key}/");
-                !tracked.contains(&key)
-                    && !key
-                        .match_indices('/')
-                        .any(|(i, _)| tracked.contains(&key[..i]))
-                    && !tracked
-                        .range(prefix.clone()..)
-                        .next()
-                        .is_some_and(|p| p.starts_with(&prefix))
-            })
-            .collect())
+        eligible.retain(|path| !overlaps_tracked(&tracked, path));
+        Ok((eligible, tracked))
     }
 
     pub fn cleanup_options(&self, ids: Vec<String>, mode: PreviewMode) -> Res<CleanupOptions> {
@@ -251,6 +307,9 @@ impl Catalog {
         report: &ProjectPreview,
         relative: &str,
         allowed: &[String],
+        tracked_paths: &BTreeSet<String>,
+        draft: bool,
+        cached: Option<&trees::Tree>,
     ) -> Res<trees::Tree> {
         let root = &report.path;
         let source = root.join(relative);
@@ -267,6 +326,15 @@ impl Catalog {
                     && i.decision == "review"
             })
             .ok_or("Folder is protected")?;
+        // Only share tracked paths resolved from this same live inspection.
+        // Apply still rechecks local rules and opens each member directly.
+        let check_tracked = || {
+            let paths = tracked_paths;
+            if overlaps_tracked(paths, relative) {
+                return Err("Tracked files must stay in place".to_string());
+            }
+            Ok(())
+        };
         if item.group == "environment" {
             // Recognized by its marker; deleted whole in Clean and Deep clean
             // without an ignore rule or a look inside. Tracked files and keep
@@ -279,15 +347,11 @@ impl Catalog {
             {
                 return Err("A configured location lies inside this environment".into());
             }
-            let key = relative.to_lowercase();
-            let prefix = format!("{key}/");
-            if tracked(root, report.head.is_some())?
-                .iter()
-                .any(|p| p == &key || p.starts_with(&prefix) || key.starts_with(&format!("{p}/")))
-            {
-                return Err("Tracked files must stay in place".into());
-            }
-            let tree = trees::inspect_environment(root, relative)?;
+            check_tracked()?;
+            let tree = match cached {
+                Some(t) if identity(&source)? == t.id => t.clone(),
+                _ => trees::inspect_environment(root, relative, draft)?,
+            };
             if Some(tree.bytes) != item.bytes {
                 return Err("Environment changed during inspection. Review again.".into());
             }
@@ -298,6 +362,14 @@ impl Catalog {
         // directory. No independent file evidence means no possible choice.
         if scratch {
             let prefix = format!("{relative}/");
+            if report
+                .inspection
+                .items
+                .iter()
+                .any(|i| i.path.starts_with(&prefix) && preview::database_member(&i.path))
+            {
+                return Err("Local database files and their logs must stay together. Other eligible files are listed separately.".into());
+            }
             if !allowed.iter().any(|path| path.starts_with(&prefix)) {
                 return Err("No verified scratch output in this folder".into());
             }
@@ -307,7 +379,9 @@ impl Catalog {
             .as_deref()
             .filter(|r| scratch || r.starts_with(".gitignore:"))
             .ok_or("No local ignore rule for the entire folder")?;
-        preview::recheck_local_rule(root, relative, rule)?;
+        if !draft {
+            preview::recheck_local_rule(root, relative, rule)?;
+        }
         check_keep(&source)?;
         if (!scratch && !policy::tree_context(root, relative))
             || self
@@ -319,14 +393,7 @@ impl Catalog {
         {
             return Err("Shared, protected or unverified dependency location".into());
         }
-        let key = relative.to_lowercase();
-        let prefix = format!("{key}/");
-        if tracked(root, report.head.is_some())?
-            .iter()
-            .any(|p| p == &key || p.starts_with(&prefix) || key.starts_with(&format!("{p}/")))
-        {
-            return Err("Tracked files must stay in place".into());
-        }
+        check_tracked()?;
         if scratch {
             return trees::inspect_scratch(root, relative, allowed);
         }
@@ -349,9 +416,19 @@ impl Catalog {
         let _guard = self.action_lock()?;
         self.storage_check()?;
         let snapshot = self.preview_chunks(ids, mode, progress)?;
+        let mut pending = self.empty_review(mode)?;
+        for report in &snapshot.projects {
+            // An explicit live review supersedes any previous saved result.
+            self.dirty.invalidate(&report.path);
+            self.append_project(&mut pending, report, &BTreeMap::new())?;
+        }
+        self.publish(pending, snapshot)
+    }
+
+    fn empty_review(&self, mode: PreviewMode) -> Res<Pending> {
         let operation_id = nonce();
         let directory = self.home.join(format!("quarantine-{operation_id}"));
-        let mut pending = Pending {
+        Ok(Pending {
             plan: CleanupOptions {
                 direct_confirmation: false,
                 warnings: vec![],
@@ -367,162 +444,191 @@ impl Catalog {
             reports: BTreeMap::new(),
             phrase: None,
             deleting: false,
+            absent: vec![],
             directory,
-        };
-        for report in &snapshot.projects {
-            let label = report.path.display();
-            if mode == PreviewMode::Artifacts {
-                if let Some(folder) = tracked_parent(report) {
-                    pending.tracked_folders.insert(report.id.clone(), folder);
-                }
+        })
+    }
+    fn append_project(
+        &self,
+        pending: &mut Pending,
+        report: &ProjectPreview,
+        hints: &BTreeMap<String, trees::Tree>,
+    ) -> Res<()> {
+        let mode = pending.plan.mode;
+
+        let label = report.path.display();
+        if mode == PreviewMode::Artifacts {
+            if let Some(folder) = tracked_parent(report) {
+                pending.tracked_folders.insert(report.id.clone(), folder);
             }
-            let mut eligible = match self.choices(report, mode) {
-                Ok(paths) => paths,
-                Err(e) => {
-                    if report.inspection.blockers.is_empty() {
-                        pending.plan.warnings.push(format!("{label} · {e}"));
+        }
+        let (mut eligible, draft_tracked) = match self.project_choices(report, mode, true) {
+            Ok(paths) => paths,
+            Err(e) => {
+                if report.inspection.blockers.is_empty() {
+                    pending.plan.warnings.push(format!("{label} · {e}"));
+                }
+                pending.plan.exclusions.push(format!("{label}: {e}"));
+                return Ok(());
+            }
+        };
+        for reason in &report.inspection.blockers {
+            pending.plan.exclusions.push(format!("{label}: {reason}"))
+        }
+        let mut directories = BTreeMap::new();
+        let mut groups = BTreeSet::new();
+        for item in &report.inspection.items {
+            if item.group == "ignored_folder"
+                || item.group == "environment"
+                || (item.group == "artifact"
+                    && matches!(
+                        item.path.as_str(),
+                        "target" | "node_modules" | "venv" | ".venv"
+                    ))
+            {
+                groups.insert(item.path.as_str());
+                if item.decision != "review" {
+                    // Say why a whole dependency or build folder stays.
+                    if item.group == "environment" && item.decision == "blocked" {
+                        pending.plan.warnings.push(format!(
+                            "{label} / {} cannot be cleaned as a whole — {}",
+                            item.path, item.reason
+                        ));
                     }
-                    pending.plan.exclusions.push(format!("{label}: {e}"));
                     continue;
                 }
-            };
-            for reason in &report.inspection.blockers {
-                pending.plan.exclusions.push(format!("{label}: {reason}"))
+                let prefix = format!("{}/", item.path);
+                let choice = self.directory_choice(
+                    report,
+                    &item.path,
+                    &eligible,
+                    &draft_tracked,
+                    true,
+                    hints.get(&item.path),
+                );
+                // A mixed target may still have independently proven Cargo
+                // metadata. In a mixed ignored folder, Deep clean still
+                // offers each ignored file that qualifies on its own.
+                if (item.path != "target" && item.group != "ignored_folder") || choice.is_ok() {
+                    eligible.retain(|p| !p.starts_with(&prefix));
+                }
+                match choice {
+                    Ok(tree) => {
+                        directories.insert(item.path.clone(), tree);
+                        eligible.push(item.path.clone());
+                    }
+                    Err(reason) => {
+                        let message = format!(
+                            "{label} / {} cannot be cleaned as a whole — {reason}",
+                            item.path
+                        );
+                        pending.plan.warnings.push(message.clone());
+                        pending.plan.exclusions.push(message);
+                    }
+                }
             }
-            let mut directories = BTreeMap::new();
-            let mut groups = BTreeSet::new();
-            for item in &report.inspection.items {
-                if item.group == "ignored_folder"
-                    || item.group == "environment"
-                    || (item.group == "artifact"
-                        && matches!(
-                            item.path.as_str(),
-                            "target" | "node_modules" | "venv" | ".venv"
-                        ))
-                {
-                    groups.insert(item.path.as_str());
-                    if item.decision != "review" {
-                        // Say why a whole dependency or build folder stays.
-                        if item.group == "environment" && item.decision == "blocked" {
-                            pending.plan.warnings.push(format!(
-                                "{label} / {} cannot be cleaned as a whole — {}",
-                                item.path, item.reason
-                            ));
-                        }
+        }
+        for item in &report.inspection.items {
+            if eligible.contains(&item.path)
+                || (item.decision == "review" && groups.contains(item.path.as_str()))
+            {
+                continue;
+            }
+            if !item
+                .path
+                .match_indices('/')
+                .any(|(i, _)| groups.contains(&item.path[..i]))
+            {
+                pending
+                    .plan
+                    .exclusions
+                    .push(format!("{label} / {} — {}", item.path, item.reason));
+            }
+        }
+        for relative in eligible {
+            let (stamp, bytes, directory) = if let Some(tree) = directories.remove(&relative) {
+                let bytes = tree.bytes;
+                (Evidence::Directory(tree), bytes, true)
+            } else {
+                match quarantine::stamp(&report.path, &relative) {
+                    Ok(s) => {
+                        let bytes = s.bytes;
+                        (Evidence::File(s), bytes, false)
+                    }
+                    Err(e) => {
+                        pending
+                            .plan
+                            .warnings
+                            .push(format!("{label} / {relative} · {e}"));
+                        pending
+                            .plan
+                            .exclusions
+                            .push(format!("{label} / {relative}: {e}"));
                         continue;
                     }
-                    let prefix = format!("{}/", item.path);
-                    let choice = self.directory_choice(report, &item.path, &eligible);
-                    // A mixed target may still have independently proven Cargo
-                    // metadata. In a mixed ignored folder, Deep clean still
-                    // offers each ignored file that qualifies on its own.
-                    if (item.path != "target" && item.group != "ignored_folder") || choice.is_ok() {
-                        eligible.retain(|p| !p.starts_with(&prefix));
-                    }
-                    match choice {
-                        Ok(tree) => {
-                            directories.insert(item.path.clone(), tree);
-                            eligible.push(item.path.clone());
-                        }
-                        Err(reason) => {
-                            let message = format!(
-                                "{label} / {} cannot be cleaned as a whole — {reason}",
-                                item.path
-                            );
-                            pending.plan.warnings.push(message.clone());
-                            pending.plan.exclusions.push(message);
-                        }
-                    }
                 }
-            }
-            for item in &report.inspection.items {
-                if eligible.contains(&item.path)
-                    || (item.decision == "review" && groups.contains(item.path.as_str()))
-                {
-                    continue;
-                }
-                if !item
-                    .path
-                    .match_indices('/')
-                    .any(|(i, _)| groups.contains(&item.path[..i]))
-                {
-                    pending
-                        .plan
-                        .exclusions
-                        .push(format!("{label} / {} — {}", item.path, item.reason));
-                }
-            }
-            for relative in eligible {
-                let (stamp, bytes, directory) = if let Some(tree) = directories.remove(&relative) {
-                    let bytes = tree.bytes;
-                    (Evidence::Directory(tree), bytes, true)
+            };
+            let item = report
+                .inspection
+                .items
+                .iter()
+                .find(|i| i.path == relative && i.decision == "review")
+                .ok_or("Missing inspection evidence")?;
+            let id = nonce();
+            let source = report.path.join(&relative);
+            let reason = format!(
+                "{} · {}",
+                item.group,
+                item.rule
+                    .as_deref()
+                    .unwrap_or("Verified local artifact context")
+            );
+            pending.plan.entries.push(CleanupEntry {
+                object_id: identity(&source)?,
+                revision_hint: revision_hint(&stamp),
+                recommended: matches!(item.group.as_str(), "artifact" | "environment"),
+                directory,
+                head: report.head.clone().unwrap_or_default(),
+                index_stamp: report
+                    .index_stamp
+                    .clone()
+                    .ok_or("Missing index fingerprint")?,
+                id: id.clone(),
+                checkout_id: report.id.clone(),
+                source,
+                destination: pending.directory.join(format!("{id}.quarantined")),
+                bytes,
+                reason: if directory {
+                    format!("Entire local folder · {reason}")
                 } else {
-                    match quarantine::stamp(&report.path, &relative) {
-                        Ok(s) => {
-                            let bytes = s.bytes;
-                            (Evidence::File(s), bytes, false)
-                        }
-                        Err(e) => {
-                            pending
-                                .plan
-                                .warnings
-                                .push(format!("{label} / {relative} · {e}"));
-                            pending
-                                .plan
-                                .exclusions
-                                .push(format!("{label} / {relative}: {e}"));
-                            continue;
-                        }
-                    }
-                };
-                let item = report
-                    .inspection
-                    .items
-                    .iter()
-                    .find(|i| i.path == relative && i.decision == "review")
-                    .ok_or("Missing inspection evidence")?;
-                let id = nonce();
-                let source = report.path.join(&relative);
-                let reason = format!(
-                    "{} · {}",
-                    item.group,
-                    item.rule
-                        .as_deref()
-                        .unwrap_or("Verified local artifact context")
-                );
-                pending.plan.entries.push(CleanupEntry {
-                    object_id: identity(&source)?,
-                    revision_hint: revision_hint(&stamp),
-                    recommended: matches!(item.group.as_str(), "artifact" | "environment"),
-                    directory,
-                    head: report.head.clone().unwrap_or_default(),
-                    index_stamp: report
-                        .index_stamp
-                        .clone()
-                        .ok_or("Missing index fingerprint")?,
-                    id: id.clone(),
-                    checkout_id: report.id.clone(),
-                    source,
-                    destination: pending.directory.join(format!("{id}.quarantined")),
-                    bytes,
-                    reason: if directory {
-                        format!("Entire local folder · {reason}")
-                    } else {
-                        reason
-                    },
-                    recycle: false,
-                });
-                pending.files.insert(id, Choice { relative, stamp });
-            }
-            pending.reports.insert(report.id.clone(), report.clone());
+                    reason
+                },
+                recycle: false,
+            });
+            pending.files.insert(id, Choice { relative, stamp });
         }
+        pending.reports.insert(report.id.clone(), report.clone());
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        mut pending: Pending,
+        snapshot: PreviewPlan,
+    ) -> Res<(CleanupOptions, PreviewPlan)> {
+        let mode = pending.plan.mode;
         expiration(&pending.plan)?;
         // Only what can be selected decides how it is confirmed. Warnings,
         // exclusions and blocked projects are never part of the plan.
         pending.plan.direct_confirmation = mode == PreviewMode::Artifacts
             && !pending.plan.entries.is_empty()
             && pending.plan.entries.iter().all(|e| e.recommended);
-        let result = pending.plan.clone();
+        // Show the outcome of confirm_cleanup without binding the pending
+        // draft to deletion. A separate quarantine action can use it too.
+        let mut result = pending.plan.clone();
+        for entry in &mut result.entries {
+            entry.recycle = mode == PreviewMode::Squeaky && !entry.recommended;
+        }
         let mut active = self.actions.0.lock().map_err(|_| "Review unavailable")?;
         let mut standby = self.actions.1.lock().map_err(|_| "Review unavailable")?;
         let previous = active.replace(pending);
@@ -545,33 +651,45 @@ impl Catalog {
             .map(|e| e.checkout_id.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .collect();
-        for report in self
-            .preview_chunks(ids, p.plan.mode, |_, _, _| {})?
-            .projects
-        {
-            let expected = p.reports.get(&report.id).ok_or("Unexpected checkout")?;
-            if serde_json::to_vec(&report).map_err(err)?
-                != serde_json::to_vec(expected).map_err(err)?
-            {
-                return Err("Checkout evidence changed. No cleanup performed.".into());
-            }
-            let paths = self.choices(&report, p.plan.mode)?;
-            for entry in p.plan.entries.iter().filter(|e| e.checkout_id == report.id) {
-                let file = &p.files[&entry.id];
-                let valid = match &file.stamp {
-                    Evidence::Directory(tree) => {
-                        self.directory_choice(&report, &file.relative, &paths)? == *tree
-                    }
-                    Evidence::File(stamp) => {
-                        paths.contains(&file.relative)
-                            && quarantine::stamp(&report.path, &file.relative)? == *stamp
-                    }
-                };
-                if !valid {
-                    return Err("File or ownership changed. No cleanup performed.".into());
+            .collect::<Vec<_>>();
+        for batch in ids.chunks(REVIEW_WORKERS) {
+            inspect_batch(batch, |id| {
+                let report = self
+                    .preview(vec![id.into()], p.plan.mode)?
+                    .projects
+                    .pop()
+                    .ok_or("Checkout unavailable")?;
+                let expected = p.reports.get(&report.id).ok_or("Unexpected checkout")?;
+                if serde_json::to_vec(&report).map_err(err)?
+                    != serde_json::to_vec(expected).map_err(err)?
+                {
+                    return Err("Checkout evidence changed. No cleanup performed.".into());
                 }
-            }
+                let (paths, tracked) = self.project_choices(&report, p.plan.mode, true)?;
+                for entry in p.plan.entries.iter().filter(|e| e.checkout_id == report.id) {
+                    let file = &p.files[&entry.id];
+                    let valid = match &file.stamp {
+                        Evidence::Directory(tree) => {
+                            self.directory_choice(
+                                &report,
+                                &file.relative,
+                                &paths,
+                                &tracked,
+                                false,
+                                None,
+                            )? == *tree
+                        }
+                        Evidence::File(stamp) => {
+                            paths.contains(&file.relative)
+                                && quarantine::stamp(&report.path, &file.relative)? == *stamp
+                        }
+                    };
+                    if !valid {
+                        return Err("File or ownership changed. No cleanup performed.".into());
+                    }
+                }
+                Ok(())
+            })?;
         }
         expiration(&p.plan)
     }
@@ -644,7 +762,40 @@ impl Catalog {
         progress: impl Fn(usize, usize, &str),
     ) -> Res<ActionReceipt> {
         self.activate(&operation_id)?;
-        let (operation_id, selected, risky) = self.refresh_draft(operation_id, selected, risky)?;
+        let absent = {
+            let slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
+            let p = slot
+                .as_ref()
+                .filter(|p| p.plan.operation_id == operation_id && p.phrase.is_none())
+                .ok_or("No current draft")?;
+            absent::split(self, p, &selected, &risky)?
+        };
+        let mut selected = selected;
+        selected.retain(|id| !absent.iter().any(|entry| entry.id == *id));
+        if selected.is_empty() {
+            let _guard = self.action_lock()?;
+            self.storage_check()?;
+            let mut p = {
+                let mut slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
+                if !slot
+                    .as_ref()
+                    .is_some_and(|p| p.plan.operation_id == operation_id && p.phrase.is_none())
+                {
+                    return Err("No current draft".into());
+                }
+                slot.take().ok_or("No current draft")?
+            };
+            p.plan.entries.clear();
+            p.plan.expires = now()? + DRAFT_SECONDS;
+            p.directory = self.home.join(format!("cleanup-{}", p.plan.operation_id));
+            p.deleting = true;
+            p.absent = absent;
+            return self.execute_cleanup(p, progress);
+        }
+        let reviewed_ids = selected.clone();
+        let (operation_id, selected, risky) = self.measured_stage("cleanup.refresh", || {
+            self.refresh_draft(operation_id, selected, risky, !absent.is_empty())
+        })?;
         let _guard = self.action_lock()?;
         let mut pending = {
             let mut slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
@@ -668,6 +819,18 @@ impl Catalog {
             Self::select_cleanup(&mut slot, &operation_id, &selected, artifacts)?
         };
         self.bind_deletion(&mut pending, true)?;
+        // Only after live evidence and consent match, restore the IDs that
+        // the desktop will use to reconcile the receipt with its selection.
+        if reviewed_ids != selected {
+            let original: HashMap<_, _> = selected.into_iter().zip(reviewed_ids).collect();
+            let mut fresh = std::mem::take(&mut pending.files);
+            for entry in &mut pending.plan.entries {
+                let choice = fresh.remove(&entry.id).ok_or(CHANGED)?;
+                entry.id = original.get(&entry.id).ok_or(CHANGED)?.clone();
+                pending.files.insert(entry.id.clone(), choice);
+            }
+        }
+        pending.absent = absent;
         self.execute_cleanup(pending, progress)
     }
 
@@ -738,30 +901,41 @@ impl Catalog {
         operation_id: String,
         selected: Vec<String>,
         risky: Vec<String>,
+        force: bool,
     ) -> Res<(String, Vec<String>, Vec<String>)> {
-        type Key = (CheckoutId, PathBuf, bool, String);
+        // Bind restored selections to the same item, Git state, reason,
+        // disposition and complete evidence fingerprint. IDs and quarantine
+        // destinations are always minted by the new live draft.
+        fn key(e: &CleanupEntry) -> (CheckoutId, PathBuf, bool, bool, u64, [String; 5]) {
+            (
+                e.checkout_id.clone(),
+                e.source.clone(),
+                e.directory,
+                e.recommended,
+                e.bytes,
+                [
+                    e.object_id.clone(),
+                    e.head.clone(),
+                    e.index_stamp.clone(),
+                    e.reason.clone(),
+                    e.revision_hint.clone(),
+                ],
+            )
+        }
         let (ids, mode, keys) = {
             let slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
             let p = slot
                 .as_ref()
                 .filter(|p| p.plan.operation_id == operation_id && p.phrase.is_none())
                 .ok_or("No current draft")?;
-            if now()? < p.plan.expires {
+            if !force && now()? < p.plan.expires && p.files.len() == p.plan.entries.len() {
                 return Ok((operation_id, selected, risky));
             }
-            let keys: HashMap<String, Key> = p
+            let keys: HashMap<_, _> = p
                 .plan
                 .entries
                 .iter()
-                .map(|e| {
-                    let key = (
-                        e.checkout_id.clone(),
-                        e.source.clone(),
-                        e.directory,
-                        e.revision_hint.clone(),
-                    );
-                    (e.id.clone(), key)
-                })
+                .map(|e| (e.id.clone(), key(e)))
                 .collect();
             let ids = p
                 .plan
@@ -780,18 +954,10 @@ impl Catalog {
             ));
         }
         let fresh = self.cleanup_options(ids, mode)?;
-        let by_key: HashMap<Key, String> = fresh
+        let by_key: HashMap<_, _> = fresh
             .entries
             .iter()
-            .map(|e| {
-                let key = (
-                    e.checkout_id.clone(),
-                    e.source.clone(),
-                    e.directory,
-                    e.revision_hint.clone(),
-                );
-                (key, e.id.clone())
-            })
+            .map(|e| (key(e), e.id.clone()))
             .collect();
         let translate = |list: Vec<String>| {
             list.iter()
@@ -937,8 +1103,20 @@ impl Catalog {
         p: Pending,
         progress: impl Fn(usize, usize, &str),
     ) -> Res<ActionReceipt> {
-        let ids: Vec<String> = p.reports.keys().cloned().collect();
-        let result = self.execute_cleanup_inner(p, progress);
+        let mut ids: Vec<String> = p.reports.keys().cloned().collect();
+        for entry in &p.absent {
+            if !p.reports.contains_key(&entry.checkout_id) {
+                if let Ok(root) = self.folder(&entry.checkout_id) {
+                    self.dirty.invalidate(&root);
+                }
+                ids.push(entry.checkout_id.clone());
+            }
+        }
+        for report in p.reports.values() {
+            self.dirty.invalidate(&report.path);
+        }
+        let result =
+            self.measured_stage("cleanup.apply", || self.execute_cleanup_inner(p, progress));
         // Sizes and hints for these projects are measured again next pass.
         let _ = index::cache_forget(&self.db, &ids, None);
         result
@@ -948,7 +1126,15 @@ impl Catalog {
         mut p: Pending,
         progress: impl Fn(usize, usize, &str),
     ) -> Res<ActionReceipt> {
-        self.recheck(&p).map_err(|e| format!("{CHANGED} {e}"))?;
+        if !p.plan.entries.is_empty() || p.absent.is_empty() {
+            self.measured_stage("cleanup.preflight", || self.recheck(&p))
+                .map_err(|e| format!("{CHANGED} {e}"))?;
+        }
+        let mut results = p
+            .absent
+            .drain(..)
+            .map(|entry| absent::receipt(self, entry))
+            .collect::<Res<Vec<_>>>()?;
         // Every selected item was just revalidated, and each is revalidated
         // again before it is touched. Give the run itself room to finish.
         p.plan.expires = now()? + APPLY_SECONDS;
@@ -998,7 +1184,9 @@ impl Catalog {
             .open(&receipt_path)
             .map_err(err)?;
         append(&mut ledger, &p.plan)?;
-        let mut results = Vec::new();
+        for row in &results {
+            append(&mut ledger, row)?;
+        }
         let mut remaining = p.reports.clone();
         let mut outcomes: HashMap<String, recycle::Outcome> = HashMap::new();
         for (index, entry) in p.plan.entries.iter().enumerate() {
@@ -1014,9 +1202,11 @@ impl Catalog {
                 (|| {
                     expiration(&p.plan)?;
                     let file = &p.files[&entry.id];
-                    let mut fresh = self.preview(vec![report.id.clone()], p.plan.mode)?;
+                    let mut fresh = self.measured_stage("cleanup.item-preview", || {
+                        self.preview(vec![report.id.clone()], p.plan.mode)
+                    })?;
                     let live = fresh.projects.pop().ok_or("Checkout unavailable")?;
-                    let allowed = self.choices(&live, p.plan.mode)?;
+                    let (allowed, tracked) = self.project_choices(&live, p.plan.mode, true)?;
                     if serde_json::to_vec(&live).map_err(err)?
                         != serde_json::to_vec(&remaining[&report.id]).map_err(err)?
                     {
@@ -1027,7 +1217,14 @@ impl Catalog {
                             Some(quarantine::pin(&report.path, &file.relative, stamp)?)
                         }
                         Evidence::Directory(tree)
-                            if self.directory_choice(&live, &file.relative, &allowed)? == *tree =>
+                            if self.directory_choice(
+                                &live,
+                                &file.relative,
+                                &allowed,
+                                &tracked,
+                                false,
+                                None,
+                            )? == *tree =>
                         {
                             None
                         }

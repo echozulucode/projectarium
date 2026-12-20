@@ -164,3 +164,15 @@ Full process and metrics: [indexing](indexing.md).
 - `Counters.skipped`: folders left out as linked, unreadable or with a broken Git pointer. Subtree errors no longer make a pass partial.
 - `Catalog::remove_missing_below(path)`, `index::remove_projects`, `index::touch_walked`. The watcher drops projects that vanished instead of rescanning, and rate-limits its rescans (3 minutes, `PROJECTARIUM_RESCAN_GAP_MS`).
 - `preview::next_build(dir)`; `.next` joins `preview::disposable`.
+
+## PA-8.8 saved cleanup reviews
+
+Desktop cleanup_options accepts an optional refresh flag and returns the number of reused projects alongside options and snapshot. The warm_cleanup command accepts one checkout ID and a mode and never publishes a draft. Each interactive request receives fresh IDs. Check again bypasses inventory. Only confirm_cleanup can translate a disk-only selection into a rebuilt live choice. Existing action revalidation and the separation between Clean, Deep clean and archive remain in force. See [inventory lifecycle](indexing.md#cleanup-inventory).
+
+## PA-8.9 · Saved estimates and completed folders
+
+Clean may show a saved estimate of any age when the checkout and change stamp match under active monitoring. Deep clean retains journal checks for restart reuse. Check again forces fresh inspection. Stored estimates never authorize deletion. Fresh matching preserves reviewed item IDs in receipts, including a mixed selection rebuilt during confirmation.
+
+A selected recommended generated directory verified missing under the same accessible, pinned parent chain earns `already_absent` with zero bytes and no destination. The desktop counts this as complete. It is excluded from deletion history. Ordinary ignored files, missing parents and replacement links cannot qualify. Changed remaining choices still require review.
+
+The whole-folder policy in [the rules](indexing-rules.md) includes untracked private-looking members of recognized package and build caches. Outside these units, database names and their WAL, shared memory and rollback companions stay protected. Update the inventory policy fingerprint whenever eligibility changes.

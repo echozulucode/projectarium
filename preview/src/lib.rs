@@ -8,7 +8,8 @@ use std::{
 };
 use walk::Entry;
 pub use walk::{
-    disposable, environment_marker, next_build, pnpm_modules, source_summary, unity_package_cache,
+    dependency_folder, disposable, environment_marker, next_build, pnpm_modules, source_summary,
+    unity_package_cache,
 };
 
 const LIMIT: usize = 100_000;
@@ -25,10 +26,19 @@ pub fn recheck_local_rule(root: &Path, relative: &str, reviewed: &str) -> Res<()
 }
 
 pub fn inspect(c: &Candidate, mode: PreviewMode) -> Res<Inspection> {
+    inspect_with_sizes(c, mode, &mut |_| None)
+}
+
+/// For inventory display only. Call inspect without hints for every safety check.
+pub fn inspect_with_sizes(
+    c: &Candidate,
+    mode: PreviewMode,
+    sizes: &mut dyn FnMut(&str) -> Option<u64>,
+) -> Res<Inspection> {
     if !matches!(c.kind, DiscoveryKind::Git | DiscoveryKind::Nested) || identity(&c.path)? != c.id {
         return Err("Unsupported checkout or changed identity".into());
     }
-    match inspect_tree(&c.path, mode).and_then(bounded_report) {
+    match inspect_tree(&c.path, mode, sizes).and_then(bounded_report) {
         Ok(view) => Ok(view),
         Err(reason) => Ok(Inspection {
             items: vec![],
@@ -78,9 +88,22 @@ pub fn output_bytes(c: &Candidate, canceled: &dyn Fn() -> bool) -> Res<u64> {
     walk::output_bytes(&c.path, canceled)
 }
 
+/// SQLite can keep committed changes in companion files outside the main
+/// database. Never offer these as ordinary ignored scratch files.
+pub fn database_member(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    matches!(
+        name.rsplit_once('.').map(|(_, ext)| ext),
+        Some("db" | "sqlite" | "sqlite3" | "db3" | "s3db")
+    ) || ["-wal", "-shm", "-journal"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
 fn sensitive(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    name.starts_with(".env")
+    database_member(path)
+        || name.starts_with(".env")
         || name.starts_with("id_rsa")
         || name.starts_with("id_ed25519")
         || matches!(
@@ -134,8 +157,12 @@ fn project_path(path: &str) -> String {
     }
 }
 
-fn inspect_tree(dir: &Path, mode: PreviewMode) -> Res<Inspection> {
-    let tree = walk::walk(dir)?;
+fn inspect_tree(
+    dir: &Path,
+    mode: PreviewMode,
+    sizes: &mut dyn FnMut(&str) -> Option<u64>,
+) -> Res<Inspection> {
+    let tree = walk::walk(dir, sizes)?;
     let tracked = git::tracked(dir)?;
     let tracked_keys: BTreeSet<_> = tracked.iter().map(|p| project_path(p)).collect();
     let paths = tree
@@ -183,16 +210,18 @@ fn inspect_tree(dir: &Path, mode: PreviewMode) -> Res<Inspection> {
                     if walk::pnpm_modules(&dir.join(path)) {
                         "Packages installed by pnpm, reinstalled by pnpm install. Deleted as one folder. pnpm shares most files with its store, so less space may be freed than shown; the result shows what was freed."
                     } else {
-                        "Installed packages, reinstalled by npm install or yarn. Deleted as one folder; nothing inside is inspected."
+                        "Installed packages, reinstalled by npm install or yarn. Deletes all untracked package and cache files, including private-looking names."
                     }
                 } else if path.rsplit('/').next() == Some("target") {
-                    "Cargo build output, rebuilt by cargo build. Deleted as one folder; nothing inside is inspected."
-                } else if path.rsplit('/').next().is_some_and(|n| n.starts_with(".next")) {
-                    "Next.js build output (.next, including its cache), rebuilt by next build or next dev. Deleted as one folder; nothing inside is inspected. Stop a running dev server first."
+                    "Cargo build output, rebuilt by cargo build. Deletes all untracked package and cache files, including private-looking names."
+                } else if let Some(reason) = walk::engine_build(&dir.join(path)) {
+                    reason
+                } else if walk::next_build(&dir.join(path)) {
+                    "Next.js build output, including its cache, rebuilt by next build or next dev. Deletes all untracked package and cache files, including private-looking names. Stop a running dev server first."
                 } else if path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case("PackageCache")) {
-                    "Unity package cache (Library/PackageCache), rebuilt by Unity from Packages/manifest.json. Deleted as one folder; nothing inside is inspected."
+                    "Unity package cache (Library/PackageCache), rebuilt by Unity from Packages/manifest.json. Deletes all untracked package and cache files, including private-looking names."
                 } else {
-                    "Python environment (pyvenv.cfg or conda-meta). Deleted as one folder; nothing inside is inspected."
+                    "Python environment (pyvenv.cfg or conda-meta). Deleted as one folder; private and tracked files block deletion."
                 }
                 .into(),
                 rule: evidence.clone(),

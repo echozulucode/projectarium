@@ -142,6 +142,13 @@ try {
           rescanned: report.rescanned.length,
           changed: report.changed.length,
           unchanged: report.unchanged,
+          unstamped: report.unstamped,
+          load_ms: report.load_ms,
+          roots_ms: report.roots_ms,
+          scan_ms: report.scan_ms,
+          stamps_ms: report.stamps_ms,
+          compare_ms: report.compare_ms,
+          refresh_ms: report.refresh_ms,
         }),
       );
     };

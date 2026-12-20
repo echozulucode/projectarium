@@ -93,7 +93,8 @@ fn index(root: &Path) -> Res<BTreeSet<String>> {
 /// Names that suggest keys or credentials stay in place even in Deep clean.
 pub(super) fn private(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.starts_with(".env")
+    preview::database_member(&name)
+        || name.starts_with(".env")
         || name.starts_with("id_rsa")
         || name.starts_with("id_ed25519")
         || name.ends_with(".pem")
@@ -106,15 +107,15 @@ pub(super) fn private(name: &str) -> bool {
         )
 }
 
-/// An ordinary folder name: ASCII letters, digits, `_`, `-` and `.`, not a
-/// relative component.
+/// Accept interior ASCII spaces, but never relative or ambiguous components.
 fn folder_name(s: &str) -> bool {
     !s.is_empty()
         && s != "."
         && s != ".."
-        && !s.ends_with('.')
+        && !s.starts_with(' ')
+        && !s.ends_with(['.', ' '])
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b' '))
 }
 
 fn identifier(s: &str) -> bool {
@@ -445,6 +446,25 @@ pub(super) fn eligible(
     report: &ProjectPreview,
     mode: PreviewMode,
 ) -> Res<Vec<String>> {
+    evaluate(c, report, mode, true)
+}
+
+/// For a new draft built directly from preview_chunks. Existing reviews
+/// (including archive exclusions and confirmation) always use eligible.
+pub(super) fn eligible_from_inspection(
+    c: &Candidate,
+    report: &ProjectPreview,
+    mode: PreviewMode,
+) -> Res<Vec<String>> {
+    evaluate(c, report, mode, false)
+}
+
+fn evaluate(
+    c: &Candidate,
+    report: &ProjectPreview,
+    mode: PreviewMode,
+    recheck: bool,
+) -> Res<Vec<String>> {
     let root = &c.path;
     if !matches!(c.kind, DiscoveryKind::Git | DiscoveryKind::Nested)
         || c.id != report.id
@@ -489,7 +509,7 @@ pub(super) fn eligible(
         return Err("Unsupported Git state or changed checkout".into());
     }
     let tracked = index(root)?;
-    if mode == PreviewMode::Squeaky {
+    if recheck && mode == PreviewMode::Squeaky {
         let fresh = preview::inspect(c, mode)?;
         if serde_json::to_vec(&fresh).map_err(|e| e.to_string())?
             != serde_json::to_vec(&report.inspection).map_err(|e| e.to_string())?
@@ -658,6 +678,31 @@ mod tests {
         }
         fn squeaky(&self) -> Vec<String> {
             eligible(&self.c, &self.full_report(), PreviewMode::Squeaky).unwrap()
+        }
+    }
+    #[test]
+    fn ignored_files_under_interior_spaces_are_recyclable() {
+        let f = Fixture::new();
+        f.file(".gitignore", "*.tmp\n");
+        for path in [
+            "nested dir/scratch.tmp",
+            "nested dir/.env.tmp",
+            "nested dir/tracked.tmp",
+        ] {
+            f.file(path, "test");
+        }
+        f.git(&["add", "-f", "--", "nested dir/tracked.tmp"]);
+        assert_eq!(f.squeaky(), ["nested dir/scratch.tmp"]);
+        for part in [
+            " leading",
+            "trailing ",
+            "nested dir.",
+            "..",
+            "a/b",
+            "a\\b",
+            "a:b",
+        ] {
+            assert!(!super::folder_name(part));
         }
     }
     #[test]

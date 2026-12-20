@@ -405,6 +405,14 @@ fn deep_clean_recycles_ignored_items_and_deletes_build_output() {
     let cat = catalog(temp.path(), &root);
     let id = identity(&path).unwrap();
     let plan = cat.cleanup_options(vec![id], PreviewMode::Squeaky).unwrap();
+    assert!(plan
+        .entries
+        .iter()
+        .any(|e| e.source.ends_with("notes.tmp") && e.recycle));
+    assert!(plan
+        .entries
+        .iter()
+        .any(|e| e.source.ends_with("node_modules") && !e.recycle));
     let all = ids(&plan, |_| true);
     let risky = ids(&plan, |e| !e.recommended);
     let receipt = cat
@@ -461,11 +469,10 @@ fn python_environments_are_deleted_whole_by_marker_in_clean_and_deep_clean() {
         let root = temp.path().join("work");
         let path = root.join("analysis");
         project(&path, true);
-        // Anything inside an environment goes with it: odd names, hidden
-        // files, a nested .env, a folder named keys.
+        // Ordinary package metadata and a module named keys are safe.
         fs::create_dir_all(path.join(".venv/Lib/site-packages/keys")).unwrap();
         fs::write(path.join(".venv/Lib/site-packages/keys/__init__.py"), "").unwrap();
-        fs::write(path.join(".venv/.env"), "X=1").unwrap();
+        fs::write(path.join(".venv/.gitignore"), "*").unwrap();
         fs::write(path.join(".venv/notes.txt"), "scratch").unwrap();
         // A conda environment, not named like one and not ignored.
         let conda = path.join("tools/py311");
@@ -505,6 +512,43 @@ fn python_environments_are_deleted_whole_by_marker_in_clean_and_deep_clean() {
         assert!(path.join("tools").is_dir());
         assert!(path.join("env/settings.txt").exists());
         assert!(kept.join("pyvenv.cfg").exists());
+    }
+}
+
+#[test]
+fn generated_package_names_do_not_veto_the_unit_but_local_data_stays() {
+    for mode in [PreviewMode::Artifacts, PreviewMode::Squeaky] {
+        let temp = tempfile::tempdir_in(fixture_base()).unwrap();
+        let root = temp.path().join("work");
+        let path = root.join("app");
+        project(&path, true);
+        for name in [
+            "node_modules/demo/.ENV.local",
+            "node_modules/demo/test.pem",
+            "node_modules/demo/schema.sql",
+            "node_modules/demo/credentials.json",
+            ".venv/Lib/data.sqlite3",
+            ".env",
+        ] {
+            fs::write(path.join(name), "fixture").unwrap();
+        }
+        let cat = catalog(temp.path(), &root);
+        let plan = cat
+            .cleanup_inventory(vec![identity(&path).unwrap()], mode, |_, _, _| {})
+            .unwrap()
+            .0;
+        let selected = ids(&plan, |e| e.source == path.join("node_modules"));
+        assert_eq!(selected.len(), 1, "{:?}", plan.warnings);
+        assert!(plan
+            .entries
+            .iter()
+            .all(|e| !e.source.starts_with(path.join(".venv"))));
+        cat.confirm_cleanup(plan.operation_id, selected, vec![], |_, _, _| {})
+            .unwrap();
+        assert!(!path.join("node_modules").exists());
+        for name in [".env", ".venv/Lib/data.sqlite3"] {
+            assert_eq!(fs::read_to_string(path.join(name)).unwrap(), "fixture");
+        }
     }
 }
 
@@ -669,4 +713,91 @@ fn pnpm_packages_and_a_second_next_build_are_cleaned_without_touching_link_targe
     for i in 0..50 {
         assert!(store.join(format!("f{i}.js")).exists());
     }
+}
+
+#[test]
+fn deep_draft_shares_only_current_checkout_evidence_and_rechecks_at_confirmation() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let root = temp.path().join("work");
+    let path = root.join("studio");
+    project(&path, true);
+    for i in 0..10 {
+        let dir = path.join(format!("cache{i}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("notes.tmp"), "sample").unwrap();
+    }
+    let rules = path.join(".gitignore");
+    fs::write(&rules, "/node_modules/\n/.venv/\n/cache*/\n").unwrap();
+    let cat = catalog(temp.path(), &root);
+    let id = identity(&path).unwrap();
+    let review = || {
+        cat.cleanup_options(vec![id.clone()], PreviewMode::Squeaky)
+            .unwrap()
+    };
+    let plan = review();
+    assert_eq!(plan.entries.len(), 12);
+    assert_eq!(
+        ids(&plan, |e| e.directory && e.recycle && e.bytes == 6).len(),
+        10
+    );
+    let all = ids(&plan, |_| true);
+    let risky = ids(&plan, |e| !e.recommended);
+    fs::write(&rules, "/node_modules/\n/.venv/\n/cache*/\n!/cache2/\n").unwrap();
+    let error = cat
+        .confirm_cleanup(plan.operation_id, all, risky, |_, _, _| {})
+        .unwrap_err();
+    assert!(error.starts_with(CHANGED), "{error}");
+    assert!(path.join("cache2/notes.tmp").exists());
+    assert!(path.join("node_modules/demo/index.js").exists());
+
+    let plan = review();
+    assert_eq!(plan.entries.len(), 11);
+    assert!(!plan.entries.iter().any(|e| e.source.ends_with("cache2")));
+    git(&path, &["add", "-f", "node_modules/demo/index.js"]);
+    let selected = ids(&plan, |e| e.source.ends_with("node_modules"));
+    let error = cat
+        .confirm_cleanup(plan.operation_id, selected, vec![], |_, _, _| {})
+        .unwrap_err();
+    assert!(error.starts_with(CHANGED), "{error}");
+    assert!(path.join("node_modules/demo/index.js").exists());
+    assert!(!review()
+        .entries
+        .iter()
+        .any(|e| e.source.ends_with("node_modules")));
+}
+
+#[test]
+fn ignored_database_families_stay_together() {
+    let t = tempfile::tempdir_in(fixture_base()).unwrap();
+    let root = t.path().join("work");
+    let path = root.join("app");
+    project(&path, false);
+    fs::create_dir(path.join("data")).unwrap();
+    fs::write(path.join(".gitignore"), "/data/\n/node_modules/\n").unwrap();
+    for ext in ["db", "sqlite", "sqlite3", "DB3"] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            fs::write(path.join(format!("data/demo.{ext}{suffix}")), "fixture").unwrap();
+        }
+    }
+    fs::write(path.join("data/scratch.tmp"), "other").unwrap();
+    let cat = catalog(t.path(), &root);
+    let (plan, _, _) = cat
+        .cleanup_inventory(
+            vec![identity(&path).unwrap()],
+            PreviewMode::Squeaky,
+            |_, _, _| {},
+        )
+        .unwrap();
+    let offered = plan
+        .entries
+        .iter()
+        .filter(|e| e.source.starts_with(path.join("data")))
+        .map(|e| e.source.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(offered, vec![path.join("data/scratch.tmp")]);
+    assert!(plan.warnings.iter().any(|w| w.contains("database")));
+    let selected = ids(&plan, |e| e.source.ends_with("scratch.tmp"));
+    cat.confirm_cleanup(plan.operation_id, selected.clone(), selected, |_, _, _| {})
+        .unwrap();
+    assert_eq!(fs::read_dir(path.join("data")).unwrap().count(), 16);
 }

@@ -254,7 +254,7 @@ pub struct PreviewPlan {
 
 /// Never resolve a package-manager override on disk. A configured cache may be
 /// shared even when it happens to live below a selected checkout.
-#[derive(Default)]
+#[derive(Default, Serialize)]
 pub struct SharedPaths(Vec<PathBuf>);
 impl SharedPaths {
     pub fn configured() -> Self {
@@ -300,10 +300,10 @@ impl SharedPaths {
 fn empty_path(path: &Path) -> bool {
     path.as_os_str().is_empty()
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CleanupEntry {
     pub object_id: String,
-    /// Session-local comparison hint for display only. Never an approval token.
+    /// Evidence comparison hint for display only. Never an approval token.
     pub revision_hint: String,
     pub recommended: bool,
     pub directory: bool,
@@ -312,7 +312,7 @@ pub struct CleanupEntry {
     pub id: String,
     pub checkout_id: String,
     pub source: PathBuf,
-    #[serde(skip_serializing_if = "empty_path")]
+    #[serde(default, skip_serializing_if = "empty_path")]
     pub destination: PathBuf,
     pub bytes: u64,
     pub reason: String,

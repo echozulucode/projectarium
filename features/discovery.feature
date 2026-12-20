@@ -18,3 +18,9 @@ Feature: Project discovery
     Given standalone notes and dependency documentation each have a README
     When the developer enables folder projects
     Then only the standalone notes appear
+
+  @pa_8_5
+  Scenario: Tool documentation does not crowd the project list
+    Given a tool folder contains a guide and a Git checkout
+    When I scan for projects
+    Then I see the checkout without a separate project for the guide

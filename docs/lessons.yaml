@@ -94,3 +94,19 @@ lessons:
   - Check every fix against the main objective. Setting pnpm node_modules aside made the review fast but removed the largest thing the user wanted to reclaim.
   - Regenerable folders need folder-level safety (marker, revalidation, links removed as links), not per-file proof. Per-file hashing capped real folders and blocked every link-based package manager.
 
+  - Test nested ignored paths through the real Windows Shell. A simulated Recycle Bin accepts mixed separators that the shell parser rejects.
+  - Compare whole-folder membership on the handles used for removal. A new entry can appear after a successful preflight. Keep private names out even in generated trees.
+  - Check the review copy and the confirmation separately. A flag first populated at confirmation cannot explain the outcome while someone is choosing items.
+  - Include tool and skill subfolders outside an existing folder project in discovery tests. The parent project rule otherwise masks false positives.
+  - A bare Git repository has no .git entry. Check HEAD, objects and refs during review and again in the action engine (PA-I55).
+  - Removing generated files from the source summary can hide size changes while the app is closed. Reuse the bytes counted during compiler validation and exercise an in-place rewrite across a restart (PA-I56).
+  - Preserve the original walk error if fixture teardown also fails. Wait for WebView profile locks to clear and surface a disconnected debugger explicitly (PA-I57).
+  - Time the selectable draft and the preview separately. Repeating Git for each small output can cost more than reading the whole tree. Reuse evidence only within a new draft (PA-I58).
+  - On Windows a directory listing can report a different directory length from an open handle. Keep direct checks for directories and test confirmation on a real junction layout before accepting a speedup (PA-I58).
+  - A protected item is a valid inspection result. Preserve the explanation alongside the eligible choices and test mixed projects on repeat open (PA-I59).
+  - Capture the change generation before measuring. Invalidate before debounce and never advance the cursor past events received during a rebuild (PA-I58).
+  - Separate first preparation, unchanged reopen, restart and confirmation timings. Use real Git and an external hard link to exercise journal invalidation (PA-I58).
+  - Test secondary actions after restart. Explorer navigation needs the live folder identity even though a saved report can render the explanation without it (PA-I60).
+  - Check an ignored database as a family. Test individual ignored choices even when the enclosing directory is blocked (PA-I62).
+  - Measure an ordinary Git checkout configured directly as a root separately from a collection of repositories. Their traversal records differ (PA-I63).
+  - A missing leaf needs a valid parent chain. Match stable selection IDs through a live draft refresh so the desktop can recognize completed work (PA-I65).

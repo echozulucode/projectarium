@@ -59,7 +59,7 @@ struct Scan<'a> {
 }
 
 /// A Git marker exists here; the worker decides whether it is valid.
-fn repository_marker(p: &Path) -> Res<bool> {
+pub fn repository_marker(p: &Path) -> Res<bool> {
     Ok(metadata(&p.join(".git"))?.is_some()
         || (metadata(&p.join("HEAD"))?.is_some_and(|m| m.is_file())
             && metadata(&p.join("objects"))?.is_some_and(|m| m.is_dir())
@@ -595,6 +595,7 @@ impl Scan<'_> {
         parent: Option<&Candidate>,
         depth: usize,
         budget: &mut usize,
+        mut folders: bool,
     ) -> Res<()> {
         self.check()?;
         if self.excluded.iter().any(|e| p.starts_with(e)) {
@@ -641,28 +642,22 @@ impl Scan<'_> {
             {
                 return Ok(());
             }
-        } else if parent.is_none()
-            && self.root.folders
-            && !self.root.path.ancestors().any(skip)
-            // Tool folders such as .agents or .devenv are never projects.
-            && (p == self.root.path || !hidden(p))
-            // An agent skill (a folder with SKILL.md) is part of a project.
-            && metadata(&p.join("SKILL.md"))?.is_none_or(|m| !m.is_file())
-            // Below a folder project only Git repositories are projects,
-            // even when the folder project is the selected location itself.
-            && !self
-                .batch
-                .projects
-                .iter()
-                .any(|c| c.kind == DiscoveryKind::Folder && p.starts_with(&c.path))
-            && folder_marker(p, depth <= 1, self.cancel)?
-        {
-            self.batch.projects.push(Candidate {
-                id: identity(p)?,
-                path: p.into(),
-                kind: DiscoveryKind::Folder,
-                ..Default::default()
-            });
+        } else if parent.is_none() && folders {
+            // Continue looking for Git repositories under tools, skills and
+            // folder projects, but ignore their descendants' README files.
+            if (p != self.root.path && hidden(p))
+                || metadata(&p.join("SKILL.md"))?.is_some_and(|m| m.is_file())
+            {
+                folders = false;
+            } else if folder_marker(p, depth <= 1, self.cancel)? {
+                folders = false;
+                self.batch.projects.push(Candidate {
+                    id: identity(p)?,
+                    path: p.into(),
+                    kind: DiscoveryKind::Folder,
+                    ..Default::default()
+                });
+            }
         }
         if let Some(r) = repo.as_ref() {
             // Ask Git once for what lies below instead of listing every
@@ -718,7 +713,10 @@ impl Scan<'_> {
             if ignored.contains(&child) {
                 continue;
             }
-            if self.walk(&child, parent, depth + 1, budget).is_err() {
+            if self
+                .walk(&child, parent, depth + 1, budget, folders)
+                .is_err()
+            {
                 self.batch.event.counters.skipped += 1;
             }
         }
@@ -788,7 +786,14 @@ impl Scan<'_> {
             }
             return Ok(());
         }
-        self.walk(&self.root.path, parent.as_ref(), 0, &mut { MAX_CHILD_DIRS })
+        let folders = self.root.folders && !self.root.path.ancestors().any(skip);
+        self.walk(
+            &self.root.path,
+            parent.as_ref(),
+            0,
+            &mut { MAX_CHILD_DIRS },
+            folders,
+        )
     }
 }
 
@@ -883,7 +888,10 @@ pub fn scan_streaming(
                             let next = receiver.lock().ok().and_then(|r| r.recv().ok());
                             let Some(path) = next else { break };
                             let mut job = fresh(None);
-                            if job.walk(&path, None, 0, &mut { MAX_CHILD_DIRS }).is_err() {
+                            if job
+                                .walk(&path, None, 0, &mut { MAX_CHILD_DIRS }, false)
+                                .is_err()
+                            {
                                 job.batch.event.counters.skipped += 1;
                             }
                             report(&job.batch.projects);

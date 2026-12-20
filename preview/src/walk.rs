@@ -1,5 +1,6 @@
 use model::*;
 use std::{collections::BTreeMap, fs, path::Path};
+mod compiler;
 
 #[derive(PartialEq, Eq)]
 pub enum Entry {
@@ -25,10 +26,82 @@ pub fn environment_marker(dir: &Path) -> bool {
             && plain(&dir.join("conda-meta").join("history"), false))
 }
 
-/// A folder deleted as one unit: a Python environment or Unity's package
-/// cache. Recognized by markers, never by name alone.
+/// A folder deleted as one unit. Recognized by markers, never by name alone.
 pub fn disposable(dir: &Path) -> bool {
-    environment_marker(dir) || unity_package_cache(dir) || next_build(dir) || dependency_folder(dir)
+    environment_marker(dir)
+        || unity_package_cache(dir)
+        || next_build(dir)
+        || dependency_folder(dir)
+        || engine_build(dir).is_some()
+}
+
+// Reject mixed source and output roots, including in-source CMake builds.
+// Only inspect direct names and types. Unknown entries fail closed.
+fn output_layout(dir: &Path, folders: &[&str], files: &[&str]) -> bool {
+    fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|e| {
+                let name = e.file_name();
+                let Some(name) = name.to_str() else {
+                    return false;
+                };
+                e.file_type().is_ok_and(|t| {
+                    (t.is_dir() && folders.contains(&name))
+                        || (t.is_file() && files.contains(&name))
+                })
+            })
+        })
+    })
+}
+
+pub(super) fn engine_build(dir: &Path) -> Option<&'static str> {
+    engine_cache(dir).or_else(|| compiler::output(dir).map(|(reason, _)| reason))
+}
+
+fn engine_cache(dir: &Path) -> Option<&'static str> {
+    let parent = dir.parent()?;
+    match dir.file_name()?.to_str()? {
+        ".godot"
+            if has(parent, "project.godot", false)
+                && has(dir, ".gdignore", false)
+                && has(dir, "imported", true)
+                && output_layout(
+                    dir,
+                    &["imported", "editor", "shader_cache", "exported"],
+                    &[
+                        ".gdignore",
+                        "uid_cache.bin",
+                        "global_script_class_cache.cfg",
+                        "scene_groups_cache.cfg",
+                        "extension_list.cfg",
+                    ],
+                ) =>
+        {
+            Some("Godot import cache. Godot regenerates it when opening the project.")
+        }
+        "build"
+            if has(parent, "CMakeLists.txt", false)
+                && has(dir, "CMakeCache.txt", false)
+                && has(dir, "CMakeFiles", true)
+                && output_layout(
+                    dir,
+                    &["CMakeFiles"],
+                    &[
+                        "CMakeCache.txt",
+                        "Makefile",
+                        "build.ninja",
+                        "cmake_install.cmake",
+                        "compile_commands.json",
+                        ".ninja_deps",
+                        ".ninja_log",
+                        "CTestTestfile.cmake",
+                    ],
+                ) =>
+        {
+            Some("CMake build tree. Configure and build the project again to regenerate it.")
+        }
+        _ => None,
+    }
 }
 
 /// `node_modules` beside `package.json` or `pnpm-workspace.yaml` (npm,
@@ -52,6 +125,52 @@ pub fn dependency_folder(dir: &Path) -> bool {
 /// dependency. `next build` or `next dev` recreates it.
 pub fn next_build(dir: &Path) -> bool {
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let configured = |project: &Path| {
+        ["js", "mjs", "cjs", "ts", "mts"]
+            .iter()
+            .any(|e| has(project, &format!("next.config.{e}"), false))
+    };
+    if matches!(name, "dist" | "build") || (!name.starts_with(".next") && name.ends_with("-build"))
+    {
+        return has(dir, "BUILD_ID", false)
+            && has(dir, "build-manifest.json", false)
+            && has(dir, "server", true)
+            && dir
+                .parent()
+                .is_some_and(|p| has(p, "package.json", false) && configured(p))
+            && output_layout(
+                dir,
+                &[
+                    "server",
+                    "static",
+                    "cache",
+                    "types",
+                    "diagnostics",
+                    "standalone",
+                    "node_modules",
+                    "dev",
+                ],
+                &[
+                    "BUILD_ID",
+                    "build-manifest.json",
+                    "app-build-manifest.json",
+                    "app-path-routes-manifest.json",
+                    "export-marker.json",
+                    "images-manifest.json",
+                    "next-minimal-server.js.nft.json",
+                    "next-server.js.nft.json",
+                    "package.json",
+                    "prerender-manifest.json",
+                    "react-loadable-manifest.json",
+                    "required-server-files.json",
+                    "required-server-files.js",
+                    "routes-manifest.json",
+                    "trace",
+                    "trace-build",
+                    "turbopack",
+                ],
+            );
+    }
     // A second build folder set with distDir (such as .next-prod) needs
     // Next's own build files as well as the .next- name.
     let named = name == ".next"
@@ -64,9 +183,7 @@ pub fn next_build(dir: &Path) -> bool {
     named
         && dir.parent().is_some_and(|project| {
             has(project, "package.json", false)
-                && (["js", "mjs", "cjs", "ts", "mts"]
-                    .iter()
-                    .any(|e| has(project, &format!("next.config.{e}"), false))
+                && (configured(project)
                     || fs::read(project.join("package.json")).is_ok_and(|b| {
                         b.len() < 1 << 20 && String::from_utf8_lossy(&b).contains("\"next\"")
                     }))
@@ -89,14 +206,20 @@ fn environment_bytes(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<u64> {
             if count > 2_000_000 {
                 return Err("Environment exceeds inspection limit".into());
             }
-            let m =
-                fs::symlink_metadata(entry.path()).map_err(|_| "Inaccessible environment entry")?;
+            // Windows includes non-following metadata in the listing. The
+            // catalog independently verifies each member before offering it.
+            let m = entry
+                .metadata()
+                .map_err(|_| "Inaccessible environment entry")?;
+            let name = entry.file_name();
+            if name.eq_ignore_ascii_case(".git")
+                || (name.eq_ignore_ascii_case("HEAD") && discovery::repository_marker(&next)?)
+            {
+                return Err("Nested repository inside the folder".into());
+            }
             if m.file_type().is_symlink() && !locations::placeholder(&m) {
                 // A junction or symbolic link: removed as a link, never entered.
                 continue;
-            }
-            if entry.file_name().eq_ignore_ascii_case(".git") {
-                return Err("Nested repository inside the folder".into());
             }
             if linked(&m) {
                 return Err("Link or cloud placeholder inside environment".into());
@@ -163,11 +286,11 @@ fn check_file(path: &Path) -> Checked {
     })
 }
 
-pub fn walk(dir: &Path) -> Res<BTreeMap<String, Entry>> {
-    walk_cancelable(dir, &|| false)
-}
-
-pub fn walk_cancelable(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<BTreeMap<String, Entry>> {
+pub fn walk(
+    dir: &Path,
+    sizes: &mut dyn FnMut(&str) -> Option<u64>,
+) -> Res<BTreeMap<String, Entry>> {
+    let canceled = &|| false;
     let shared = SharedPaths::configured();
     if shared.contains(dir) {
         return Err("Checkout lies inside configured cache storage".into());
@@ -189,6 +312,14 @@ pub fn walk_cancelable(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<BTreeMap<
         let access = || format!("Cannot inspect directory {prefix}");
         if !fs::symlink_metadata(&parent).is_ok_and(|m| m.is_dir() && !linked(&m)) {
             return Err(access());
+        }
+        // A manifest-backed package unit need not contribute any individual
+        // package names to the source walker, even in a flat installation.
+        if !prefix.is_empty() && dependency_folder(&parent) {
+            if let Some(bytes) = sizes(&prefix) {
+                tree.insert(prefix, Entry::Environment(bytes));
+                continue;
+            }
         }
         let mut entries = Vec::new();
         let mut folders = std::collections::HashSet::new();
@@ -229,9 +360,15 @@ pub fn walk_cancelable(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<BTreeMap<
             }) && environment_marker(&parent))
                 || unity_package_cache(&parent)
                 || next_build(&parent)
+                || engine_build(&parent).is_some()
                 || dependency_folder(&parent))
         {
-            let entry = match environment_bytes(&parent, canceled) {
+            let size = if dependency_folder(&parent) {
+                None
+            } else {
+                sizes(&prefix)
+            };
+            let entry = match size.map_or_else(|| environment_bytes(&parent, canceled), Ok) {
                 Ok(bytes) => Entry::Environment(bytes),
                 Err(e) if e.contains("canceled") => return Err(e),
                 Err(e) if e.contains("placeholder") => {
@@ -258,7 +395,7 @@ pub fn walk_cancelable(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<BTreeMap<
                 format!("{prefix}/{name}")
             };
             let path = dir.join(&relative);
-            if locations::sensitive(&path) || locations::inventory_only(&path) {
+            if locations::protected_for_cleanup(&path) {
                 tree.insert(relative, Entry::Block("Protected location"));
                 continue;
             }
@@ -375,6 +512,8 @@ enum Kind {
     Skip,
     /// Regenerable output or an environment: sized as a whole.
     Output,
+    /// Compiler layout validation already inspected every member.
+    Compiler(u64),
     Plain,
 }
 
@@ -427,9 +566,12 @@ fn classify(path: &Path, name: &str) -> Kind {
     if output
         || environment_marker(path)
         || (name.eq_ignore_ascii_case("PackageCache") && unity_package_cache(path))
-        || (name.starts_with(".next") && next_build(path))
+        || next_build(path)
+        || engine_cache(path).is_some()
     {
         Kind::Output
+    } else if let Some((_, bytes)) = compiler::output(path) {
+        Kind::Compiler(bytes)
     } else {
         Kind::Plain
     }
@@ -493,6 +635,7 @@ pub fn output_bytes(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<u64> {
             match classify(&path, &name.to_string_lossy()) {
                 Kind::Skip => {}
                 Kind::Output => bytes = bytes.saturating_add(listed_bytes(&path, canceled)?),
+                Kind::Compiler(total) => bytes = bytes.saturating_add(total),
                 Kind::Plain => pending.push((path, depth + 1)),
             }
         }
@@ -505,6 +648,7 @@ pub fn output_bytes(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<u64> {
 /// Output folders, environments, `.git` and nested repositories are left
 /// out, so a build does not count as activity.
 pub fn source_summary(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<String> {
+    let mut compiler_bytes = None::<u64>;
     let (mut files, mut bytes, mut newest, mut dirs) = (0u64, 0u64, 0u128, 0u64);
     let mut pending = vec![(dir.to_path_buf(), 0usize)];
     while let Some((next, depth)) = pending.pop() {
@@ -539,9 +683,31 @@ pub fn source_summary(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<String> {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(time, |d| d.as_millis());
                 newest = newest.max(time);
+                // Startup compares the directory itself. Dependencies and
+                // build caches are never source, even without a manifest.
+                let name = entry.file_name();
+                if [
+                    "node_modules",
+                    "target",
+                    ".next",
+                    ".vite",
+                    ".pnpm-store",
+                    ".gradle",
+                    ".dart_tool",
+                ]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n))
+                {
+                    continue;
+                }
                 if depth < 32 {
-                    if let Kind::Plain = classify(&path, &entry.file_name().to_string_lossy()) {
-                        pending.push((path, depth + 1));
+                    match classify(&path, &entry.file_name().to_string_lossy()) {
+                        Kind::Plain => pending.push((path, depth + 1)),
+                        Kind::Compiler(total) => {
+                            let sum = compiler_bytes.get_or_insert(0);
+                            *sum = sum.saturating_add(total);
+                        }
+                        Kind::Skip | Kind::Output => {}
                     }
                 }
             } else {
@@ -551,5 +717,11 @@ pub fn source_summary(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<String> {
             }
         }
     }
-    Ok(format!("{files}:{bytes}:{newest}"))
+    // The catalog shares this stamp between activity and output estimates.
+    // Preserve existing stamps for projects without compiler units.
+    let mut stamp = format!("{files}:{bytes}:{newest}");
+    if let Some(total) = compiler_bytes {
+        stamp.push_str(&format!(":compiler={total}"));
+    }
+    Ok(stamp)
 }

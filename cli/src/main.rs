@@ -140,21 +140,31 @@ fn run(mut args: VecDeque<String>) -> Res<String> {
                 root,
                 ..Default::default()
             })?;
-            let ids: Vec<String> = rows
+            let ids: Vec<_> = rows
                 .into_iter()
                 .filter(|r| !r.stale)
-                .map(|r| r.candidate.id)
+                .map(|r| {
+                    (
+                        r.candidate.id,
+                        matches!(r.candidate.kind, DiscoveryKind::Git | DiscoveryKind::Nested),
+                    )
+                })
                 .collect();
             let next = std::sync::atomic::AtomicUsize::new(0);
             let failed = std::sync::atomic::AtomicUsize::new(0);
-            let measure = |pass: &(dyn Fn(&str) -> Res<()> + Sync)| {
+            let measure = |sizes: bool, pass: &(dyn Fn(&str) -> Res<()> + Sync)| {
                 let clock = std::time::Instant::now();
                 next.store(0, std::sync::atomic::Ordering::Relaxed);
                 std::thread::scope(|s| {
                     for _ in 0..4 {
                         s.spawn(|| loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(id) = ids.get(i) else { break };
+                            let Some((id, has_output)) = ids.get(i) else {
+                                break;
+                            };
+                            if sizes && !has_output {
+                                continue;
+                            }
                             if pass(id).is_err() {
                                 failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
@@ -163,10 +173,11 @@ fn run(mut args: VecDeque<String>) -> Res<String> {
                 });
                 clock.elapsed().as_millis() as u64
             };
-            let observe_ms = measure(&|id| cat.observe(id, 6).map(|_| ()));
-            let sizes_ms = measure(&|id| cat.output_bytes(id, || false).map(|_| ()));
+            let observe_ms = measure(false, &|id| cat.observe(id, 6).map(|_| ()));
+            let sizes_ms = measure(true, &|id| cat.output_bytes(id, || false).map(|_| ()));
             json(serde_json::json!({
                 "projects": ids.len(),
+                "size_skipped":ids.iter().filter(|(_,can_size)|!*can_size).count(),
                 "failed": failed.into_inner(),
                 "observe_ms": observe_ms,
                 "sizes_ms": sizes_ms,

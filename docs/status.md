@@ -526,3 +526,110 @@ What ran: new test `pnpm_packages_and_a_second_next_build_are_cleaned_without_to
 
 Remaining risk: a read-only file inside a unit stops the deletion part-way (Windows refuses delete on read-only files); not seen in fixtures. The review shows apparent size; actual freed space for pnpm is known only afterwards.
 
+
+## PA-8.5 kickoff
+Four Windows fixture reviews completed. Reproduced a mixed separator shell failure, a private file lost inside a dependency tree, and four spurious projects. Ownership and exit gates are in the plan. No real project actions.
+
+### PA-8.5 package checks
+The generated-unit Git test went from zero to three units. Safety reproduced a lost private file and a file inserted after preflight, then passed both regressions. The Windows parser test now accepts slash-delimited nested input. The mixed discovery fixture dropped from 313 rows to the expected 309. Both restarts avoided rescans. Integration found the Recycle Bin flag was populated only on confirmation. The review now predicts the same disposition without changing the stored draft. UI and desktop builds, formatting and strict Clippy passed. The first concurrent actions walk timed out waiting for the Clean receipt. Repeat in isolation before closing.
+
+### PA-8.5 integrated Windows gate
+
+- [Space](reviews/2026-12-gaps/space.md) covers 18 disposable Git layouts before and after. Clean gained 3 MiB for a custom Next build, 2 MiB for CMake and 3 MiB for Godot in separate fixtures. The 40,000-file dependency fixture reported 156.25 MiB reclaimed, with the store intact. The debug review took 16.95 s and confirmation 72.94 s. No owner project was touched.
+- [Safety](reviews/2026-12-gaps/safety.md) and [usability](reviews/2026-12-gaps/usability.md) cover private names, membership revalidation, native path conversion and the mixed receipt. The actions walk passed on a separate retry after the timeout, including a real Recycle Bin operation for three tiny synthetic files. The bin was not emptied.
+- [Discovery](reviews/2026-12-gaps/discovery.md) matched 309 expected paths. After competing tests finished, scan took 1535 ms and restarts took 663 ms unchanged and 838 ms after one edit. Rules 5 triggers one rescan per root. Different load prevents a speedup claim.
+- Passed cargo fmt --all --check, locked offline workspace all-target Clippy with warnings denied and locked offline workspace tests under target/pa81t (219 passed, four ignored by default including three benchmarks and a real-bin test). The UI production build and locked offline CLI and desktop build under target/pa81 passed. All 13 CLAUDE.md walks passed including desktop with native, output-sizes, actions, recommended, retry-root, history, archive, individual, relink, python-cleanup, cargo-cleanup, dependency-cleanup and continuity. The 35-project review through confirmation took 142828 ms and source and Git hashes were unchanged.
+- Next gates are PA-I47, I53 and I54. Require positive output evidence for remaining ecosystems. Test provider placeholders and replacement races. Same-metadata edits, partial deletion, legitimate dependency files with private names and debug confirmation time remain risks. No live cloud provider, non-Windows platform or installer verification this round.
+
+## PA-8.6 kickoff
+Resumed the uncommitted PA-8.5 tree. Focus on nested bare repositories and positive evidence for .NET, Gradle and Flutter output. The prior synthetic reviews offered zero Clean bytes for these layouts. The plan lists deferred layouts, safety and performance gates.
+
+### PA-8.6 Windows compiler and safety checks
+
+Clean previously offered no output on the three [compiler fixtures](reviews/2026-12-gaps/space.md#pa-86-compiler-fixtures--windows). It now offers 4 MiB from .NET bin and obj together, 2 MiB from Gradle build, and 2 MiB from the Flutter compiler cache, each in a separate disposable project. Confirmed four compiler folders and Cargo target together through the app. The generic names alone do not qualify. A linked configuration, mixed source entries and changed Gradle marker were tested. No packages were installed.
+
+The [safety checks](reviews/2026-12-gaps/safety.md#pa-86-protection-and-freshness) caught two defects. A bare repository was initially included in a whole unit. Both modes now preserve it. After a nested assembly grew offline, the saved size stayed at 2 bytes while the review found 1048577 bytes. The restart test now gets the correct size and no root rescan. Project membership is unchanged, so rules remain at 5.
+
+The initial workspace run passed 222 tests with four ignored by default. After the compiler stamp addition, five generated-unit tests, seven indexing tests and ten preview tests passed. The full workspace run predates that stamp change. Formatting, strict workspace Clippy, the production UI build and the isolated desktop and CLI builds passed. The final actions and output-sizes walks passed after a fixture profile lock retry change. Verification uses synthetic files and a separate app profile. The real Recycle Bin can contain tiny test files.
+
+Suggested checks on the test build
+- Open Clean on a representative project. Compare the card estimate to the offered folders and look for a reason in Details if a folder is missing. Review alone leaves the project untouched.
+- For Deep clean, use disposable ignored files at the root and beneath a folder with spaces. Verify the split between permanent deletion and recycling. Keep an unignored neighbor as a control.
+- After rebuilding with the app closed, compare the card estimate and the next Clean review. A useful report includes only the tool, relative output layout, elapsed time and redacted reason.
+
+### PA-8.6 app gate
+All 13 CLAUDE.md walks passed across the round. The final build repeated actions, output-sizes and continuity after the restart change. The first batch run stopped with an unsettled await, the second timed out awaiting the receipt, and the standalone retry passed without changing the batch timeout. That run took 178157 ms from opening review through completion for 35 projects, with one confirmation, cleared selection and unchanged source and Git hashes. Batch performance remains open. The two earlier failed profile disposals left WebView data outside the workspace. Automatic approval review blocked the subsequent recursive removal request. No real projects were cleaned and no owner app was stopped.
+
+## PA-8.7 kickoff
+Owner reports slow Deep clean preparation. No checkout named yet. Initial Windows debug measurements on a disposable pnpm and Next tree with 12 units and 10 ignored folders were 925 ms for preview and 8039 ms for a selectable Deep clean draft. Adding 40,000 files raised these to 3360 ms and 19053 ms. Timings are separate calls, not additive.
+
+### PA-8.7 Deep clean preparation measurements
+
+Windows debug build, local synthetic Git projects only. Preparation ends when the desktop confirmation button enables or the catalog returns its selectable draft. No confirmation is included in these timings. Opening the menu from one card uses Deep clean directly. Switching from Clean can also wait for the first scope to finish because the UI serializes inspection requests (ui/main.tsx, inspection and inspect).
+
+| Fixture | Before | After | Unchanged result |
+| --- | ---: | ---: | --- |
+| Desktop right-click Deep clean | 7168 ms | 2098 ms | 18 selected, checkout digest unchanged |
+| Catalog pnpm + Next | 2260 ms | 1273 ms | 3 choices, 4174 B |
+| Catalog with 12 generated units | 4372 ms | 1478 ms | 13 choices, 4234 B |
+| Same with 10 more ignored folders | 8039 ms | 1624 ms | 23 choices, 4294 B |
+| Same with 40,000 more files in node_modules | 19053 ms | 4072 ms | 23 choices, 164294 B |
+
+Run `just review-speed` to repeat the desktop measurement. It uses a disposable catalog, opens Deep clean via the project menu, waits for the ready button, checks the selected count and closes without applying. The separate temporary catalog driver extended the pnpm junction fixture with hard links, secondary Next outputs, an ignored notes lookalike and 400 packages of 100 four-byte files each. Each row timed one invocation after a separate preview. Before and after are single runs under variable load, not a distribution or a prediction for a particular checkout.
+
+The preview alone for the largest tree took 3360 ms before and 1648 ms after. Previously policy::eligible ran a second full Deep clean inspection on the report just created. Each directory_choice then repeated ls-files and ls-tree and each ignored folder ran two check-ignore queries again. The draft now reuses its checkout's freshly verified tracked paths and local rules. Generated-file sizes come from directory listings. Windows protection checks resolve a path once for the two vetoes. Per-member review keys use exact OS strings. The initial attempt to use listing metadata for directories failed the pnpm confirmation test because a directory reported zero bytes in the listing and 8192 by handle. Direct directory checks were restored. Archive, checkout revalidation and per-entry confirmation still obtain fresh evidence. A changed ignore rule or a newly staged dependency blocked the synthetic confirmation.
+
+Remaining work includes measuring the owner's layout if named, prefetch queue delays for the alternative mode, batch serialization, and the cost of hashing large ignored files. Do not reuse evidence across confirmations.
+
+The Windows integration gate passed formatting, workspace all-target Clippy with warnings denied, UI and isolated desktop/CLI builds, workspace tests (224 passed, four ignored by default), the new review-speed walk and all 13 standard walks. The 35-project Clean walk took 138327 ms from opening review through completed confirmation. It preserved source and Git hashes. This includes execution and does not establish the preparation time for a Deep clean batch. PA-I58 stays open for comparison with the actual owner layout. No owner project was inspected or modified. No discovery rules changed.
+
+## PA-8.8 · Saved cleanup reviews on Windows
+
+The desktop prepares both scopes after an explicit selection settles. A saved review gets new IDs and a Check again action. Review reuse is per checkout and mode. On a miss, unchanged generated folders under watch can supply their member evidence and byte totals to either scope. Git and the remaining items are inspected live. Application still rechecks everything selected. A disk-only review first rebuilds its evidence and matches the selection to live choices.
+
+Measured on disposable Windows debug fixtures. These are single runs with variable load. No owner checkout was used.
+
+| Fixture | First | Repeat | Restart | Change |
+| --- | ---: | ---: | ---: | --- |
+| Deep clean menu, 18 selected | 1638 ms | 95 ms | — | Pre-change opening took 1460 ms |
+| Deep clean catalog, 35 Git projects | 46108 ms | 251 ms | — | One changed dependency took 1351 ms with 34 hits |
+| Deep clean catalog, npm with 40,000 additional files | 1953 ms | 7 ms | 55 ms | Source edit 1184 ms, nested edit 2161 ms |
+| Optional NTFS capture alone, 40,000 files | 200 ms | — | 44 ms for replay | Nested and external hard-link writes rejected |
+
+The final menu walk also forced Check again and retained all 18 selected entries. The 35-project benchmark ran alongside other verification work. The npm fixture offered 160173 apparent bytes, then 160175 after the nested edit. PA-8.7 used a different pnpm and Next layout, so its times are not directly comparable. The desktop did not get faster on the initial cold pass in this sample. Its first repeat missed because protected items were treated like a failed inspection. Keeping their reasons alongside valid choices fixed that regression. Repeat with just review-speed and just inventory-speed. Neither benchmark confirms deletion.
+
+The journal probe used the unprivileged control code with no request for elevation. The separate 40k cursor occupied about 688 KB of JSON. This mechanism is opportunistic. Busy volumes can exhaust the replay budget, and unsupported filesystems or missing subscriptions require a new inspection. Watcher silence is imperfect, especially for hard links written outside the root. External Git settings can change independently. Always revalidate before acting. After a source edit the folder hint avoids reconstructing the member map, but the journal capture still enumerates metadata and the checkout still needs Git checks. The cache accelerates review preparation only. Large cold reviews and confirmation are still expensive.
+
+The initial integration pass completed all 13 isolated desktop walks, workspace tests, formatting, Clippy with warnings denied, UI build and desktop/CLI builds. The Clean continuity walk prepared 35 choices in 38766 ms and completed in 151691 ms including confirmation. It preserved the Git and source hashes. A separate restart regression then exposed a missing live Explorer reference for Clean reviews containing a tracked dependency. Disk reuse now skips Clean reports that offer tracked navigation. The next open establishes that reference from Git and the session can reuse it. The seven inventory tests and directory replacement check passed after this correction.
+
+Final gate after the navigation fix. Windows cargo fmt --all --check, offline locked all-target workspace Clippy with warnings denied, UI build, isolated desktop and CLI build in target/pa81 and workspace tests in target/pa81t passed. Workspace total 238 passed, 7 ignored by default. The two inventory benchmarks and journal benchmark ran separately during development. All 13 standard walks passed again (desktop native, output sizes, actions, recommended, retry root, history, archive, individual, relink, Python, Cargo, dependencies and continuity). With concurrent verification the 35-project Clean review took 59312 ms to prepare and 206381 ms through completion. The source and Git hashes matched. The updated review-speed walk under concurrent load measured 3909 ms first and 103 ms repeat. After the other tests finished it measured 1450 ms first and 101 ms repeat. Both preserved all 18 choices and passed Check again. No owner project actions, release build or installer verification. Discovery rules stayed unchanged.
+
+## PA-8.9 · Startup, generated output and flexible confirmation
+
+Windows debug, disposable real-Git projects unless explicitly noted. All times below are individual observations. Concurrent verification affects wall times. Git durations accumulate across workers and nested stage times overlap.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Unchanged catch-up on one explicitly authorized Git root, read-only | 342 ms | 21 ms |
+| 40-repository startup fixture, 51 listed projects, first scan | 2183 ms | 1900 ms |
+| Same fixture, first background checks | 13557 ms | 11123 ms |
+| Unchanged restart / restart after one edit | 185 / 387 ms | 116 / 290 ms |
+| Deep clean catalog, 35 Git projects, first / repeat | 46108 / 251 ms | 8702 / 186 ms |
+| Same batch after one dependency edit | 1351 ms | 1072 ms with 34 hits |
+| npm with 40000 extra files, cold / repeat / restart | 1953 / 7 / 55 ms | 1911 / 6.1 / 54.1 ms |
+| npm after source / nested edit | 1184 / 2161 ms | 1151 / 1812 ms |
+| Desktop Clean, 35 projects, prepare / complete | 38766 / 151691 ms | 11116 / 75931 ms |
+
+The ordinary root used to spend 334 ms rescanning because a non-nested Git root lacked a traversal record. The corrected pass spent 12 ms comparing and did no discovery. The separate 51-project fixture reused 50 projects after one edit. First checks still launched 596 Git processes with 34195 ms cumulative Git time. Activity took 8484 ms and sizing 2588 ms. Seven unsupported folder sizes now count as skipped. Catch-up loads stamps in bulk. Source summaries and change stamps skip package interiors. The grid keeps earlier estimates and stable row and column geometry while updates arrive.
+
+Across three batch reviews, 36 inspections and 69 reused checkouts, 9957 ms wall time included 22605 ms accumulated project preview work, 10227 ms choice work, 385 ms journal capture and 54 ms unit work. Four independent projects can prepare or preflight concurrently. A live inspection shares current tracked evidence and the generated member inventory with sizing. Exact size measurement, optional NTFS capture and live tree validation still enumerate metadata. The 40k source-edit results varied between 1151 and 1236 ms, close to the 1184 ms baseline. Reproduce with `just startup-speed`, `just inventory-speed` and `just review-speed`.
+
+Clean reused a 31-day-old estimate and refused to apply changed evidence. Deep clean retains the bounded journal fallback. A missing generated leaf earns a zero-byte receipt after parent and checkout checks. A mixed receipt test failed when live refresh minted new selection IDs. The corrected receipt preserves reviewed IDs only after matching. A desktop walk moved the folder between review and confirmation and verified that the moved copy survived. Repeat with `just absent-check`.
+
+Recognized installed dependencies, Cargo target, Next.js output and Unity PackageCache now include private-looking untracked names. Keep markers, nested repositories, tracked files, protected locations and placeholders still block removal. Generic data directories remain outside this exception. A failing Deep clean fixture exposed separately offered database companion files. The corrected test kept all 16 protected files and recycled an unrelated scratch file. The desktop actions walk also preserved an ignored database and three companions. The inventory fingerprint changed. Discovery rules did not change.
+
+PA-I58 remains open. A new `just confirmation-speed` probe observed 136 Git launches per mode for four single-output checkouts after review, 34 per folder. With concurrent verification Clean took 11772 ms (1696 preflight and 4434 per-item preview in aggregate) and Deep clean took 7725 ms (1417 and 2628). Both deleted only disposable package trees. The preflight and per-item inspection each establish Git and policy state, followed by another revision check at mutation. Investigate redundant launches within each boundary first. No real checkout cleanup or installer test.
+
+Final verification. All 13 Windows walks passed on the isolated build in target/pa81, including native desktop, actions, recommended, output sizes, retry root, history, archive, individual, relink, Python, Cargo, dependency and continuity. Both continuity runs preserved source and Git hashes and cleared the selection with one confirmation. The earlier run took 16831 ms to prepare and 104718 ms total. The final timings in the table include concurrent verification for continuity. UI build, CLI and desktop builds, cargo fmt, all-target workspace Clippy with warnings denied, workspace tests in target/pa81t (248 passed and 7 ignored at that run), seven Node checks and docs validation passed. The additional ignored confirmation benchmark was added during that workspace run. Clippy and formatting passed again, then all 11 inventory tests including the three timing probes passed serially.
+
+Without competing test jobs, the 18-choice desktop review took 1265 ms first and 88 ms on repeat, with Check again verified. The table uses the serial startup and catalog measurements. Confirmation for four projects took 5925 ms for Clean and 5603 ms for Deep clean. Both still launched 136 Git processes. The 40k fixture offered 160173 logical bytes unchanged and 160175 after the nested edit. No estimate of real project savings was collected.

@@ -441,3 +441,222 @@ issues:
       - {timestamp: 2026-12-19T19:34:00Z, note: Reported by owner}
       - {timestamp: 2026-12-19T20:30:00Z, note: "Delete step refused links and checked node_modules and target file by file (32,768 files, 4 GB cap). Now whole units with links removed as links. Owner's project review offers about 2.1 GB. Test pnpm_packages_and_a_second_next_build_are_cleaned_without_touching_link_targets"}
 
+  - id: PA-I46
+    title: Windows rejects nested Deep clean paths
+    severity: high
+    observed: Mixed separators trigger shell error 0x80070057.
+    expected: Recycle reviewed nested files with native separators.
+    trace_link: docs/reviews/2026-12-gaps/safety.md
+    status: resolved
+    next_action: Retain native coverage for nested ignored files.
+    history:
+      - {timestamp: 2026-12-19T20:55:00Z, note: Windows fixture review}
+      - {timestamp: 2026-12-19T21:03:00Z, note: "Windows Shell parser regression and the real actions walk passed for a root file and two nested files."}
+  - id: PA-I47
+    title: Missing generated folders
+    severity: high
+    observed: Clean misses marked .NET, Gradle, CMake, Godot, Flutter, Unreal, custom Next output and parts of Unity and Vite.
+    expected: Offer verified regenerable units.
+    trace_link: docs/reviews/2026-12-gaps/space.md
+    status: open
+    next_action: Extend real-world .NET and Gradle layouts. Add Vite dist, Unity Artifacts, Flutter APK and Unreal cache fixtures. Keep local saves protected.
+    history:
+      - {timestamp: 2026-12-19T20:55:00Z, note: Windows fixture review}
+      - {timestamp: 2026-12-19T21:03:00Z, note: "Clean added 3 MiB custom Next output, 2 MiB CMake and 3 MiB Godot in separate projects. All 18 layouts were remeasured."}
+      - {timestamp: 2026-12-20T12:55:00Z, note: "Clean gained 4 MiB for .NET, 2 MiB for Gradle and 2 MiB for Flutter in separate marker-backed fixtures. Mixed sources and linked markers remain excluded."}
+  - id: PA-I48
+    title: Private data inside build units
+    severity: critical
+    observed: Deep clean deleted a synthetic .env.local inside node_modules.
+    expected: Keep the entire unit when it contains private data.
+    trace_link: docs/reviews/2026-12-gaps/safety.md
+    status: resolved
+    next_action: Monitor legitimate package fixtures that contain key or database names.
+    history:
+      - {timestamp: 2026-12-19T20:55:00Z, note: Windows fixture review}
+      - {timestamp: 2026-12-19T21:03:00Z, note: "Private settings and databases now block the entire unit in both modes. Real Git regression private_members_keep_whole_units_in_both_modes passed."}
+  - id: PA-I49
+    title: Changes during recursive removal
+    severity: high
+    observed: Preflight and removal list different sets without pinning all descendants.
+    expected: Avoid consuming additions or crossing a swapped link.
+    trace_link: docs/reviews/2026-12-gaps/safety.md
+    status: resolved
+    next_action: Track residual same-metadata and partial removal limits in PA-I54.
+    history:
+      - {timestamp: 2026-12-19T20:55:00Z, note: Windows fixture review}
+      - {timestamp: 2026-12-19T21:03:00Z, note: "Pinned descent and per-handle membership checks reject unreviewed additions. Test late_member_after_preflight_survives passed."}
+  - id: PA-I50
+    title: Tool descendants appear as projects
+    severity: medium
+    observed: Four README descendants inflated 309 projects to 313.
+    expected: Suppress folder projects under tools and skills while finding Git.
+    trace_link: docs/reviews/2026-12-gaps/discovery.md
+    status: resolved
+    next_action: Expect one rescan of every root on the first start under rules 5.
+    history:
+      - {timestamp: 2026-12-19T20:55:00Z, note: Windows fixture review}
+      - {timestamp: 2026-12-19T21:03:00Z, note: "The synthetic 309-project list now matches exactly, including Git checkouts inside tools."}
+  - id: PA-I51
+    title: Cleanup review obscures outcomes
+    severity: medium
+    observed: Deep clean groups recycled bytes with permanent deletion and hides blockers.
+    expected: Show both outcomes and expose reasons for empty plans.
+    trace_link: docs/reviews/2026-12-gaps/usability.md
+    status: resolved
+    next_action: Retain mixed receipt and native dialog assertions.
+    history:
+      - {timestamp: 2026-12-19T20:55:00Z, note: Windows fixture review}
+      - {timestamp: 2026-12-19T21:03:00Z, note: "The review copy now reports recycling before confirmation. The screenshot shows separate totals, and an empty review surfaces the first available reason."}
+  - id: PA-I52
+    title: Ignored nested path with spaces omitted
+    severity: medium
+    observed: An ignored file beneath nested dir was visible in exclusions only.
+    expected: Explain or handle the exclusion while retaining path checks.
+    trace_link: docs/reviews/2026-12-gaps/usability.md
+    status: resolved
+    next_action: Keep rejecting ambiguous Windows components.
+    history:
+      - {timestamp: 2026-12-19T20:55:00Z, note: Windows fixture review}
+      - {timestamp: 2026-12-19T21:03:00Z, note: "The ASCII component filter rejected internal spaces. The policy test and native walk now recycle the ignored item while retaining its neighbor."}
+  - id: PA-I53
+    title: Yarn offline cache excluded
+    severity: medium
+    observed: Yarn PnP cache is protected in both modes.
+    expected: Distinguish reproducible downloads from offline dependencies.
+    trace_link: docs/reviews/2026-12-gaps/space.md
+    status: open
+    next_action: Require positive ownership evidence before offering packages.
+    history:
+      - {timestamp: 2026-12-19T20:55:00Z, note: Windows fixture review}
+  - id: PA-I54
+    title: Limits of non-atomic Windows cleanup
+    severity: high
+    observed: Metadata cannot establish content identity after an equal-length rewrite with restored timestamps. Late failures can leave partial cleanup and the shell opens by path.
+    expected: Keep unreviewed work and give an accurate receipt for interrupted deletion.
+    trace_link: docs/reviews/2026-12-gaps/safety.md
+    status: open
+    next_action: Test concurrent replacement, partial receipts and a live placeholder in a disposable provider sandbox. Evaluate stronger file identity checks within the large-tree budget.
+    history:
+      - {timestamp: 2026-12-19T21:03:00Z, note: Residual risks from the Windows review. No live provider tested.}
+  - id: PA-I55
+    title: Bare repository inside a generated folder
+    severity: critical
+    observed: Whole-unit inspection looks for .git but a bare repository has HEAD, objects and refs directly in its root.
+    expected: Both modes preserve any unit containing a bare Git repository.
+    trace_link: catalog/tests/generated_units.rs
+    status: resolved
+    next_action: Keep real bare Git coverage in both review modes.
+    history:
+      - {timestamp: 2026-12-20T12:46:00Z, note: Identified during PA-8.6 review}
+      - {timestamp: 2026-12-20T12:55:00Z, note: Confirmed an unsafe offer before the change. The preview and catalog now check bare markers and the real Git test passes in both modes.}
+  - id: PA-I56
+    title: Compiler output size reused after a nested rewrite
+    severity: medium
+    observed: After an offline DLL rewrite, startup reused 2 bytes while Clean and forced measurement saw 1048577 bytes.
+    expected: A restart updates the size without requiring a manual reindex.
+    trace_link: catalog/tests/generated_units.rs
+    status: resolved
+    next_action: Check other regenerable units separately before adding any startup scans.
+    history:
+      - {timestamp: 2026-12-20T12:52:00Z, note: Reproduced on the new compiler fixture}
+      - {timestamp: 2026-12-20T12:55:00Z, note: The new layout checks supply byte totals. Unchanged restart reuses the project and a resized assembly triggers one refresh without rescanning the root.}
+  - id: PA-I57
+    title: Windows fixture teardown can obscure walk results
+    severity: medium
+    observed: Two app walks reported EPERM while disposing a locked WebView profile. A busy batch walk exited with an unsettled await.
+    expected: Report the primary failure, retry transient fixture locks and report WebView disconnects.
+    trace_link: verification/walk.mjs
+    status: investigating
+    next_action: Check repeatability of the batch walk under load.
+    history:
+      - {timestamp: 2026-12-20T13:05:00Z, note: Actions and output sizes passed after bounded teardown retries. Two earlier WebView profiles remained outside the workspace.}
+      - {timestamp: 2026-12-20T13:22:00Z, note: Batch retry timed out awaiting the receipt. Standalone repeat passed with 35 projects in 178157 ms from review through confirmation. Profile stage timings under load next.}
+      - {timestamp: 2026-12-20T14:22:00Z, note: Both PA-8.8 continuity runs passed with source and Git hashes intact. Total times were 151691 and 206381 ms.}
+  - id: PA-I58
+    title: Slow Deep clean preparation
+    severity: high
+    observed: Repeated project walks and Git processes per eligible folder before confirmation.
+    expected: Prepare a fresh review without duplicating the full inspection for each scope or folder.
+    trace_link: catalog/src/actions.rs
+    status: investigating
+    next_action: Break down fresh per-item confirmation and consolidate Git calls within each live check. Track cache misses from journal volume traffic.
+    history:
+      - {timestamp: 2026-12-20T13:29:00Z, note: Owner feedback and synthetic Windows baseline recorded in status.}
+      - {timestamp: 2026-12-20T13:48:00Z, note: "Synthetic single-project desktop readiness improved from 7168 to 2098 ms. Catalog with 40000 additional files improved from 19053 to 4072 ms. Owner layout remains unverified."}
+      - {timestamp: 2026-12-20T14:07:00Z, note: "PA-8.8 Windows synthetic repeat 96 ms for the native 18-item review, 7 ms for the separate 40k npm catalog fixture and 55 ms on unchanged NTFS restart. First reviews and fresh confirmation remain significant."}
+      - {timestamp: 2026-12-20T14:22:00Z, note: Final desktop first and repeat were 1450 and 101 ms after tests settled. Cold batch processing and confirmation remain expensive.}
+      - {timestamp: 2026-12-20T15:04:00Z, note: Cold preparation for 35 Git fixtures went from 46108 to 8803 ms. Desktop completion still took over a minute after preparation. Profile per-item Git and deletion work next.}
+      - {timestamp: 2026-12-20T15:14:00Z, note: Serial confirmation timing for four outputs was 5925 ms for Clean and 5603 ms for Deep clean. Both launched 136 Git processes. The final 35-project desktop run took 75931 ms including preparation.}
+  - id: PA-I59
+    title: A protected item prevented reuse of a completed cleanup review
+    severity: medium
+    observed: The initial repeat walk rebuilt all 18 eligible choices because the fixture also had a nested repository.
+    expected: Reuse eligible choices and their exclusions together and rebuild failed inspections.
+    trace_link: verification/walk.mjs
+    status: resolved
+    next_action: Retain the mixed fixture and explicit live recheck in the review-speed gate.
+    history:
+      - {timestamp: 2026-12-20T14:00:00Z, note: The first repeat took 1420 ms and reported zero reused checkouts.}
+      - {timestamp: 2026-12-20T14:01:00Z, note: The corrected repeat used the saved checkout and retained all 18 choices in 96 ms.}
+  - id: PA-I60
+    title: Restored Clean review lost the tracked folder reference
+    severity: medium
+    observed: After restart the report could show a tracked dependency but opening its parent failed with No tracked folder available.
+    expected: Reestablish the folder from a live inspection before offering navigation.
+    trace_link: catalog/tests/inventory.rs
+    status: resolved
+    next_action: Retain the restart and directory replacement tests when changing the inventory format.
+    history:
+      - {timestamp: 2026-12-20T14:11:00Z, note: restart_with_tracked_blocker_preserves_navigation reproduced the error with a tracked dependency and eligible Cargo output.}
+      - {timestamp: 2026-12-20T14:12:00Z, note: Clean rebuilds these reviews on disk restore. Session reuse preserves the live folder identity. Restart and replacement checks passed.}
+  - id: PA-I61
+    title: Package filenames vetoed whole generated folders
+    severity: high
+    observed: A bundled credential or database name blocked removal of installed dependencies.
+    expected: Use recognized generated folder evidence and retain structural and Git protections.
+    trace_link: catalog/src/trees.rs
+    status: resolved
+    next_action: Retain the PA-8.9 regression coverage when changing this path.
+    history:
+      - {timestamp: 2026-12-20T15:05:00Z, note: "Synthetic package members no longer block the unit. Other environments retain the name guard."}
+  - id: PA-I62
+    title: Deep clean offered database companion files separately
+    severity: critical
+    observed: An ignored database was protected while its WAL and shared memory could be recycled.
+    expected: Keep database families together outside recognized tool caches.
+    trace_link: catalog/tests/cleanup_flow.rs
+    status: resolved
+    next_action: Retain the PA-8.9 regression coverage when changing this path.
+    history:
+      - {timestamp: 2026-12-20T15:05:00Z, note: "Reproduced before the fix. Afterward 16 protected names survived and the unrelated scratch file was recycled."}
+  - id: PA-I63
+    title: Unchanged single repository roots were rescanned
+    severity: high
+    observed: A missing directory traversal record forced a discovery pass even with nested discovery disabled.
+    expected: Use the ordinary Git root identity and retain conservative fallbacks.
+    trace_link: catalog/tests/startup.rs
+    status: resolved
+    next_action: Retain the PA-8.9 regression coverage when changing this path.
+    history:
+      - {timestamp: 2026-12-20T15:05:00Z, note: "Read-only unchanged catch-up decreased from 342 to 21 ms on an explicitly authorized Windows checkout."}
+  - id: PA-I64
+    title: Startup changed grid geometry and blanked saved sizes
+    severity: medium
+    observed: Loading and refreshing changed the available width or size cells.
+    expected: Retain existing values and stable geometry during refresh.
+    trace_link: verification/walk.mjs
+    status: resolved
+    next_action: Retain the PA-8.9 regression coverage when changing this path.
+    history:
+      - {timestamp: 2026-12-20T15:05:00Z, note: "The output-sizes desktop walk verified startup geometry and reindexing."}
+  - id: PA-I65
+    title: Already missing generated folders interrupted cleanup
+    severity: high
+    observed: An independently removed output invalidated the batch. Rebuilding also returned unfamiliar selection IDs.
+    expected: A verified absent leaf completes with zero bytes. Match remaining live choices to reviewed IDs.
+    trace_link: catalog/tests/absent.rs
+    status: resolved
+    next_action: Retain the PA-8.9 regression coverage when changing this path.
+    history:
+      - {timestamp: 2026-12-20T15:05:00Z, note: "Reproduced the mixed receipt mismatch. Restore reviewed IDs after fresh matching and preserve the absence guard."}

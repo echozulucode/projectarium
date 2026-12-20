@@ -17,6 +17,6 @@ flate2="1"
 sha2="0.10"
 uuid={version="1",features=["v4"]}
 [target.'cfg(windows)'.dependencies]
-windows-sys={version="0.61",features=["Win32_Storage_FileSystem","Win32_Foundation","Win32_Security","Win32_System_IO","Win32_System_WindowsProgramming","Wdk_Storage_FileSystem","Wdk_Foundation"]}
+windows-sys={version="0.61",features=["Win32_Storage_FileSystem","Win32_Foundation","Win32_Security","Win32_System_IO","Win32_System_Ioctl","Win32_System_WindowsProgramming","Wdk_Storage_FileSystem","Wdk_Foundation"]}
 windows={version="0.61",features=["Win32_Foundation","Win32_System_Com","Win32_UI_Shell"]}
 windows-core="0.61"

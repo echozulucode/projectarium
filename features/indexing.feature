@@ -154,3 +154,16 @@ Feature: Index a large project root
     When I scan its location
     Then the folder project and the repository are listed
     But the other folders are not
+
+  @pa_8_6
+  Scenario: See the current compiler output size after restarting
+    Given I built a larger assembly while the catalog was closed
+    When I reopen the catalog
+    Then its output estimate matches the new Clean review
+
+  @pa_8_9
+  Scenario: Estimates refresh without moving projects
+    Given a project has a previous build size estimate
+    When I ask Projectarium to check the project again
+    Then the previous estimate remains visible until the new estimate arrives
+    And the project keeps its place in the unsorted list
