@@ -403,12 +403,11 @@ async function triageWalk(rows, command, evaluate, until, filter) {
   await press("close-report");
   await until("!document.querySelector('dialog[open]')");
   await press("batch-archive");
-  await until("!!document.querySelector('[data-testid=queue-end]')");
-  await press("queue-end");
   await until(
-    "document.querySelectorAll('[data-testid=queue-result]').length===2",
+    "document.querySelectorAll('[data-testid=batch-item]').length===2",
   );
-  await press("queue-done");
+  await press("archive-close");
+  await until("!document.querySelector('[data-testid=archive-batch]')");
   assert(!existsSync(join(env.PROJECTARIUM_HOME, "Archives")));
   await press("older-only");
   await until("!document.querySelector('[data-testid=selected-count]')");
@@ -922,100 +921,51 @@ async function desktop(rows, assessment, reopened = false) {
           await evaluate(input + ".click()");
           await until(input + ".checked");
         }
+        // PA-I72: one dialog, projects on the left, each one's choices on
+        // the right, archived one after another.
         await press("batch-archive");
-        const review = async (path) => {
-          await count("archive-apply", 1);
-          const [source, zip] = await evaluate(
-            "[...document.querySelectorAll('dialog.archive dl dd code')].map(x=>x.textContent)",
-          );
-          assert.equal(source, path);
-          assert.equal(dirname(dirname(zip)), storage);
-          return zip;
-        };
-        const first = await review(twins[0]);
-        await until(ZIP_ONLY);
-        await press("archive-apply");
-        await count("archive-receipt", 1);
-        const hash = fileHash(first);
-        await press("archive-close");
-        await review(twins[1]);
-        await press("archive-close");
-        const blocked = await review(twins[2]);
-        mkdirSync(dirname(blocked));
-        await until(ZIP_ONLY);
-        await press("archive-apply");
+        const item = (n) =>
+          "document.querySelectorAll('[data-testid=batch-item]')[" + n + "]";
         await until(
-          "document.querySelector('dialog.archive [role=alert]')?.innerText.includes('Archive already exists')",
+          "[...document.querySelectorAll('[data-testid=batch-item]')].length===3 && [...document.querySelectorAll('[data-testid=batch-item]')].every(x=>x.dataset.state==='ready')",
         );
-        renameSync(dirname(blocked), join(dir, "collision"));
-        await press("archive-close");
-        await count("queue-retry", 1);
-        const results = await evaluate(
-          "[...document.querySelectorAll('[data-testid=queue-result]')].map(x=>x.innerText)",
+        // First: an exact copy kept beside the project. Second: skipped.
+        await evaluate(item(0) + ".querySelector('button').click()");
+        await until(
+          "(()=>{const n=document.querySelector('[data-testid=archive-clean-none]');const r=document.querySelector('[data-testid=archive-remove]');if(!n||!r)return false;if(!n.checked)n.click();if(r.checked)r.click();return n.checked&&!r.checked})()",
         );
-        assert.match(results[0], /Archived/);
-        assert.match(results[1], /Skipped/);
-        assert.match(results[2], /Archive already exists/);
-        assert.match(results[2], /Failed/);
-        await until(el("queue-summary") + "?.open");
-        // Leave a fresh draft with Escape. No new ZIP or approval should survive.
-        await evaluate(el("queue-retry") + ".focus()");
-        for (const type of ["keyDown", "keyUp"])
-          await command("Input.dispatchKeyEvent", {
-            type,
-            key: "Enter",
-            code: "Enter",
-            windowsVirtualKeyCode: 13,
-            text: type === "keyDown" ? "\r" : "",
-          });
-        await until("!!document.querySelector('dialog.archive[open]')");
-        const abandoned = await review(twins[2]);
-        console.log("Enter opened a fresh review");
-        await evaluate(el("archive-close") + ".focus()");
-        for (const type of ["rawKeyDown", "keyUp"])
-          await command("Input.dispatchKeyEvent", {
-            type,
-            key: "Escape",
-            code: "Escape",
-            windowsVirtualKeyCode: 27,
-          });
-        await count("queue-retry", 1);
-        await until(el("queue-summary") + "?.open");
-        console.log("Escape returned to results");
-        assert(!existsSync(abandoned));
+        await evaluate(item(1) + ".querySelector('[data-testid=batch-include]').click()");
+        // Third: Clean, folder kept; it fails once because the folder is gone.
+        await evaluate(item(2) + ".querySelector('button').click()");
+        await until(
+          "(()=>{const c=document.querySelector('[data-testid=archive-clean-artifacts]');const r=document.querySelector('[data-testid=archive-remove]');if(!c||!r)return false;if(!c.checked)c.click();if(r.checked)r.click();return c.checked&&!r.checked})()",
+        );
+        const moved = join(dir, "moved-away");
+        renameSync(twins[2], moved);
+        await press("batch-archive-start");
+        await until(item(2) + ".dataset.state==='failed'");
+        assert.equal(await evaluate(item(0) + ".dataset.state"), "done");
+        assert.match(
+          await evaluate(item(1) + ".innerText"),
+          /Skipped/,
+        );
+        renameSync(moved, twins[2]);
+        await evaluate(item(2) + ".querySelector('button').click()");
+        await press("batch-retry");
+        await until(item(2) + ".dataset.state==='ready'");
         const start = Date.now();
-        await evaluate(el("queue-retry") + ".focus()");
-        for (const type of ["rawKeyDown", "keyUp"])
-          await command("Input.dispatchKeyEvent", {
-            type,
-            key: " ",
-            code: "Space",
-            windowsVirtualKeyCode: 32,
-          });
-        await until("!!document.querySelector('dialog.archive[open]')");
-        console.log("Space reopened the failed item");
-        const fresh = await review(twins[2]);
-        assert.notEqual(fresh, abandoned);
-        assert.notEqual(fresh, blocked);
-        assert(!existsSync(fresh));
-        await until(ZIP_ONLY);
-        await press("archive-apply");
-        await count("archive-receipt", 1);
-        await press("archive-close");
-        await count("queue-result", 3);
-        await count("queue-retry", 0);
+        await press("batch-archive-start");
+        await until(item(2) + ".dataset.state==='done'");
+        assert(existsSync(twins[2]));
+        const sources = bundles().map((r) => r.source).sort();
+        assert.deepEqual(sources, [twins[0], twins[2]].sort());
+        const first = bundles().find((r) => r.source === twins[0]).destination;
+        assert.equal(dirname(dirname(first)), storage);
+        const hash = fileHash(first);
+        console.log("Batch archive, failure and retry (ms)", Date.now() - start);
         assert.equal(fileHash(first), hash);
-        assert.deepEqual(
-          bundles()
-            .map((r) => r.source)
-            .sort(),
-          [twins[0], twins[2]].sort(),
-        );
-        console.log(
-          "Failed-only review, approval and return (ms)",
-          Date.now() - start,
-        );
-        await press("queue-done");
+        await press("archive-close");
+        await until("!document.querySelector('[data-testid=archive-batch]')");
         await evaluate(
           "document.querySelector('.card[data-checkout=" +
             JSON.stringify(ids[0]) +

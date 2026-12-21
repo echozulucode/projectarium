@@ -229,6 +229,22 @@ async fn archive_project(
     })
     .await
 }
+/// Delete an archived project's folder after it was in use (PA-I72).
+#[tauri::command]
+async fn archive_delete(
+    cat: State<'_, Catalog>,
+    app: AppHandle,
+    id: CheckoutId,
+    archive: String,
+) -> Res<catalog::ArchiveOutcome> {
+    let cat = cat.inner().clone();
+    blocking(move || {
+        cat.archive_delete(&id, &archive, &|msg| {
+            let _ = app.emit("archive-progress", msg);
+        })
+    })
+    .await
+}
 #[tauri::command]
 async fn restore_archive(
     cat: State<'_, Catalog>,
@@ -501,6 +517,10 @@ async fn confirm_cleanup(
             for mode in [PreviewMode::Artifacts, PreviewMode::Squeaky] {
                 let _ = after.remeasure_cleanup(ids.clone(), mode);
             }
+            // The deletions above were ours and are now measured: let the
+            // watcher's debounce settle, then drop the marks they caused.
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let _ = after.settle_own_changes(&ids);
             let _ = notify.emit("analysis-changed", ids);
         });
     }
@@ -749,6 +769,7 @@ fn main() {
             archive_apply,
             archive_project,
             archive_preview,
+            archive_delete,
             archives,
             cleanup_history,
             open_cleanup_folder,

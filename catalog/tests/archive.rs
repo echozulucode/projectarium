@@ -5,7 +5,7 @@ use model::PreviewMode;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, File},
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
@@ -636,4 +636,32 @@ fn archive_leaves_out_what_it_cannot_pack_and_explains() {
         .is_some_and(|k| k.contains("vendor/lib/.git")));
     assert!(f.root.join("tracked.txt").is_file() && outside.exists());
     assert!(outcome.receipt.destination.is_file());
+}
+
+/// PA-I72: a project folder open in another program is not an error. The
+/// ZIP is kept, the program is named when Windows can tell, and the folder
+/// is deleted once it is closed.
+#[test]
+fn archive_waits_for_a_folder_in_use_then_deletes_it() {
+    let f = Fixture::new();
+    let held = File::open(f.root.join("tracked.txt")).unwrap();
+    let outcome = f
+        .cat
+        .archive_project(&f.id, Some(PreviewMode::Squeaky), true, &|_| {})
+        .unwrap();
+    assert!(outcome.in_use && !outcome.removed, "{outcome:?}");
+    assert!(outcome
+        .kept
+        .as_deref()
+        .is_some_and(|k| k.contains("Delete folder")));
+    assert!(f.root.join("tracked.txt").is_file());
+    let names = catalog::holders::holders(&f.root);
+    assert!(!names.is_empty(), "the test process holds a file");
+    drop(held);
+    let again = f
+        .cat
+        .archive_delete(&f.id, &outcome.receipt.id, &|_| {})
+        .unwrap();
+    assert!(again.removed, "{again:?}");
+    assert!(!f.root.exists());
 }

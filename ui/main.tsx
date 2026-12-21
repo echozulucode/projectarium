@@ -59,7 +59,7 @@ import {
   HistorySearch,
   matchesPath,
 } from "./RecoveryHistory";
-import { ArchiveQueue, type QueueReview } from "./ArchiveQueue";
+import { type QueueReview } from "./ArchiveQueue";
 import { ArchiveShelf } from "./ArchiveShelf";
 
 type Root = {
@@ -1656,7 +1656,7 @@ function ArchiveChoices({
   setClean: (c: ArchiveClean) => void;
   remove: boolean;
   setRemove: (r: boolean) => void;
-  start: () => void;
+  start?: () => void;
 }) {
   const keep = preview.omitted.filter((o) => o.keep);
   const groups = new Map<string, string[]>();
@@ -1764,12 +1764,295 @@ function ArchiveChoices({
           ))}
         </details>
       )}
-      {clean && (
+      {clean && start && (
         <button data-testid="archive-apply" className="primary" onClick={start}>
           {remove ? "Archive and delete the folder" : "Create and verify ZIP"}
         </button>
       )}
     </>
+  );
+}
+
+// Several projects archived from one dialog (PA-I72): the projects on the
+// left, the selected project's choices on the right, then one button
+// archives them one after another.
+type BatchItem = {
+  id: string;
+  path: string;
+  include: boolean;
+  preview?: ArchivePreview;
+  clean: ArchiveClean;
+  remove: boolean;
+  state: "loading" | "ready" | "running" | "done" | "kept" | "failed";
+  message?: string;
+  receipt?: ArchiveReceipt;
+  inUse?: boolean;
+};
+type Outcome = {
+  receipt: ArchiveReceipt;
+  removed: boolean;
+  left: string | null;
+  kept: string | null;
+  in_use: boolean;
+};
+function ArchiveBatch({
+  items,
+  close,
+}: {
+  items: { id: string; path: string }[];
+  close: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [list, setList] = useState<BatchItem[]>(() =>
+    Array.from(new Map(items.map((i) => [i.id, i])).values()).map((i) => ({
+      ...i,
+      include: true,
+      clean: "squeaky",
+      remove: true,
+      state: "loading",
+    })),
+  );
+  const [chosen, choose] = useState(list[0]?.id);
+  const [running, setRunning] = useState(false);
+  const [stage, setStage] = useState("");
+  const update = (id: string, change: Partial<BatchItem>) =>
+    setList((old) => old.map((i) => (i.id === id ? { ...i, ...change } : i)));
+  async function load(id: string) {
+    update(id, { state: "loading", message: undefined });
+    try {
+      const preview = await invoke<ArchivePreview>("archive_preview", { id });
+      update(id, {
+        preview,
+        state: "ready",
+        remove: preview.removable && !preview.history,
+      });
+    } catch (e) {
+      update(id, { state: "failed", message: String(e), include: false });
+    }
+  }
+  useEffect(() => {
+    dialog.current?.showModal();
+    let live = true;
+    const stop = listen<string>("archive-progress", ({ payload }) => {
+      if (live) setStage(payload);
+    });
+    // One project at a time: the engine archives one at a time.
+    void (async () => {
+      for (const item of list) if (live) await load(item.id);
+    })();
+    return () => {
+      live = false;
+      void stop.then((f) => f()).catch(() => {});
+    };
+  }, []);
+  async function run() {
+    setRunning(true);
+    for (const item of list) {
+      const current = item;
+      if (!current.include || current.state !== "ready") continue;
+      choose(current.id);
+      update(current.id, { state: "running" });
+      try {
+        const outcome = await invoke<Outcome>("archive_project", {
+          id: current.id,
+          clean: current.clean,
+          remove: current.remove,
+        });
+        finish(current.id, outcome);
+      } catch (e) {
+        update(current.id, { state: "failed", message: String(e) });
+      }
+    }
+    setStage("");
+    setRunning(false);
+  }
+  function finish(id: string, outcome: Outcome) {
+    update(id, {
+      receipt: outcome.receipt,
+      inUse: outcome.in_use,
+      state: outcome.kept || outcome.left ? "kept" : "done",
+      message: outcome.removed
+        ? "Archived · folder deleted"
+        : outcome.left
+          ? "Archived · part of the folder is left at " + outcome.left
+          : (outcome.kept ?? "Archived · folder kept"),
+    });
+  }
+  async function deleteNow(item: BatchItem) {
+    if (!item.receipt) return;
+    setRunning(true);
+    try {
+      finish(
+        item.id,
+        await invoke<Outcome>("archive_delete", {
+          id: item.id,
+          archive: item.receipt.id,
+        }),
+      );
+    } catch (e) {
+      update(item.id, { message: String(e) });
+    }
+    setStage("");
+    setRunning(false);
+  }
+  const item = list.find((i) => i.id === chosen);
+  const ready = list.filter((i) => i.include && i.state === "ready");
+  const label: Record<BatchItem["state"], string> = {
+    loading: "Reading…",
+    ready: "Ready",
+    running: "Archiving…",
+    done: "Archived",
+    kept: "Archived",
+    failed: "Failed",
+  };
+  return (
+    <dialog
+      ref={dialog}
+      className="report archive archive-batch"
+      data-testid="archive-batch"
+      onCancel={(e) => {
+        if (running) e.preventDefault();
+      }}
+      onClose={close}
+    >
+      <div className="bar">
+        <h2>Archive {list.length} projects</h2>
+        <button
+          data-testid="archive-close"
+          disabled={running}
+          onClick={() => dialog.current?.close()}
+        >
+          <X />
+          Close
+        </button>
+      </div>
+      <div className="batch-panes">
+        <ul className="batch-list" aria-label="Projects">
+          {list.map((i) => (
+            <li
+              key={i.id}
+              data-testid="batch-item"
+              data-state={i.state}
+              aria-current={i.id === chosen}
+            >
+              <input
+                type="checkbox"
+                data-testid="batch-include"
+                aria-label={"Archive " + name(i.path)}
+                checked={i.include}
+                disabled={running || i.state !== "ready"}
+                onChange={(e) => update(i.id, { include: e.target.checked })}
+              />
+              <button onClick={() => choose(i.id)} title={i.path}>
+                <strong>
+                  <bdi>{name(i.path)}</bdi>
+                </strong>
+                <small data-testid="batch-status">
+                  {i.state === "ready" && !i.include ? "Skipped" : label[i.state]}
+                  {i.state === "ready" &&
+                    i.include &&
+                    i.preview &&
+                    " · " +
+                      (i.clean === "squeaky"
+                        ? "Deep clean"
+                        : i.clean
+                          ? "Clean"
+                          : "Exact copy") +
+                      (i.remove ? " · delete folder" : "")}
+                </small>
+              </button>
+            </li>
+          ))}
+        </ul>
+        <section className="batch-detail">
+          {!item ? null : item.state === "loading" ? (
+            <p role="status">Reading {name(item.path)}…</p>
+          ) : item.preview && item.state === "ready" ? (
+            <>
+              <ArchiveChoices
+                preview={item.preview}
+                clean={item.clean}
+                setClean={(clean) => update(item.id, { clean })}
+                remove={item.remove}
+                setRemove={(remove) => update(item.id, { remove })}
+              />
+              {list.length > 1 && (
+                <button
+                  data-testid="batch-same"
+                  onClick={() =>
+                    setList((old) =>
+                      old.map((i) =>
+                        i.state === "ready"
+                          ? {
+                              ...i,
+                              clean: item.clean,
+                              remove: item.remove && !!i.preview?.removable,
+                            }
+                          : i,
+                      ),
+                    )
+                  }
+                >
+                  Use these choices for every project
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <p>
+                <code>{item.path}</code>
+              </p>
+              {item.message && (
+                <p
+                  role={item.state === "failed" ? "alert" : "status"}
+                  data-testid="batch-message"
+                >
+                  {item.message}
+                </p>
+              )}
+              {item.receipt && (
+                <p data-testid="archive-receipt">
+                  ZIP <code>{item.receipt.destination}</code> ·{" "}
+                  {size(item.receipt.bytes)}
+                </p>
+              )}
+              {item.inUse && (
+                <button
+                  data-testid="archive-delete-now"
+                  disabled={running}
+                  onClick={() => deleteNow(item)}
+                >
+                  Delete folder
+                </button>
+              )}
+              {item.state === "failed" && (
+                <button
+                  data-testid="batch-retry"
+                  disabled={running}
+                  onClick={() => {
+                    update(item.id, { include: true });
+                    void load(item.id);
+                  }}
+                >
+                  Try again
+                </button>
+              )}
+            </>
+          )}
+        </section>
+      </div>
+      <div className="batch-actions">
+        {stage && running && <small role="status">{stage}</small>}
+        <button
+          className="primary"
+          data-testid="batch-archive-start"
+          disabled={running || !ready.length}
+          onClick={run}
+        >
+          Archive {ready.length} {ready.length === 1 ? "project" : "projects"}
+        </button>
+      </div>
+    </dialog>
   );
 }
 
@@ -1799,6 +2082,24 @@ function ArchiveDialog({
   const [confirm, setConfirm] = useState<ArchiveReceipt>();
   const [restored, setRestored] = useState<string>();
   const [removed, setRemoved] = useState("");
+  const [inUse, setInUse] = useState("");
+  async function deleteNow() {
+    if (!id || !inUse || stage) return;
+    setStage("Deleting the project folder…");
+    try {
+      const outcome = await invoke<{ removed: boolean; kept: string | null; in_use: boolean }>(
+        "archive_delete",
+        { id, archive: inUse },
+      );
+      setInUse(outcome.in_use ? inUse : "");
+      setRemoved(outcome.removed ? "Project folder deleted." : (outcome.kept ?? ""));
+      setStage("");
+    } catch (e) {
+      setRemoved(String(e));
+      setInUse("");
+      setStage("");
+    }
+  }
   const [stage, setStage] = useState(
     id ? "Inspecting project…" : "Reading archive history…",
   );
@@ -1902,7 +2203,9 @@ function ArchiveDialog({
         removed: boolean;
         left: string | null;
         kept: string | null;
+        in_use: boolean;
       }>("archive_project", { id, clean, remove });
+      setInUse(outcome.in_use ? outcome.receipt.id : "");
       setPlan(undefined);
       setPreview(undefined);
       setSpace({ before, after: await sampleSpace() });
@@ -2061,7 +2364,12 @@ function ArchiveDialog({
         <>
           {removed && (
             <p role="status" data-testid="archive-removed">
-              {removed}
+              {removed}{" "}
+              {inUse && (
+                <button data-testid="archive-delete-now" onClick={deleteNow}>
+                  Delete folder
+                </button>
+              )}
             </p>
           )}
           {restored && (
@@ -2692,6 +3000,12 @@ function App() {
   })();
   const current = rows.find((p) => p.candidate.id === selected) ?? rows[0];
   const id = current?.candidate.id;
+  // The project after `gone` in the list (or before it, at the end).
+  function selectNext(gone: string) {
+    const at = rows.findIndex((r) => r.candidate.id === gone);
+    const next = rows[at + 1] ?? rows[at - 1];
+    select(next && next.candidate.id !== gone ? next.candidate.id : "");
+  }
   const p = current;
   const cached = details.get(id);
   const detail =
@@ -3363,7 +3677,14 @@ function App() {
           });
       })
       .catch((e) => {
-        if (live) fail(e);
+        if (!live) return;
+        // Archived or removed meanwhile: move on to the next project
+        // instead of reporting it (PA-I72).
+        if (String(e).includes("Project unavailable")) {
+          selectNext(id);
+          return;
+        }
+        fail(e);
       });
     return () => {
       live = false;
@@ -4871,12 +5192,12 @@ function App() {
         <CleanupHistory close={() => setCleanupHistory(false)} />
       )}
       {queue && (
-        <ArchiveQueue
+        <ArchiveBatch
           items={queue}
-          Dialog={ArchiveDialog}
           close={() => {
             setQueue(undefined);
             setBatch({});
+            refresh();
           }}
         />
       )}

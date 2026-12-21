@@ -27,6 +27,7 @@ mod trees;
 pub use archive::*;
 pub use relink::RelinkPlan;
 mod evidence;
+pub mod holders;
 mod policy;
 mod quarantine;
 mod redundancy;

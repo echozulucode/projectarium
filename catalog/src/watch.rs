@@ -104,6 +104,20 @@ struct Changes {
     latest: Option<Instant>,
 }
 
+/// The folder an archive moves a project into just before deleting it
+/// (`.<name>.archived-<id>`): Projectarium's own work, not a new project, so
+/// it never starts a scan of its root (PA-I72).
+fn archive_aside(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str().to_str().is_some_and(|n| {
+            n.starts_with('.')
+                && n.rsplit_once(".archived-").is_some_and(|(_, id)| {
+                    id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        })
+    })
+}
+
 fn collect(coverage: &dirty::Coverage, changes: &Mutex<Changes>, event: notify::Result<Event>) {
     // Invalidate even sensitive paths and ordinary writes before discovery
     // filtering or debounce. A rename invalidates both old and new locations.
@@ -119,6 +133,9 @@ fn collect(coverage: &dirty::Coverage, changes: &Mutex<Changes>, event: notify::
             return;
         }
     };
+    if e.paths.iter().all(|p| archive_aside(p)) {
+        return;
+    }
     let hint = directory_hint(&e);
     if !hint {
         for path in &e.paths {
@@ -652,6 +669,22 @@ fn overflow_requests_reconciliation_even_without_paths() {
 mod tests {
     use super::*;
     use notify::event::{ModifyKind, RemoveKind};
+
+    #[test]
+    fn archive_aside_folders_are_not_new_projects() {
+        assert!(super::archive_aside(Path::new(
+            r"C:\Projects\.app.archived-0a1b2c3d\app\src"
+        )));
+        assert!(super::archive_aside(Path::new(
+            r"C:\Projects\.app.archived-0a1b2c3d"
+        )));
+        assert!(!super::archive_aside(Path::new(
+            r"C:\Projects\app.archived-0a1b2c3d"
+        )));
+        assert!(!super::archive_aside(Path::new(
+            r"C:\Projects\.app.archived-notanid"
+        )));
+    }
     #[test]
     fn rename_invalidates_both_trees() {
         let changes = Mutex::new(Changes::default());

@@ -1706,3 +1706,18 @@ aside .indexing-pending button {
 .state-mark[data-mark="pending"] { color: #7aa2ff; }
 .state-mark[data-mark="recent"] { color: #62c9ae; }
 .state-mark[data-mark="dormant"] { color: #8a8fa3; }
+
+/* Batch archive (PA-I72): projects left, the chosen project's choices right. */
+.archive-batch { width: min(980px, 94vw); }
+.batch-panes { display: grid; grid-template-columns: minmax(200px, 30%) 1fr; gap: 16px; min-height: 320px; }
+.batch-list { list-style: none; margin: 0; padding: 0; border-right: 1px solid var(--line, #333); overflow: auto; max-height: 60vh; }
+.batch-list li { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 6px; }
+.batch-list li[aria-current="true"] { background: var(--soft); }
+.batch-list li button { all: unset; cursor: pointer; display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.batch-list li strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.batch-list li small { color: var(--muted); font-size: 11px; }
+.batch-list li[data-state="failed"] small { color: #e78d93; }
+.batch-list li[data-state="done"] small { color: #62c9ae; }
+.batch-list li[data-state="kept"] small { color: #f0b24a; }
+.batch-detail { overflow: auto; max-height: 60vh; }
+.batch-actions { display: flex; justify-content: flex-end; align-items: center; gap: 12px; padding-top: 12px; }

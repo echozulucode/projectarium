@@ -597,3 +597,34 @@ fn explicit_pending_check_runs_now_and_drops_gone_projects() {
     assert!(rig.cat.pending().unwrap().is_empty());
     assert_eq!(rig.cat.search(Query::default()).unwrap().len(), 2);
 }
+
+/// PA-I72: after Projectarium's own cleanup is measured again, the "changed"
+/// marks its deletions caused are dropped, so the next pass does not check
+/// the project a second time. README, license and Git marks stay.
+#[test]
+fn own_cleanup_marks_are_settled_once_measured() {
+    let _serial = setup();
+    std::env::set_var("PROJECTARIUM_RECONCILE_MS", "600000");
+    let rig = Rig::new(3, false, false);
+    let (a, b, c) = (
+        rig.id(0).1.to_owned(),
+        rig.id(1).1.to_owned(),
+        rig.id(2).1.to_owned(),
+    );
+    rig.cat
+        .mark_pending(&[a.clone(), c.clone()], "changed")
+        .unwrap();
+    rig.cat
+        .mark_pending(std::slice::from_ref(&b), "metadata")
+        .unwrap();
+    rig.cat.settle_own_changes(&[a.clone(), b.clone()]).unwrap();
+    let left: Vec<String> = rig
+        .cat
+        .pending()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert!(!left.contains(&a), "{left:?}");
+    assert!(left.contains(&b) && left.contains(&c), "{left:?}");
+}

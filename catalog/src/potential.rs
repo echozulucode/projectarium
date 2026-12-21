@@ -57,6 +57,24 @@ impl Catalog {
             .collect())
     }
 
+    /// After Projectarium's own cleanup of these projects was measured
+    /// again, drop the "changed" marks its deletions caused, so the next
+    /// pass does not check them a second time (PA-I72). Marks for README,
+    /// license or Git changes stay.
+    pub fn settle_own_changes(&self, ids: &[String]) -> Res<()> {
+        let through = self.pass_time()?;
+        let own: Vec<String> = self
+            .pending()?
+            .into_iter()
+            .filter(|p| p.reason == "changed" && ids.contains(&p.id))
+            .map(|p| p.id)
+            .collect();
+        if !own.is_empty() {
+            index::pending_clear(&self.db, &own, through)?;
+        }
+        Ok(())
+    }
+
     /// Projects waiting for the next scheduled or explicit pass.
     pub fn pending(&self) -> Res<Vec<PendingProject>> {
         Ok(index::pending_list(&self.db)?

@@ -199,6 +199,9 @@ pub struct ArchiveOutcome {
     pub omitted: Vec<Omission>,
     /// Where private files were saved beside the ZIP.
     pub private: Option<PathBuf>,
+    /// The folder was in use; `archive_delete` can try again.
+    #[serde(default)]
+    pub in_use: bool,
 }
 #[derive(Serialize)]
 pub struct ArchiveHistory {
@@ -583,6 +586,7 @@ impl Catalog {
             kept: None,
             omitted: s.omitted.clone(),
             private: None,
+            in_use: false,
         };
         if !remove {
             return Ok(outcome);
@@ -611,6 +615,33 @@ impl Catalog {
             .parent()
             .ok_or("Missing archive")?
             .to_path_buf();
+        self.save_private(&s, &bundle, &mut outcome, progress)?;
+        progress("Deleting the project folder");
+        self.delete_smart(&s, &mut outcome)?;
+        Ok(outcome)
+    }
+
+    fn delete_smart(&self, s: &Smart, outcome: &mut ArchiveOutcome) -> Res<()> {
+        self.delete_archived(
+            &s.c,
+            &|p: &Path| {
+                Ok(
+                    source::archive_inventory(p, &s.generated, &s.tracked, &|| self.checkpoint())?
+                        .0
+                        == s.members,
+                )
+            },
+            outcome,
+        )
+    }
+
+    fn save_private(
+        &self,
+        s: &Smart,
+        bundle: &Path,
+        outcome: &mut ArchiveOutcome,
+        progress: &dyn Fn(&str),
+    ) -> Res<()> {
         if !s.secrets.is_empty() {
             progress("Saving private files beside the ZIP");
             let private = bundle.join("private");
@@ -630,18 +661,70 @@ impl Catalog {
             }
             outcome.private = Some(private);
         }
+        Ok(())
+    }
+
+    /// Delete a project folder whose archive is already saved, after it was
+    /// in use (PA-I72). The folder must still match what the ZIP holds.
+    pub fn archive_delete(
+        &self,
+        checkout: &str,
+        archive: &str,
+        progress: &dyn Fn(&str),
+    ) -> Res<ArchiveOutcome> {
+        let mut incomplete = vec![];
+        let receipt = self.receipt(archive, &mut incomplete)?;
+        let bundle = receipt
+            .destination
+            .parent()
+            .ok_or("Missing archive")?
+            .to_path_buf();
+        let manifest: Manifest = load(&bundle, "manifest.json")?;
+        let mut outcome = ArchiveOutcome {
+            receipt,
+            cleaned: None,
+            removed: false,
+            left: None,
+            kept: None,
+            omitted: vec![],
+            private: None,
+            in_use: false,
+        };
+        progress("Checking the folder against the ZIP");
+        let c = self.detail(checkout)?.project.candidate;
+        if c.path != outcome.receipt.source {
+            return Err("This archive was made from another folder.".into());
+        }
+        let changed = "The project changed since it was archived, so the folder was kept. Archive it again to include the changes.";
+        if manifest.git.is_some() {
+            if !manifest.excluded.is_empty()
+                || source::inventory(&c.path, true, &|| self.checkpoint(), false)? != manifest.files
+            {
+                return Err(changed.into());
+            }
+            progress("Deleting the project folder");
+            let files = manifest.files.clone();
+            self.delete_archived(
+                &c,
+                &|p: &Path| Ok(source::inventory(p, true, &|| self.checkpoint(), false)? == files),
+                &mut outcome,
+            )?;
+            return Ok(outcome);
+        }
+        let s = self.smart_snapshot(checkout)?;
+        let excluded: BTreeSet<&String> = manifest.excluded.iter().collect();
+        let packed: Vec<Member> = s
+            .members
+            .iter()
+            .filter(|m| !excluded.contains(&m.path))
+            .cloned()
+            .collect();
+        if packed != manifest.files || !s.removable() {
+            return Err(changed.into());
+        }
+        self.save_private(&s, &bundle, &mut outcome, progress)?;
         progress("Deleting the project folder");
-        self.delete_archived(
-            &s.c,
-            &|p: &Path| {
-                Ok(
-                    source::archive_inventory(p, &s.generated, &s.tracked, &|| self.checkpoint())?
-                        .0
-                        == s.members,
-                )
-            },
-            &mut outcome,
-        )?;
+        self.delete_smart(&s, &mut outcome)?;
         Ok(outcome)
     }
 
@@ -664,7 +747,7 @@ impl Catalog {
         let holding = aside.join(name);
         // A scan, indexer or antivirus may hold the folder for a moment.
         let mut moved = quarantine::move_checkout(&source, &holding, &c.id, &|| Ok(()));
-        for wait in [200, 500, 1000, 2000] {
+        for wait in [250, 500, 1000, 1500, 2000, 2500, 2500] {
             if moved.is_ok() || !source.exists() {
                 break;
             }
@@ -673,9 +756,18 @@ impl Catalog {
         }
         if let Err(e) = moved {
             let _ = fs::remove_dir(&aside);
-            outcome.kept = Some(format!(
-                "The ZIP is saved, but the project folder could not be moved for deletion ({e}). Close programs using it and delete it by hand."
-            ));
+            let users = crate::holders::holders(&source);
+            outcome.in_use = true;
+            outcome.kept = Some(if users.is_empty() {
+                format!(
+                    "The ZIP is saved. The project folder is open in another program, so it was not deleted ({e}). Close any editor, terminal or Explorer window in it, then press Delete folder."
+                )
+            } else {
+                format!(
+                    "The ZIP is saved. The project folder is open in {}, so it was not deleted. Close it there, then press Delete folder.",
+                    users.join(", ")
+                )
+            });
             return Ok(());
         }
         if !same(&holding).unwrap_or(false) {
@@ -719,6 +811,7 @@ impl Catalog {
             kept: None,
             omitted: vec![],
             private: None,
+            in_use: false,
         };
         if remove {
             progress("Deleting the project folder");
