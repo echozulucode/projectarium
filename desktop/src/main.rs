@@ -196,6 +196,39 @@ async fn archive_apply(
     })
     .await
 }
+/// What an archive would hold and leave out (PA-I72).
+#[tauri::command]
+async fn archive_preview(
+    cat: State<'_, Catalog>,
+    app: AppHandle,
+    id: CheckoutId,
+) -> Res<catalog::ArchivePreview> {
+    let cat = cat.inner().clone();
+    blocking(move || {
+        cat.archive_preview(&id, &|msg| {
+            let _ = app.emit("archive-progress", msg);
+        })
+    })
+    .await
+}
+/// Clean or Deep clean, pack and verify, then delete the project folder
+/// (PA-I72).
+#[tauri::command]
+async fn archive_project(
+    cat: State<'_, Catalog>,
+    app: AppHandle,
+    id: CheckoutId,
+    clean: Option<PreviewMode>,
+    remove: bool,
+) -> Res<catalog::ArchiveOutcome> {
+    let cat = cat.inner().clone();
+    blocking(move || {
+        cat.archive_project(&id, clean, remove, &|msg| {
+            let _ = app.emit("archive-progress", msg);
+        })
+    })
+    .await
+}
 #[tauri::command]
 async fn restore_archive(
     cat: State<'_, Catalog>,
@@ -446,12 +479,32 @@ async fn confirm_cleanup(
     risky: Vec<String>,
 ) -> Res<ActionReceipt> {
     let cat = cat.inner().clone();
-    blocking(move || {
+    let after = cat.clone();
+    let notify = app.clone();
+    let receipt = blocking(move || {
         cat.confirm_cleanup(operation_id, selected, risky, |ordinal, total, id| {
             let _ = app.emit("cleanup-progress", (ordinal, total, id));
         })
     })
-    .await
+    .await?;
+    // Measure the cleaned projects again right away, so their sizes and
+    // saved lists match what is left (PA-I72).
+    let mut ids: Vec<String> = receipt
+        .items
+        .iter()
+        .map(|i| i.entry.checkout_id.clone())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    if !ids.is_empty() {
+        std::thread::spawn(move || {
+            for mode in [PreviewMode::Artifacts, PreviewMode::Squeaky] {
+                let _ = after.remeasure_cleanup(ids.clone(), mode);
+            }
+            let _ = notify.emit("analysis-changed", ids);
+        });
+    }
+    Ok(receipt)
 }
 
 #[tauri::command]
@@ -527,16 +580,96 @@ fn reveal(path: std::path::PathBuf) -> Res<()> {
 fn watch(app: AppHandle, cat: State<'_, Catalog>) -> Res<()> {
     let handle = app.clone();
     let changed = app.clone();
-    let watcher = cat.watch_with(
+    let pending = app.clone();
+    // Changes only mark projects pending (display). Measurement waits for the
+    // scheduled pass, which reports the ids through `analysis-changed`.
+    let watcher = cat.watch_scheduled(
         Arc::new(move |e| {
             let _ = handle.emit("progress", e);
         }),
         Arc::new(move |ids| {
             let _ = changed.emit("analysis-changed", ids);
         }),
+        Arc::new(move |ids| {
+            let _ = pending.emit("analysis-pending", ids);
+        }),
     )?;
     app.manage(std::sync::Mutex::new(watcher));
     Ok(())
+}
+
+/// Projects waiting for the next scheduled or explicit pass.
+#[tauri::command]
+async fn pending_projects(cat: State<'_, Catalog>) -> Res<Vec<PendingProject>> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.pending()).await
+}
+
+/// Saved cleanup estimates. Starts no review.
+#[tauri::command]
+async fn cleanup_potential(cat: State<'_, Catalog>) -> Res<Vec<CleanupPotential>> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.cleanup_potential()).await
+}
+
+/// Explicit request: handle pending projects now instead of at the next
+/// scheduled pass. The UI measures the returned projects again.
+#[tauri::command]
+async fn check_pending(app: AppHandle, cat: State<'_, Catalog>) -> Res<Vec<String>> {
+    let cat = cat.inner().clone();
+    let ids = blocking(move || {
+        cat.run_pending(&move |e| {
+            let _ = app.emit("progress", e);
+        })
+    })
+    .await?;
+    Ok(ids)
+}
+
+#[tauri::command]
+async fn shelf(cat: State<'_, Catalog>) -> Res<catalog::ShelfListing> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.shelf()).await
+}
+#[tauri::command]
+async fn shelf_files(cat: State<'_, Catalog>, id: String) -> Res<catalog::ShelfContents> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.shelf_files(&id)).await
+}
+#[tauri::command]
+async fn shelf_search(cat: State<'_, Catalog>, query: String) -> Res<Vec<catalog::ShelfMatch>> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.shelf_search(&query)).await
+}
+#[tauri::command]
+async fn shelf_preview(
+    cat: State<'_, Catalog>,
+    id: String,
+    entry: String,
+) -> Res<catalog::ShelfPreview> {
+    let cat = cat.inner().clone();
+    blocking(move || cat.shelf_preview(&id, &entry)).await
+}
+/// Saves one file from a ZIP where the owner chooses in a save dialog.
+/// `None` when the dialog was closed.
+#[tauri::command]
+async fn shelf_extract(cat: State<'_, Catalog>, id: String, entry: String) -> Res<Option<u64>> {
+    let cat = cat.inner().clone();
+    blocking(move || {
+        let name = entry.rsplit('/').find(|s| !s.is_empty()).unwrap_or("file");
+        rfd::FileDialog::new()
+            .set_title("Save a copy of this file")
+            .set_file_name(name)
+            .save_file()
+            .map(|dest| cat.shelf_extract(&id, &entry, &dest))
+            .transpose()
+    })
+    .await
+}
+#[tauri::command]
+async fn open_shelf_folder(cat: State<'_, Catalog>, id: Option<String>) -> Res<()> {
+    let cat = cat.inner().clone();
+    blocking(move || reveal(cat.shelf_folder(id.as_deref())?)).await
 }
 
 #[tauri::command]
@@ -614,11 +747,19 @@ fn main() {
             recover_checkout,
             archive_plan,
             archive_apply,
+            archive_project,
+            archive_preview,
             archives,
             cleanup_history,
             open_cleanup_folder,
             open_archive_folder,
             archive_location,
+            shelf,
+            shelf_files,
+            shelf_search,
+            shelf_preview,
+            shelf_extract,
+            open_shelf_folder,
             restore_archive,
             cancel_archive,
             forget,
@@ -640,6 +781,9 @@ fn main() {
             apply_cleanup,
             open_folder,
             open_tracked_folder,
+            pending_projects,
+            cleanup_potential,
+            check_pending,
             watch
         ])
         .run(tauri::generate_context!())

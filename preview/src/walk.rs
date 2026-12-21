@@ -1,5 +1,9 @@
 use model::*;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 mod compiler;
 
 #[derive(PartialEq, Eq)]
@@ -28,7 +32,8 @@ pub fn environment_marker(dir: &Path) -> bool {
 
 /// A folder deleted as one unit. Recognized by markers, never by name alone.
 pub fn disposable(dir: &Path) -> bool {
-    environment_marker(dir)
+    tool_cache(dir)
+        || environment_marker(dir)
         || unity_package_cache(dir)
         || next_build(dir)
         || dependency_folder(dir)
@@ -58,45 +63,84 @@ pub(super) fn engine_build(dir: &Path) -> Option<&'static str> {
     engine_cache(dir).or_else(|| compiler::output(dir).map(|(reason, _)| reason))
 }
 
+/// A Git checkout that a build or package tool fetched into generated
+/// output (CMake `_deps`, Git dependencies): its `.git` is a folder and
+/// names a remote to fetch it from again. A checkout without a remote, or
+/// one whose `.git` is a file (a worktree or submodule), may hold the only
+/// copy of someone's work and stays protected (PA-I72).
+///
+/// A repository with no commits at all (no branch, tag or packed ref, as
+/// `cargo new` leaves inside a build tool's scratch project) has no history
+/// to lose either.
+pub fn refetchable(checkout: &Path) -> bool {
+    let git = checkout.join(".git");
+    let no_refs = || {
+        !git.join("packed-refs").exists()
+            && ["refs/heads", "refs/tags"]
+                .iter()
+                .all(|d| fs::read_dir(git.join(d)).is_ok_and(|mut e| e.next().is_none()))
+    };
+    has(checkout, ".git", true)
+        && (fs::read(git.join("config"))
+            .is_ok_and(|b| b.len() < 1 << 20 && String::from_utf8_lossy(&b).contains("[remote \""))
+            || no_refs())
+}
+
+/// The `.git` folder of a [`refetchable`] checkout.
+pub fn fetched_git(dir: &Path) -> bool {
+    dir.file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+        && dir.parent().is_some_and(refetchable)
+}
+
+/// The Cache Directory Tagging signature (<https://bford.info/cachedir/>).
+const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// A cache folder its tool marked as recreatable (PA-I72): a valid
+/// `CACHEDIR.TAG`, or one of the Python test and lint caches whose own
+/// `.gitignore`, written by the tool, ignores everything (`*`). A user's
+/// folder that only ignores itself does not qualify by that alone.
+pub fn tool_cache(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let read = |file: &str| -> Option<Vec<u8>> {
+        has(dir, file, false).then_some(())?;
+        let bytes = fs::read(dir.join(file)).ok()?;
+        (bytes.len() <= 4096).then_some(bytes)
+    };
+    if read("CACHEDIR.TAG").is_some_and(|tag| tag.starts_with(CACHEDIR_SIGNATURE)) {
+        return true;
+    }
+    matches!(
+        name,
+        ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".hypothesis"
+    ) && read(".gitignore").is_some_and(|ignore| {
+        String::from_utf8_lossy(&ignore)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .eq(["*"])
+    })
+}
+
 fn engine_cache(dir: &Path) -> Option<&'static str> {
     let parent = dir.parent()?;
     match dir.file_name()?.to_str()? {
-        ".godot"
-            if has(parent, "project.godot", false)
-                && has(dir, ".gdignore", false)
-                && has(dir, "imported", true)
-                && output_layout(
-                    dir,
-                    &["imported", "editor", "shader_cache", "exported"],
-                    &[
-                        ".gdignore",
-                        "uid_cache.bin",
-                        "global_script_class_cache.cfg",
-                        "scene_groups_cache.cfg",
-                        "extension_list.cfg",
-                    ],
-                ) =>
-        {
+        // Godot rebuilds all of `.godot` on the next open, whatever the
+        // editor version left in it (PA-I72).
+        ".godot" if has(parent, "project.godot", false) => {
             Some("Godot import cache. Godot regenerates it when opening the project.")
         }
-        "build"
-            if has(parent, "CMakeLists.txt", false)
-                && has(dir, "CMakeCache.txt", false)
-                && has(dir, "CMakeFiles", true)
-                && output_layout(
-                    dir,
-                    &["CMakeFiles"],
-                    &[
-                        "CMakeCache.txt",
-                        "Makefile",
-                        "build.ninja",
-                        "cmake_install.cmake",
-                        "compile_commands.json",
-                        ".ninja_deps",
-                        ".ninja_log",
-                        "CTestTestfile.cmake",
-                    ],
-                ) =>
+        // Any out-of-source CMake build tree, whatever its name or the
+        // generator's extra folders (Visual Studio projects, `_deps`,
+        // vcpkg output). An in-source build (CMakeLists.txt beside the
+        // cache) is the source folder and never qualifies (PA-I72).
+        _ if has(dir, "CMakeCache.txt", false)
+            && has(dir, "CMakeFiles", true)
+            && !has(dir, "CMakeLists.txt", false)
+            && !has(dir, ".git", true)
+            && !has(dir, ".git", false) =>
         {
             Some("CMake build tree. Configure and build the project again to regenerate it.")
         }
@@ -212,8 +256,10 @@ fn environment_bytes(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<u64> {
                 .metadata()
                 .map_err(|_| "Inaccessible environment entry")?;
             let name = entry.file_name();
-            if name.eq_ignore_ascii_case(".git")
-                || (name.eq_ignore_ascii_case("HEAD") && discovery::repository_marker(&next)?)
+            if (name.eq_ignore_ascii_case(".git") && !refetchable(&next))
+                || (name.eq_ignore_ascii_case("HEAD")
+                    && !fetched_git(&next)
+                    && discovery::repository_marker(&next)?)
             {
                 return Err("Nested repository inside the folder".into());
             }
@@ -286,9 +332,43 @@ fn check_file(path: &Path) -> Checked {
     })
 }
 
+/// Left in place, unlisted, when listing it would exceed the entry limit.
+pub const TOO_LARGE: &str = "Too many files to review. Left in place.";
+
+/// Walks the checkout. When the whole tree has more entries than one review
+/// can hold, the folder with the most entries is left in place unlisted and
+/// the walk runs again, rather than refusing the whole project (PA-I72).
 pub fn walk(
     dir: &Path,
     sizes: &mut dyn FnMut(&str) -> Option<u64>,
+) -> Res<BTreeMap<String, Entry>> {
+    let mut skipped = BTreeSet::new();
+    loop {
+        let mut heaviest = BTreeMap::new();
+        match walk_once(dir, sizes, &skipped, &mut heaviest) {
+            Err(e) if e == OVER_LIMIT && skipped.len() < 8 => {
+                // The deepest folder holding most of the entries, so an
+                // ordinary parent such as `tools` keeps its other members.
+                let most = heaviest.values().copied().max().ok_or(OVER_LIMIT)?;
+                let (folder, _) = heaviest
+                    .into_iter()
+                    .filter(|(_, n)| *n * 10 >= most * 9)
+                    .max_by_key(|(f, _)| f.matches('/').count())
+                    .ok_or(OVER_LIMIT)?;
+                skipped.insert(folder);
+            }
+            other => return other,
+        }
+    }
+}
+
+const OVER_LIMIT: &str = "Directory entries exceed inspection limit";
+
+fn walk_once(
+    dir: &Path,
+    sizes: &mut dyn FnMut(&str) -> Option<u64>,
+    skipped: &BTreeSet<String>,
+    heaviest: &mut BTreeMap<String, usize>,
 ) -> Res<BTreeMap<String, Entry>> {
     let canceled = &|| false;
     let shared = SharedPaths::configured();
@@ -340,8 +420,18 @@ pub fn walk(
             }
             total += 1;
             path_bytes += prefix.len() + name.len() + 1;
+            // Count entries against each folder up to three levels deep.
+            for (i, _) in prefix
+                .match_indices('/')
+                .take(2)
+                .chain([(prefix.len(), "")])
+            {
+                if i > 0 {
+                    *heaviest.entry(prefix[..i].to_owned()).or_default() += 1;
+                }
+            }
             if total > super::LIMIT || path_bytes > 16 * 1024 * 1024 {
-                return Err("Directory entries exceed inspection limit".into());
+                return Err(OVER_LIMIT.into());
             }
             entries.push(name);
         }
@@ -361,7 +451,8 @@ pub fn walk(
                 || unity_package_cache(&parent)
                 || next_build(&parent)
                 || engine_build(&parent).is_some()
-                || dependency_folder(&parent))
+                || dependency_folder(&parent)
+                || tool_cache(&parent))
         {
             let size = if dependency_folder(&parent) {
                 None
@@ -399,6 +490,10 @@ pub fn walk(
                 tree.insert(relative, Entry::Block("Protected location"));
                 continue;
             }
+            if skipped.contains(&relative) {
+                tree.insert(relative, Entry::Block(TOO_LARGE));
+                continue;
+            }
             if !folders.contains(relative.rsplit('/').next().unwrap_or(&relative)) {
                 tree.insert(relative.clone(), Entry::Block("Not checked"));
                 deferred.push((relative, path));
@@ -410,7 +505,12 @@ pub fn walk(
                 Ok(m)
                     if m.is_dir()
                         && (shared.contains(&path)
-                            || matches!(
+                            // Inside installed packages these names are
+                            // package contents, not the user's caches.
+                            || !prefix.split('/').any(|c| {
+                                c.eq_ignore_ascii_case("node_modules")
+                                    || c.eq_ignore_ascii_case("site-packages")
+                            }) && matches!(
                                 path.file_name()
                                     .unwrap_or_default()
                                     .to_string_lossy()

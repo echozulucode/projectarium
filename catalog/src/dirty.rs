@@ -12,6 +12,8 @@ const LIMIT: usize = 8192;
 struct State {
     generation: u64,
     gap: u64,
+    /// Gaps in this session (metrics only).
+    gaps: u64,
     paths: BTreeMap<PathBuf, u64>,
     roots: HashMap<u64, HashSet<PathBuf>>,
 }
@@ -24,6 +26,7 @@ fn key(path: &Path) -> PathBuf {
 
 impl State {
     fn gap(&mut self) {
+        self.gaps += 1;
         self.generation += 1;
         self.gap = self.generation;
         self.paths.clear();
@@ -44,6 +47,10 @@ pub(super) struct Session(Mutex<State>);
 impl Session {
     pub(super) fn generation(&self) -> u64 {
         self.0.lock().map_or(0, |s| s.generation)
+    }
+
+    pub(super) fn gaps(&self) -> u64 {
+        self.0.lock().map_or(0, |s| s.gaps)
     }
 
     pub(super) fn covered(&self, project: &Path) -> bool {

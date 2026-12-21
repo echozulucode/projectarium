@@ -73,16 +73,84 @@ fn document(root: &Path, path: &str) -> Option<String> {
     (body.len() <= CAP as usize).then_some(body)
 }
 
-fn index(root: &Path) -> Res<BTreeSet<String>> {
-    let out = discovery::plumbing(root, &["ls-files", "--stage", "-z"], None)?;
-    if !out.status.success() || !out.stderr.is_empty() {
-        return Err("Cannot establish tracked context".into());
+/// Tracked paths: files, links and submodule entries. `listing` is the index read by the live
+/// inspection this check belongs to; without one, Git is asked again.
+/// The state checks of an ordinary checkout, for a linked worktree or a
+/// submodule whose `.git` file points at its Git folder (PA-I72). Per
+/// checkout files live in `own`; refs, objects and config in `common`.
+fn linked_git_state(root: &Path, dirs: &preview::GitDirs, report: &ProjectPreview) -> Res<()> {
+    let file =
+        |p: std::path::PathBuf| fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !linked(&m));
+    let dir =
+        |p: std::path::PathBuf| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !linked(&m));
+    let optional_file = |p: std::path::PathBuf| absent(&p) || file(p);
+    let (own, common) = (&dirs.own, &dirs.common);
+    let ok = report.head.is_some()
+        && report.index_stamp.is_some()
+        && dir(common.join("refs"))
+        && dir(common.join("objects"))
+        && file(own.join("HEAD"))
+        && file(own.join("index"))
+        && file(common.join("config"))
+        && optional_file(common.join("info/exclude"))
+        && optional_file(common.join("packed-refs"))
+        && optional_file(root.join(".gitignore"))
+        && (own != common || absent(&own.join("commondir")))
+        && [
+            "index.lock",
+            "MERGE_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+            "info/sparse-checkout",
+            "config.worktree",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "sequencer",
+        ]
+        .iter()
+        .all(|name| {
+            let path = own.join(name);
+            absent(&path) || (*name == "index.lock" && crate::evidence::stale_lock(&path))
+        })
+        && [
+            "objects/info/alternates",
+            "objects/info/http-alternates",
+            "info/sparse-checkout",
+        ]
+        .iter()
+        .all(|name| absent(&common.join(name)));
+    if ok {
+        Ok(())
+    } else {
+        Err("Unsupported Git state or changed checkout".into())
     }
-    let raw = String::from_utf8(out.stdout).map_err(|_| "Unsupported index encoding")?;
+}
+
+fn index(root: &Path, listing: Option<&[u8]>) -> Res<BTreeSet<String>> {
+    let fresh;
+    let listing = match listing {
+        Some(l) => l,
+        None => {
+            let out = discovery::plumbing(root, &["ls-files", "--stage", "-z"], None)?;
+            if !out.status.success() || !out.stderr.is_empty() {
+                return Err("Cannot establish tracked context".into());
+            }
+            fresh = out.stdout;
+            &fresh
+        }
+    };
+    let raw = std::str::from_utf8(listing).map_err(|_| "Unsupported index encoding")?;
     let mut tracked = BTreeSet::new();
     for record in raw.split_terminator('\0') {
         let (header, path) = record.split_once('\t').ok_or("Invalid index record")?;
-        if !header.ends_with(" 0") || !header.starts_with("100") {
+        // Tracked symbolic links (120000) and submodule entries (160000) are
+        // tracked paths like any other and are never offered (PA-I72). A
+        // conflict (a nonzero stage) still refuses.
+        if !header.ends_with(" 0")
+            || !(header.starts_with("100")
+                || header.starts_with("120000 ")
+                || header.starts_with("160000 "))
+        {
             return Err("Non-regular or conflicted Git index entry".into());
         }
         tracked.insert(path.into());
@@ -246,14 +314,10 @@ fn scratch(root: &Path, item: &PreviewItem, items: &BTreeMap<&str, &PreviewItem>
             || private(part)
             || matches!(
                 part.to_ascii_lowercase().as_str(),
-                "registry"
-                    | "vendor"
-                    | "shared"
-                    | "store"
-                    | "cargo_home"
-                    | "target"
-                    | "node_modules"
-                    | "venv"
+                // Folders that may be shared stores. A `target`,
+                // `node_modules` or `venv` without its tool's marker is an
+                // ordinary ignored folder (PA-I72).
+                "registry" | "shared" | "store" | "cargo_home"
             )
         {
             return None;
@@ -283,10 +347,17 @@ fn scratch(root: &Path, item: &PreviewItem, items: &BTreeMap<&str, &PreviewItem>
     (item.bytes == Some(size)).then_some(())
 }
 
-// A symbolic initial branch can contain staged work. Every object must
-// be a regular blob accounted for by the current index.
-// An empty rev-parse alone can also mean damaged Git metadata.
+// A symbolic initial branch can contain staged work. Every object must be
+// a regular blob, and every staged blob must exist; a commit or tree means
+// history the review cannot see. An empty rev-parse alone can also mean
+// damaged Git metadata.
 pub(super) fn initial(root: &Path) -> bool {
+    unborn(root, false)
+}
+
+/// As `initial`, for cleanup: blobs left from staging twice are allowed.
+/// Archive keeps them out, since they would not travel with it (PA-I72).
+pub(super) fn unborn(root: &Path, stray_blobs: bool) -> bool {
     let verify = || -> Option<()> {
         for path in [
             "index.lock",
@@ -300,11 +371,19 @@ pub(super) fn initial(root: &Path) -> bool {
             "modules",
             "config.worktree",
         ] {
-            if !absent(&root.join(".git").join(path)) {
+            let full = root.join(".git").join(path);
+            // A crashed Git leaves an index.lock behind, and a fetch that
+            // found nothing leaves an empty FETCH_HEAD. Neither adds history.
+            let leftover = (path == "index.lock" && crate::evidence::stale_lock(&full))
+                || (path == "FETCH_HEAD"
+                    && fs::symlink_metadata(&full)
+                        .is_ok_and(|m| m.is_file() && !linked(&m) && m.len() == 0));
+            if !leftover && !absent(&full) {
                 return None;
             }
         }
         let mut blobs = BTreeSet::new();
+        let mut loose = false;
         if !absent(&root.join(".git/index")) {
             regular(root, ".git/index")?;
             let staged = discovery::plumbing(root, &["ls-files", "--stage", "-z"], None).ok()?;
@@ -349,21 +428,22 @@ pub(super) fn initial(root: &Path) -> bool {
                 } else if dir == "objects"
                     && name.len() == 2
                     && name.bytes().all(|c| c.is_ascii_hexdigit())
-                    && !blobs.is_empty()
                 {
+                    // Content staged and then staged again leaves older blobs
+                    // behind. Any object is checked below to be a blob.
                     for object in fs::read_dir(entry.path()).ok()? {
                         let suffix = object.ok()?.file_name().into_string().ok()?;
-                        if !blobs.contains(&format!("{name}{suffix}")) {
-                            return None;
-                        }
                         regular(root, &format!(".git/objects/{name}/{suffix}"))?;
+                        loose = true;
                     }
                 } else {
                     return None;
                 }
             }
         }
-        if !blobs.is_empty() {
+        // Without a commit there is no history to lose: every object must be
+        // a blob (no commit or tree), and every staged blob must exist.
+        if loose || !blobs.is_empty() {
             let out = discovery::plumbing(
                 root,
                 &[
@@ -378,7 +458,7 @@ pub(super) fn initial(root: &Path) -> bool {
                 return None;
             }
             for line in String::from_utf8(out.stdout).ok()?.lines() {
-                if !blobs.remove(line.strip_prefix("blob ")?) {
+                if !blobs.remove(line.strip_prefix("blob ")?) && !stray_blobs {
                     return None;
                 }
             }
@@ -446,17 +526,19 @@ pub(super) fn eligible(
     report: &ProjectPreview,
     mode: PreviewMode,
 ) -> Res<Vec<String>> {
-    evaluate(c, report, mode, true)
+    evaluate(c, report, mode, true, None)
 }
 
 /// For a new draft built directly from preview_chunks. Existing reviews
 /// (including archive exclusions and confirmation) always use eligible.
+/// `listing` is the index the same live inspection read, if any.
 pub(super) fn eligible_from_inspection(
     c: &Candidate,
     report: &ProjectPreview,
     mode: PreviewMode,
+    listing: Option<&[u8]>,
 ) -> Res<Vec<String>> {
-    evaluate(c, report, mode, false)
+    evaluate(c, report, mode, false, listing)
 }
 
 fn evaluate(
@@ -464,51 +546,80 @@ fn evaluate(
     report: &ProjectPreview,
     mode: PreviewMode,
     recheck: bool,
+    listing: Option<&[u8]>,
 ) -> Res<Vec<String>> {
     let root = &c.path;
-    if !matches!(c.kind, DiscoveryKind::Git | DiscoveryKind::Nested)
+    // Linked worktrees elsewhere keep their own working trees; one
+    // registered inside this checkout, or unreadable, still refuses.
+    if let Some(blocker) = crate::evidence::worktree_blocker(root) {
+        return Err(blocker);
+    }
+    if !preview::cleanable(c.kind)
         || c.id != report.id
         || report.path != *root
         || identity(root)? != c.id
-        || (report.head.is_none() && !initial(root))
-        || report.index_stamp.is_none()
-        || [".git", ".git/refs", ".git/objects"]
-            .iter()
-            .any(|p| !fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_dir() && !linked(&m)))
-        || [".git/info", ".git/objects/info"].iter().any(|p| {
-            !absent(&root.join(p))
-                && !fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_dir() && !linked(&m))
-        })
-        || (report.head.is_some() && regular(root, ".git/index").is_none())
-        || [".git/HEAD", ".git/config"]
-            .iter()
-            .any(|p| regular(root, p).is_none())
-        || [".git/info/exclude", ".git/packed-refs", ".gitignore"]
-            .iter()
-            .any(|p| !absent(&root.join(p)) && regular(root, p).is_none())
-        || [
-            "worktrees",
-            "commondir",
-            "modules",
-            "index.lock",
-            "MERGE_HEAD",
-            "rebase-merge",
-            "rebase-apply",
-            "info/sparse-checkout",
-            "objects/info/alternates",
-            "objects/info/http-alternates",
-            "shallow",
-            "config.worktree",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "sequencer",
-        ]
-        .iter()
-        .any(|name| !absent(&root.join(".git").join(name)))
     {
         return Err("Unsupported Git state or changed checkout".into());
     }
-    let tracked = index(root)?;
+    let git = preview::git_dirs(root)?;
+    match &git {
+        // A folder without Git: nothing tracked, no ignore rules (PA-I72).
+        None if c.kind == DiscoveryKind::Folder => {
+            if crate::evidence::inside_git(root) {
+                return Err("Folder lies inside another Git repository".into());
+            }
+        }
+        None => return Err("Unsupported Git state or changed checkout".into()),
+        Some(dirs) if dirs.pointer => linked_git_state(root, dirs, report)?,
+        Some(_) => {
+            if (report.head.is_none() && !unborn(root, true))
+            || report.index_stamp.is_none()
+            || [".git", ".git/refs", ".git/objects"]
+                .iter()
+                .any(|p| !fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_dir() && !linked(&m)))
+            || [".git/info", ".git/objects/info"].iter().any(|p| {
+                !absent(&root.join(p))
+                    && !fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_dir() && !linked(&m))
+            })
+            || (report.head.is_some() && regular(root, ".git/index").is_none())
+            || [".git/HEAD", ".git/config"]
+                .iter()
+                .any(|p| regular(root, p).is_none())
+            || [".git/info/exclude", ".git/packed-refs", ".gitignore"]
+                .iter()
+                .any(|p| !absent(&root.join(p)) && regular(root, p).is_none())
+            // A shallow clone and absorbed submodule folders (`.git/modules`)
+            // concern only history and other working trees. Submodule working
+            // trees are nested repositories and stay protected (PA-I72).
+            || [
+                "commondir",
+                "index.lock",
+                "MERGE_HEAD",
+                "rebase-merge",
+                "rebase-apply",
+                "info/sparse-checkout",
+                "objects/info/alternates",
+                "objects/info/http-alternates",
+                "config.worktree",
+                "CHERRY_PICK_HEAD",
+                "REVERT_HEAD",
+                "sequencer",
+            ]
+            .iter()
+            .any(|name| {
+                let path = root.join(".git").join(name);
+                let stale = *name == "index.lock" && crate::evidence::stale_lock(&path);
+                !(absent(&path) || stale)
+            }) {
+                return Err("Unsupported Git state or changed checkout".into());
+            }
+        }
+    }
+    let tracked = if git.is_some() {
+        index(root, listing)?
+    } else {
+        BTreeSet::new()
+    };
     if recheck && mode == PreviewMode::Squeaky {
         let fresh = preview::inspect(c, mode)?;
         if serde_json::to_vec(&fresh).map_err(|e| e.to_string())?

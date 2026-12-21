@@ -13,7 +13,7 @@ mod actions;
 mod analysis;
 mod dirty;
 mod journal;
-pub use analysis::{AnalysisMetrics, KindMetrics};
+pub use analysis::{AnalysisMetrics, KindMetrics, TriggerMetrics};
 mod recycle;
 pub use actions::CHANGED;
 mod history;
@@ -31,7 +31,11 @@ mod policy;
 mod quarantine;
 mod redundancy;
 mod removal;
+mod shelf;
 pub use removal::{RemovalPlan, RemovalReceipt};
+pub use shelf::{
+    list_zip, ShelfArchive, ShelfContents, ShelfFile, ShelfListing, ShelfMatch, ShelfPreview,
+};
 
 mod watch;
 pub use watch::Watcher;
@@ -119,7 +123,7 @@ impl Catalog {
         Self::connect(home, db, true)
     }
     fn connect(home: PathBuf, db: PathBuf, initialize: bool) -> Res<Self> {
-        Ok(Self {
+        let cat = Self {
             origin_key: observations::origin_key(&home, initialize)?,
             home_id: identity(&home)?,
             home,
@@ -131,7 +135,15 @@ impl Catalog {
             removal: Arc::default(),
             relink: Arc::default(),
             analysis: Arc::default(),
-        })
+        };
+        // Marks left by an earlier session keep saved analysis from being
+        // reused until the project is measured again.
+        if initialize {
+            if let Ok(list) = index::pending_list(&cat.db) {
+                cat.changed(list.into_iter().map(|p| p.0));
+            }
+        }
+        Ok(cat)
     }
     fn writer(&self) -> Res<File> {
         let file = File::options()
@@ -387,6 +399,10 @@ impl Catalog {
                 self.discover(&root, &mut publisher, progress)?
             };
             let done = publisher.finish(found, &self.cancel)?;
+            self.trigger(|t| {
+                t.root_scans += 1;
+                t.walked_dirs += done.counters.dirs;
+            });
             if done.outcome == ScanOutcome::Complete {
                 index::set_rules(&self.db, &root.id, RULES)?;
             }
@@ -402,6 +418,7 @@ impl Catalog {
     /// root. Previous membership is never pruned here; the next full pass
     /// of the root reconciles removals.
     pub fn refresh_project(&self, id: &str, progress: &Progress<'_>) -> Res<ScanEvent> {
+        self.trigger(|t| t.refreshes += 1);
         let _guard = self.writer()?;
         let summary = self.detail(id)?.project;
         let roots = self.visible_roots()?;
@@ -440,6 +457,7 @@ impl Catalog {
         let mut publisher = index::Publisher::begin(&self.db, root, false, started)?;
         publisher.add(&found.projects, &self.cancel)?;
         let mut event = found.event;
+        self.trigger(|t| t.walked_dirs += event.counters.dirs);
         event.root = root.id.clone();
         event.started = started;
         event.counters.readmes += publisher.counters().readmes;
@@ -520,6 +538,7 @@ impl Catalog {
 }
 
 mod observations;
+mod potential;
 
 /// Version of the discovery and document rules. Raise it when a change
 /// means existing roots must be scanned again: 2 skips generated package
@@ -626,7 +645,87 @@ impl Catalog {
     /// app was closed. Roots last scanned under older discovery or license
     /// rules are scanned again once, which also drops entries those rules
     /// no longer list (such as packages inside Unity's PackageCache).
+    /// Projects still pending from the previous session are included in
+    /// `changed` once and their marks cleared.
     pub fn catch_up(&self, progress: &Progress<'_>) -> Res<CatchUp> {
+        let clock = std::time::Instant::now();
+        let through = self.pass_time()?;
+        let pending = self.pending()?;
+        let (mut report, _) = self.compare(progress, &[], &Default::default())?;
+        let stage = std::time::Instant::now();
+        let mut refresh = report.changed.clone();
+        refresh.extend(
+            pending
+                .iter()
+                .filter(|p| p.reason == "metadata")
+                .map(|p| p.id.clone()),
+        );
+        refresh.sort();
+        refresh.dedup();
+        for id in &refresh {
+            // README, license and Git details; ignore a project that
+            // vanished meanwhile, the next pass of its root reconciles it.
+            let _ = self.refresh_project(id, &|_| {});
+        }
+        for p in &pending {
+            if !report.changed.contains(&p.id) {
+                report.changed.push(p.id.clone());
+            }
+        }
+        self.changed(report.changed.iter().cloned());
+        let ids: Vec<String> = pending.into_iter().map(|p| p.id).collect();
+        index::pending_clear(&self.db, &ids, through)?;
+        report.refresh_ms = stage.elapsed().as_millis() as u64;
+        report.ms = clock.elapsed().as_millis() as u64;
+        Ok(report)
+    }
+
+    /// The time a pass starts, for clearing the marks it handles. A mark
+    /// made later, even within the same millisecond, stays pending.
+    pub(crate) fn pass_time(&self) -> Res<i64> {
+        let through = index::pending_add(&self.db, &[], "")?;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        Ok(through)
+    }
+
+    /// The cheap check of the scheduled pass while the watcher runs: compare
+    /// walked folders and project stamps with the saved ones, from
+    /// listings only. A root is scanned again only when one of its folders
+    /// moved, a project is gone, or it is listed in `extra` (changes outside
+    /// projects the watcher deferred). Projects already pending or reported
+    /// are not compared. A change found here was not reported by the
+    /// watcher: review evidence is forgotten (a gap) and the project is
+    /// marked pending for a metadata recheck. Returns the projects marked.
+    pub(crate) fn reconcile(
+        &self,
+        progress: &Progress<'_>,
+        extra: &[RootId],
+    ) -> Res<Vec<CheckoutId>> {
+        let mut skip: std::collections::HashSet<String> =
+            self.pending()?.into_iter().map(|p| p.id).collect();
+        skip.extend(self.reported());
+        let (report, moved) = self.compare(progress, extra, &skip)?;
+        self.trigger(|t| t.scans_reconcile += report.rescanned.len() as u64);
+        if !report.changed.is_empty() || !moved.is_empty() {
+            self.trigger(|t| t.unreported += (report.changed.len() + moved.len()) as u64);
+            self.dirty.gap();
+        }
+        if !report.changed.is_empty() {
+            self.mark_pending(&report.changed, "metadata")?;
+        }
+        Ok(report.changed)
+    }
+
+    /// Find roots and projects that changed since their saved state: rescan
+    /// those roots, compare every other listed project's stamp (except
+    /// `skip`). Returns the report (without refresh) and the roots whose
+    /// walked folders moved although `extra` did not name them.
+    fn compare(
+        &self,
+        progress: &Progress<'_>,
+        extra: &[RootId],
+        skip: &std::collections::HashSet<String>,
+    ) -> Res<(CatchUp, Vec<RootId>)> {
         let clock = std::time::Instant::now();
         locations::refresh();
         let roots = self.visible_roots()?;
@@ -637,6 +736,7 @@ impl Catalog {
             load_ms: clock.elapsed().as_millis() as u64,
             ..CatchUp::default()
         };
+        let mut unexpected = vec![];
         let stage = std::time::Instant::now();
         for root in &roots {
             let last = states.iter().find(|s| s.root.id == root.id);
@@ -659,10 +759,14 @@ impl Catalog {
             if outdated {
                 report.outdated.push(root.id.clone());
             }
+            if moved && complete && !outdated && !extra.contains(&root.id) {
+                unexpected.push(root.id.clone());
+            }
             if outdated
                 || !complete
                 || gone
                 || moved
+                || extra.contains(&root.id)
                 || checked_directory(&root.path).as_ref() != Ok(&root.id)
             {
                 report.rescanned.push(root.id.clone());
@@ -679,11 +783,13 @@ impl Catalog {
         report.scan_ms = stage.elapsed().as_millis() as u64;
         let stage = std::time::Instant::now();
         // One bulk read before starting workers. Projects with no saved
-        // analysis belong to the initial measurement pass, not the comparison.
+        // analysis belong to the initial measurement pass, not the
+        // comparison. Projects of a rescanned root are compared too: a scan
+        // rereads catalog details but measures nothing.
         let saved = index::cache_stamps(&self.db)?;
         let mut todo = Vec::new();
         for row in rows {
-            if row.stale || row.roots.iter().any(|id| report.rescanned.contains(id)) {
+            if row.stale || skip.contains(&row.candidate.id) {
                 continue;
             }
             if let Some(stamps) = saved.get(&row.candidate.id) {
@@ -712,17 +818,10 @@ impl Catalog {
             }
         });
         report.changed = changed.into_inner().unwrap_or_default();
+        report.changed.sort();
         report.unchanged = (todo.len() - report.changed.len()) as u64;
         report.compare_ms = stage.elapsed().as_millis() as u64;
-        let stage = std::time::Instant::now();
-        for id in &report.changed {
-            // README, license and Git details; ignore a project that
-            // vanished meanwhile, the next pass of its root reconciles it.
-            let _ = self.refresh_project(id, &|_| {});
-        }
-        self.changed(report.changed.iter().cloned());
-        report.refresh_ms = stage.elapsed().as_millis() as u64;
         report.ms = clock.elapsed().as_millis() as u64;
-        Ok(report)
+        Ok((report, unexpected))
     }
 }

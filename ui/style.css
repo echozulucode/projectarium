@@ -864,20 +864,12 @@ dialog.report {
   color: var(--muted);
 }
 .signal {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  height: calc(2lh + 4px);
+  height: calc(1lh + 4px);
   overflow: hidden;
+  white-space: nowrap;
   font-size: 11px;
   padding: 4px 5px 0;
   color: var(--muted);
-  text-transform: capitalize;
-  overflow-wrap: anywhere;
-}
-.signal[data-rating="dormant"],
-.signal[data-rating="low"] {
-  color: var(--accent);
 }
 .activity span {
   font-size: 12px;
@@ -908,10 +900,72 @@ article {
   min-width: 0;
   border-bottom: 1px solid var(--line);
 }
+/* Fixed two-row layout: progress text and the Pause or Resume control
+   change without moving anything. The control slot keeps the width of the
+   widest control, and the notices area keeps its height while expanded. */
 .observations .review {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "toggle rank" "coverage action";
+  align-items: center;
   padding: 8px 12px;
   gap: 5px 8px;
   border: none;
+}
+.observations .review .toggle-list {
+  grid-area: toggle;
+  justify-self: start;
+}
+.observations .review select {
+  grid-area: rank;
+}
+.observations .review .coverage {
+  grid-area: coverage;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.observations .check-action {
+  grid-area: action;
+  display: flex;
+  justify-content: flex-end;
+  width: 118px;
+  height: 24px;
+}
+.observations .check-action button {
+  white-space: nowrap;
+}
+.ranked.reserved {
+  height: min(23vh, 185px);
+}
+.ranked .ranked-empty {
+  display: block;
+  padding: 8px 2px;
+  color: var(--muted);
+  font-size: 12px;
+}
+/* One fixed slot for background status in the results bar. */
+.selection .background-status {
+  flex: none;
+  width: 118px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+}
+.selection .background-status small {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.selection .background-status button {
+  white-space: nowrap;
+  padding: 2px 6px;
+  font-size: 11px;
 }
 .observations .review .toggle-list {
   padding-left: 0;
@@ -1521,6 +1575,40 @@ dialog.report.cleanup:has([data-testid="cleanup-success"][open]) {
 .indexing-head small:empty::before {
   content: "\00a0";
 }
+/* Two lines are reserved for the stage at any width and text size. */
+.indexing-head b {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: normal;
+  line-height: 18px;
+  height: 36px;
+}
+.indexing-pending {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  min-height: 24px;
+}
+.indexing-pending small {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+aside .indexing-pending button {
+  flex: none;
+  width: auto;
+  padding: 2px 6px;
+  font-size: 11px;
+  color: var(--accent);
+}
 .indexing-head .library-progress {
   margin: 0;
   padding: 0;
@@ -1584,3 +1672,37 @@ dialog.report.cleanup:has([data-testid="cleanup-success"][open]) {
   margin: -4px 0 6px;
   color: var(--muted);
 }
+
+/* Archive: what happens before and after packing (PA-I72). */
+.archive-steps {
+  border: 1px solid var(--line, #8884);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin: 0 0 12px;
+}
+.archive-steps label {
+  display: block;
+  margin: 4px 0;
+}
+.archive-steps small {
+  opacity: 0.75;
+}
+
+/* What Deep clean removes beyond Clean (PA-I72). */
+.scope-extra { color: var(--accent, #b4541a); font-weight: 600; }
+.deep-only { color: var(--accent, #b4541a); font-style: normal; font-weight: 600; }
+
+/* Card state (PA-I72): a thin band on the tile for the most important
+   state, and small marks with hover labels instead of sentences. */
+.card[data-state] .tile { box-shadow: inset 4px 0 0 var(--band); }
+.card[data-state="changes"] { --band: #f0b24a; }
+.card[data-state="pending"] { --band: #7aa2ff; }
+.card[data-state="recent"] { --band: #62c9ae; }
+.card[data-state="dormant"] { --band: #8a8fa3; }
+.card .signal { display: flex; align-items: center; gap: 4px; }
+.state-mark { display: inline-flex; }
+.state-mark svg { width: 12px; height: 12px; }
+.state-mark[data-mark="changes"] { color: #f0b24a; }
+.state-mark[data-mark="pending"] { color: #7aa2ff; }
+.state-mark[data-mark="recent"] { color: #62c9ae; }
+.state-mark[data-mark="dormant"] { color: #8a8fa3; }

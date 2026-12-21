@@ -1,4 +1,8 @@
 Feature: Recommended cleanup
+  As a developer reclaiming space
+  I want verified build output selected for me
+  So that Clean is one review and one confirmation
+
   Scenario: Accept verified output
     Given a developer has only verified build output
     When the developer opens ordinary cleanup
@@ -10,22 +14,23 @@ Feature: Recommended cleanup
     When the developer confirms cleanup
     Then only the remaining selection is deleted
 
-  Scenario: An exception needs attention
+  Scenario: An uncertain folder does not hold up the rest
     Given the project has verified output alongside an uncertain folder
     When the developer reviews cleanup
     Then the verified output is selected
-    And the uncertain folder stays protected
-    And a separate confirmation is required
+    And the uncertain folder is listed as not cleaned with its reason
+    And one confirmation deletes the verified output
 
   Scenario: Refuse stale approval
     Given a developer has reviewed verified output
     When a build changes the output before confirmation
     Then the earlier selection cannot be deleted
 
-  Scenario: Preserve ignored work
-    Given a project contains ignored scratch files
-    When the developer opens Squeaky Clean
-    Then scratch files require manual selection
+  Scenario: Clean leaves ignored scratch files to Deep clean
+    Given a project contains ignored scratch files beside its build output
+    When the developer reviews Clean
+    Then the scratch files are not offered
+    And Deep clean shows them in its larger total
 
   Scenario Outline: Verify a supported layout
     Given a project has <output>
@@ -34,9 +39,9 @@ Feature: Recommended cleanup
 
     Examples:
       | output                                           |
-      | npm dependencies matching both version 2 maps    |
-      | a Windows wheel with a compatible stable ABI      |
-      | a Cargo workspace targeting Windows x64 MSVC      |
+      | installed npm dependencies                 |
+      | a Python environment with compiled wheels  |
+      | a Cargo workspace build                    |
 
   Scenario: Reject a changed project lock
     Given a developer reviews dependencies using the project lock

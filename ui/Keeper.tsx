@@ -1,5 +1,5 @@
 import React, { useRef, useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./ipc";
 import { Star } from "lucide-react";
 import type { Project } from "./main";
 

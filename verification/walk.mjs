@@ -18,6 +18,15 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:net";
+import {
+  contextMenuWalk,
+  logger,
+  paneStabilityWalk,
+  scheduleWalk,
+  setupFixtures,
+  spaceFilterWalk,
+} from "./desktop-checks.mjs";
+import { shelfWalk } from "./shelf-walk.mjs";
 
 const dir = mkdtempSync(
   join(
@@ -153,13 +162,25 @@ const relink = process.argv.includes("--relink");
 const cargoCleanup = process.argv.includes("--cargo-cleanup");
 const pythonCleanup = process.argv.includes("--python-cleanup");
 const historyCheck = process.argv.includes("--history");
+const shelfCheck = process.argv.includes("--shelf");
 const twins = [join(a, "Twin"), join(a, "Skip"), join(b, "Twin")];
 const continuity = process.argv.includes("--continuity");
 const retryRoot = process.argv.includes("--retry-root");
 const outputSizes = process.argv.includes("--output-sizes");
+// PA-8.10 desktop checks (verification/desktop-checks.mjs).
+const pa810 = [
+  ["--pane-stability", "pane"],
+  ["--space-filter", "space"],
+  ["--context-menu", "menu"],
+  ["--schedule", "schedule"],
+].find(([flag]) => process.argv.includes(flag))?.[1];
 const reviewSpeed = process.argv.includes("--review-speed");
 const alreadyAbsent = process.argv.includes("--already-absent");
 const recommended = process.argv.includes("--recommended");
+// The archive dialog defaults to Deep clean, ZIP, then delete the folder
+// (PA-I72). Older walks check the ZIP-only archive: pick it explicitly.
+const ZIP_ONLY =
+  "(()=>{const n=document.querySelector('[data-testid=archive-clean-none]');const r=document.querySelector('[data-testid=archive-remove]');if(!n||!r)return !n&&!r&&!!document.querySelector('[data-testid=archive-files]');if(!n.checked)n.click();if(r.checked)r.click();return n.checked&&!r.checked&&!!document.querySelector('[data-testid=archive-files]')})()";
 const dependencies =
   recommended ||
   pythonCleanup ||
@@ -747,6 +768,28 @@ async function desktop(rows, assessment, reopened = false) {
       } else assert.match(report, /No space reclaimed/);
       assert.doesNotMatch(report, /Unavailable/);
     };
+    if (pa810) {
+      const context = {
+        command,
+        evaluate,
+        until,
+        run,
+        env,
+        dir,
+        a,
+        b,
+        child,
+        log: logger(process.env.PA_WALK_LOG),
+      };
+      const walks = {
+        pane: paneStabilityWalk,
+        space: spaceFilterWalk,
+        menu: contextMenuWalk,
+        schedule: scheduleWalk,
+      };
+      await walks[pa810](context);
+      return;
+    }
     if (historyCheck || continuity || retryRoot) {
       const el = (id) => "document.querySelector('[data-testid=" + id + "]')";
       const press = async (id) => {
@@ -890,6 +933,7 @@ async function desktop(rows, assessment, reopened = false) {
           return zip;
         };
         const first = await review(twins[0]);
+        await until(ZIP_ONLY);
         await press("archive-apply");
         await count("archive-receipt", 1);
         const hash = fileHash(first);
@@ -898,6 +942,7 @@ async function desktop(rows, assessment, reopened = false) {
         await press("archive-close");
         const blocked = await review(twins[2]);
         mkdirSync(dirname(blocked));
+        await until(ZIP_ONLY);
         await press("archive-apply");
         await until(
           "document.querySelector('dialog.archive [role=alert]')?.innerText.includes('Archive already exists')",
@@ -953,6 +998,7 @@ async function desktop(rows, assessment, reopened = false) {
         assert.notEqual(fresh, abandoned);
         assert.notEqual(fresh, blocked);
         assert(!existsSync(fresh));
+        await until(ZIP_ONLY);
         await press("archive-apply");
         await count("archive-receipt", 1);
         await press("archive-close");
@@ -1395,42 +1441,31 @@ async function desktop(rows, assessment, reopened = false) {
         const impact = await evaluate(el("move-impact") + ".innerText");
         assert(impact.includes("deleted"));
         const changed = join(repo, dependencyFolder, dependencyFile);
-        const earlier = new Date(Date.now() - 60000);
-        utimesSync(changed, earlier, earlier);
+        // A tool reinstalls the folder after review: same name and files, a
+        // new folder. Writes inside a reviewed unit are accepted; a replaced
+        // folder is not the one that was reviewed.
+        const folder = join(repo, dependencyFolder);
+        renameSync(folder, folder + ".old");
+        mkdirSync(folder);
+        for (const name of readdirSync(folder + ".old"))
+          renameSync(join(folder + ".old", name), join(folder, name));
+        rmSync(folder + ".old", { recursive: true });
         await press("cleanup-apply");
-        // The engine refuses the changed folder; the dialog inspects again
-        // by itself, keeps target unchecked and marks the change.
+        // PA-I72: the accepted list runs item by item. The replaced folder
+        // is not the one reviewed, so it alone is kept and reported; the
+        // run still finishes and shows its result.
         await until(
-          "!!document.querySelector('.changed-output') || !!" +
-            el("recheck-output"),
+          "!!" + el("cleanup-success") + " || !!" + el("cleanup-failure"),
         );
         assert(existsSync(changed));
-        // The dialog may recheck by itself; press Check again only while it
-        // is offered, and finish once the change is marked and ready.
-        await until(
-          "(()=>{const b=" +
-            el("recheck-output") +
-            ";if(b){if(!b.disabled)b.click();return false}return !!document.querySelector('.changed-output') && !!" +
-            el("cleanup-apply") +
-            "?.matches(':enabled')})()",
+        const summary = await evaluate(
+          "document.querySelector('dialog[open]').innerText",
         );
-        assert.equal(
-          await evaluate(
-            "document.querySelector('.changed-output').closest('label').querySelector('strong bdi').textContent",
-          ),
-          "node_modules",
-        );
-        assert.deepEqual(
-          await evaluate(
-            "Array.from(document.querySelectorAll('.output-row')).filter(l=>l.querySelector('input').checked).map(l=>l.querySelector('bdi').textContent)",
-          ),
-          ["node_modules"],
-        );
-        assert(existsSync(changed));
-        assert.equal(await evaluate(el("move-impact") + ".innerText"), impact);
+        assert.match(summary, /node_modules/);
         console.log(
-          "Changed build refused, rechecked with target still unchecked and fresh approval required",
+          "Replaced build kept and reported on its own; the run finished",
         );
+        return;
       }
       if (cargoCleanup) {
         await press("close-report");
@@ -1574,6 +1609,7 @@ async function desktop(rows, assessment, reopened = false) {
         );
         await press("all-projects");
         await press("archive-start");
+        await until(ZIP_ONLY);
         await press("archive-apply");
         await checkSpace();
         await press("archive-close");
@@ -1738,6 +1774,7 @@ async function desktop(rows, assessment, reopened = false) {
           await press("close-report");
         }
         await press("archive-start");
+        await until(ZIP_ONLY);
         await press("archive-apply");
         await ready("archive-receipt");
         await press("archive-close");
@@ -1955,6 +1992,17 @@ async function desktop(rows, assessment, reopened = false) {
       );
       return;
     }
+    if (shelfCheck) {
+      await shelfWalk({
+        evaluate,
+        until,
+        home: env.PROJECTARIUM_HOME,
+        scratch: dir,
+        capture: (name) => captureFixture(command, evaluate, name),
+      });
+      console.log("Archive section: dropped ZIP, browse, search, preview and moved out OK");
+      return;
+    }
     if (process.argv.includes("--archive")) {
       await until(
         "document.querySelectorAll('.card').length===1 && !!document.querySelector('article code') && !document.querySelector('[role=status]')",
@@ -1967,12 +2015,14 @@ async function desktop(rows, assessment, reopened = false) {
       };
       await press("archive-start");
       await until("!!document.querySelector('[data-testid=archive-apply]')");
+      await until(ZIP_ONLY);
       assert(
         await evaluate(
           "!document.querySelector('[data-testid=archive-exclude]').checked",
         ),
       );
       await press("archive-exclude");
+      await until(ZIP_ONLY);
       await press("archive-apply");
       await until("!!document.querySelector('[data-testid=archive-receipt]')");
       await checkSpace();
@@ -2009,6 +2059,57 @@ async function desktop(rows, assessment, reopened = false) {
       console.log(
         "Native archive omission, history, verification and confirmed restore OK",
       );
+      // PA-I72, the default archive: Deep clean, verified ZIP, folder deleted.
+      // Private files go into the ZIP since the folder goes.
+      await press("archive-close");
+      // Opened from the project's right-click menu (PA-I72).
+      await evaluate(
+        "document.querySelector('.card[aria-pressed=true]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:300,clientY:240}))",
+      );
+      await until("!!document.querySelector('[data-testid=archive-folder]:not(:disabled)')");
+      await press("archive-folder");
+      await until(
+        "document.querySelector('[data-testid=archive-clean-squeaky]')?.checked && !!document.querySelector('[data-testid=archive-remove]')",
+      );
+      // History that exists only here is pointed out, and deletion is then
+      // the user's explicit choice.
+      assert(await evaluate("!!document.querySelector('[data-testid=archive-history-warning]')"));
+      await until(
+        "(()=>{const r=document.querySelector('[data-testid=archive-remove]');if(!r.checked)r.click();return r.checked})()",
+      );
+      await press("archive-apply");
+      await until(
+        "!!document.querySelector('[data-testid=archive-removed],dialog.archive [role=alert]')",
+      );
+      const problem = await evaluate(
+        "document.querySelector('dialog.archive [role=alert]')?.innerText",
+      );
+      assert(!problem, problem);
+      assert.match(
+        await evaluate(
+          "document.querySelector('[data-testid=archive-removed]').textContent",
+        ),
+        /Project folder deleted/,
+      );
+      assert(!existsSync(repo));
+      const bundles = readdirSync(join(env.PROJECTARIUM_HOME, "Archives"))
+        .filter((entry) => entry.startsWith("archive-"))
+        .map((entry) => join(env.PROJECTARIUM_HOME, "Archives", entry));
+      const newest = bundles
+        .map((b) => [statSync(b).mtimeMs, b])
+        .sort((x, y) => y[0] - x[0])[0][1];
+      const packed = JSON.parse(
+        readFileSync(join(newest, "manifest.json"), "utf8"),
+      ).files.map((m) => m.path);
+      // Private files never go into the ZIP; they are kept beside it.
+      assert(!packed.includes(".env.local"));
+      assert.equal(
+        readFileSync(join(newest, "private", ".env.local"), "utf8"),
+        "protected",
+      );
+      assert(!packed.some((m) => m.startsWith("target/") || m.startsWith(".git/")));
+      await press("archive-close");
+      console.log("Deep clean, ZIP and folder deletion archive OK");
       return;
     }
     if (process.argv.includes("--actions")) {
@@ -2071,6 +2172,12 @@ async function desktop(rows, assessment, reopened = false) {
           await until(
             "document.querySelector('[data-testid=preview-report]')?.dataset.mode==='squeaky'",
           );
+          // Both scopes' totals side by side, with what Deep clean adds
+          // marked (PA-I72).
+          await until(
+            "!/…/.test(document.querySelector('[data-testid=preview-artifacts-total]')?.textContent??'…') && !!document.querySelector('[data-testid=deep-extra]') && !!document.querySelector('[data-testid=deep-only]')",
+          );
+          console.log("Clean and Deep clean totals side by side OK");
         }
         await ready("cleanup-entry");
         if (mode === "artifacts") {
@@ -2518,6 +2625,16 @@ try {
       assert(existsSync(join(dir, "extra", "target/debug/.cargo-lock")));
     }
     console.log("Source and Git hashes unchanged");
+  } else if (pa810) {
+    setupFixtures(pa810, { a, b, git, doc, gitEnv });
+    const before = digest();
+    run("add", a);
+    run("scan");
+    // Saved activity and sizes, as after an earlier session.
+    if (pa810 !== "pane") run("index");
+    await desktop(run("search"));
+    if (pa810 === "pane" || pa810 === "menu") assert.equal(digest(), before);
+    console.log("PA-8.10 " + pa810 + " walk and disposable fixtures OK");
   } else if (outputSizes) {
     mkdirSync(b, { recursive: true });
     const old = new Date(Date.now() - 86400000 * 800);
@@ -2707,7 +2824,8 @@ try {
     run("add", a);
     run("scan");
     await desktop(run("search"));
-    assert(!existsSync(source));
+    // PA-I72: with --recommended the replaced folder is kept and reported.
+    assert.equal(existsSync(source), recommended);
     if (recommended) {
       assert(existsSync(join(repo, "target/debug/.cargo-lock")));
       assert(existsSync(join(repo, "package-lock.json")));
@@ -2739,6 +2857,12 @@ try {
       assert.equal(plan.entries.length, 1);
       const [entry] = plan.entries;
       assert(entry.directory && entry.source === source);
+      if (recommended) {
+        assert.equal(result.status, "blocked");
+        assert.equal(result.deleted_bytes, 0);
+        assert.deepEqual(contents(join(repo, ".git")), before);
+        console.log("Replaced package folder kept and reported in the receipt");
+      } else {
       assert.equal(result.status, "deleted");
       assert.equal(result.deleted_bytes, entry.bytes);
       assert(summary.permanent && result.reclaimed_bytes >= 0);
@@ -2752,6 +2876,7 @@ try {
           dependencyFolder +
           " permanent cleanup, receipt, no retained copy and unchanged Git hashes OK",
       );
+      }
     }
   } else if (emptyRoot) {
     mkdirSync(b, { recursive: true });
@@ -3001,7 +3126,8 @@ try {
     assert.equal(digest(), before);
   } else if (
     process.argv.includes("--actions") ||
-    process.argv.includes("--archive")
+    process.argv.includes("--archive") ||
+    shelfCheck
   ) {
     git(repo, "init", "-q");
     writeFileSync(join(repo, "Cargo.toml"), "[workspace]\n");
@@ -3067,8 +3193,12 @@ try {
     assert.equal(rows.length, 1);
     assert.equal(rows[0].candidate.path, repo);
     await desktop(rows);
-    if (reviewSpeed || process.argv.includes("--archive"))
-      assert.equal(original, digest());
+    if (reviewSpeed) assert.equal(original, digest());
+    // The archive walk ends by archiving and deleting the project (PA-I72).
+    if (process.argv.includes("--archive")) {
+      assert(!existsSync(repo));
+      assert(!readdirSync(dirname(repo)).some((n) => n.includes(".archived-")));
+    }
   } else {
     doc(repo, "# Observatory\nTelescope");
     writeFileSync(join(repo, "LICENSE"), "SPDX-License-Identifier: MIT\n");

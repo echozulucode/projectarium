@@ -132,3 +132,28 @@ fn sole_git_root_keeps_nested_discovery_after_restart() {
     assert_eq!(report.rescanned, [root.id]);
     assert_eq!(cat.search(model::Query::default()).unwrap().len(), 2);
 }
+
+#[test]
+fn an_offline_edit_is_reported_when_its_root_is_rescanned() {
+    let temp = tempfile::tempdir_in(fixture_base()).unwrap();
+    let root = temp.path().join("work");
+    let app = root.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(app.join("src/demo.rs"), "fn a() {}").unwrap();
+    init(&app);
+    let state = temp.path().join("state");
+    let cat = Catalog::at(state.clone()).unwrap();
+    let added = cat.add(root.clone(), true, false).unwrap();
+    cat.scan(None, false, &|_| {}).unwrap();
+    let id = identity(&app).unwrap();
+    cat.output_bytes(&id, || false).unwrap();
+    drop(cat);
+    // While closed: an edit in the project and a new folder project beside
+    // it, which moves the root folder and rescans the root.
+    fs::write(app.join("src/demo.rs"), "fn edited() {}").unwrap();
+    fs::create_dir_all(root.join("notes")).unwrap();
+    fs::write(root.join("notes/README.md"), "# Notes").unwrap();
+    let report = Catalog::at(state).unwrap().catch_up(&|_| {}).unwrap();
+    assert_eq!(report.rescanned, [added.id]);
+    assert_eq!(report.changed, [id], "{report:?}");
+}

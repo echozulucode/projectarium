@@ -25,8 +25,8 @@ Feature: Reconnect a project and review cleanup safely
     And I can inspect the evidence before confirming
 
   Scenario: Preserve a changed tree
-    Given I confirmed a dependency folder for quarantine
-    When new work appears before it can move
+    Given I confirmed a dependency folder for cleanup
+    When new work appears before it is deleted
     Then the folder remains in place
 
   Scenario: Understand missing Git history

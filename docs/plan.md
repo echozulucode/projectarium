@@ -5,7 +5,7 @@ type: plan
 
 **Status:** M1–M5, PA-6.1 through PA-6.7, PA-7.1 through PA-7.5 and PA-8.1 through PA-8.9 are integrated on Windows. PA-8.1 follows the [UI/UX review](reviews/ui-ux/README.md): cleanup has no typed codes, one review for any selection size, and Deep clean (formerly Squeaky Clean) as the deeper scope. The last installer rehearsal predates the new views. Archiving preserves the original. Checkout quarantine requires a separate review. See [contract](contract.md) and [verification](status.md).
 **Main objective** (owner, 2026-12-19): reclaim space. Clean offers whole regenerable folders, including pnpm `node_modules` and Next.js build folders with links, in one review; caution protects user work, not generated folders. See [AGENTS.md](../AGENTS.md) and the [review hand-off](handoff.md).
-**Next step** after PA-8.9 is to reduce repeated Git launches during live confirmation and initial activity checks. Reproduce the per-item cost with `just confirmation-speed`. Then decide whether to rehearse an unsigned Windows upgrade with the new history views and earlier receipts. Signing is on hold. Keep the CLI read-only and checkout quarantine individually confirmed. Permanent project deletion remains disabled.
+**Next step** is PA-8.10. Measure why background checks restart and how much work an unchanged checkout triggers. Queue changes for the next scan, update remaining cleanup estimates from receipts and stabilize both panes. Track confirmation overhead separately under PA-I58. See the [new session prompt](handoff.md). Signing remains on hold and permanent project deletion stays disabled.
 
 ## Productivity priorities
 
@@ -320,6 +320,34 @@ Use PA-8.8 review timings and a repeatable 40-repository startup probe. The owne
 
 PA-8.9 integration. Retain the active watch and matching project stamp for age-independent Clean estimates. Require fresh matching when using restored evidence. Only an independently verified missing generated leaf counts as complete. Preserve the reviewed IDs in the receipt. Treat manifest-backed tool output as a unit while protecting ordinary database families. No discovery classification or schema change.
 
-## Next gate · PA-I58
+## Confirmation performance · PA-I58
 
 Measure Git command counts by operation without collecting paths or command arguments. On a four-checkout Windows fixture, confirmation alone launched 136 processes in each mode. Start with repeated tracked-path and revision queries inside a single live inspection. Keep the index and HEAD checks at mutation, the pinned parent chain and the final tree comparison. Compare the 35-project wall clock, first background checks and changed-file refusal alongside the call count. Recheck junctions, changed Git state and mixed absent selections before widening reuse.
+
+## PA-8.10 · Fewer scans and a stable cleanup workflow
+
+Planned, awaiting baseline. First trace startup, idle, bursts of writes, cleanup, scheduled scans and explicit refresh from watcher through desktop. Count checks, tree walks, Git launches, cache hits and reasons for misses by trigger. Compare with PA-8.9. Decide the next scheduled scan interval from measurements. The owner requested less frequent work and did not specify an interval.
+
+Proposed ownership for parallel work. Confirm the split before implementation.
+
+- **Change detection (PA-I66, PA-I67)** owns `catalog/src/watch.rs`, `catalog/src/dirty.rs`, `catalog/src/analysis.rs`, `catalog/src/lib.rs` and startup tests. Invalidate unsafe evidence immediately. Coalesce ordinary changes by checkout until the next scheduled or explicit scan. Preserve pending work across restart, pause and failed passes. Check coverage, stamps and identity before expensive work. Exercise missed events, replacements, nested edits, external hard links and journal gaps. Require zero redundant full scans or Git sweeps during unchanged idle periods and one targeted refresh for one ordinary edit.
+- **Cleanup (PA-I58, PA-I66)** owns `catalog/src/actions.rs`, its submodules, `catalog/src/evidence.rs` and inventory tests. Derive remaining estimates from successful receipt entries by identity and queue reconciliation. Clear verified absent units with zero reclaimed bytes. Retain failed, skipped and unselected candidates. Avoid double counting overlapping scopes. Mark uncertain estimates stale. Reduce repeated Git calls within a live check and keep fresh pre-mutation validation.
+- **Desktop (PA-I64, PA-I68, PA-I69)** owns `ui/`. Reserve space for the largest supported text and controls in both panes. At fixed viewport and text scale, transitions through pending, active, Pause, Resume checks, completion and errors must leave adjacent content in place. Add one quick filter using the configured inactivity threshold and saved cleanup estimates, largest first with oldest as a proposed tie-breaker. Keep protected or unknown bytes out of the estimate. Opening the filter must not launch reviews. Prototype right-click focusing the target and showing its details while preserving explicit batch checkboxes.
+- **Lead** owns remaining files, shared contracts, persistence, migrations, desktop command wiring, justfile, BDD, docs and verification walks. Specify the dirty queue and receipt update interface before parallel edits. Check that UI listeners and cleanup callbacks cannot restart a scan loop. Capture pane coordinates at narrow and wide widths and increased text scale. Test keyboard menus, dismissal, mixed selection, partial cleanup, repeated receipts and restart. Run the gates in [handoff](handoff.md).
+
+### PA-8.10 kickoff · confirmed ownership and shared interface
+
+Confirmed 2026-12-20 before parallel edits. The working tree held only the staged PA-8.10 documentation. It is preserved.
+
+Shared interface, written by the lead before agents start:
+- `index::pending_add`, `pending_list`, `pending_clear` keep a `pending` table (created on first use, no schema version change). A mark has first and latest time in ms and the latest reason (`changed`, `metadata`, `cleanup`, `restart`). Clearing keeps marks changed after the pass began.
+- `Catalog::mark_pending(ids, reason)` records the mark and drops in-memory reuse. `Catalog::pending()` lists marks. `Catalog::run_pending(progress)` handles marks now and returns the ids to measure again. `Catalog::cleanup_potential()` reads saved Clean (`output`) and Deep clean review totals without starting a review. Model types `PendingProject` and `CleanupPotential`.
+- Desktop commands `pending_projects`, `cleanup_potential`, `check_pending`. Events: `analysis-pending` (immediate, ids, display only) and `analysis-changed` (only from a scheduled or explicit pass).
+
+Ownership:
+- **A · change detection (PA-I66, PA-I67)**: `catalog/src/watch.rs`, `dirty.rs`, `analysis.rs`, `lib.rs` (except module lines), `run_pending` in `catalog/src/potential.rs`, `catalog/tests/startup.rs` and a new `catalog/tests/schedule.rs`.
+- **B · cleanup (PA-I58, PA-I66 receipts)**: `catalog/src/actions.rs` and `actions/`, `evidence.rs`, `policy.rs`, `trees.rs` and `trees/`, the `preview` and `activity` crates, `catalog/tests/inventory.rs`, `absent.rs`, `cleanup_flow.rs`, `generated_units.rs`.
+- **C · desktop (PA-I64, PA-I68, PA-I69)**: `ui/` and new walk flags in `verification/walk.mjs`.
+- **Lead**: `model`, `index`, `desktop/src`, `potential.rs` except `run_pending`, justfile, features, docs, integration and the standard walk gates.
+
+PA-8.10 closed on the [Windows gate](status.md#pa-810--scheduled-checks-cheaper-confirmation-and-a-steadier-desktop). Next, tied to the measurements: retime the 35-project batch alone, since confirmation now spends most of its item time starting 8 Git processes; scan only a newly created folder instead of its whole root (about 104 Git each time); and check the Most space ranking with the owner on a real library before tuning it. Discovery classification did not change, so `catalog::RULES` stays 5.

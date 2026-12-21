@@ -3,7 +3,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     io::Read,
 };
 
@@ -627,4 +627,178 @@ mod tests {
         let error = inspect(&root, true, &|| Ok(())).unwrap_err();
         assert!(error.contains("Historical Git filters"), "{error}");
     }
+}
+
+/// Something an archive leaves out, and why.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct Omission {
+    pub path: String,
+    pub reason: String,
+    /// Not recreatable and not saved: the project folder must be kept if
+    /// it is to be deleted after archiving.
+    pub keep: bool,
+}
+
+/// Folder names that are always tool output or caches.
+fn rebuildable_name(name: &str, dir: &Path) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "node_modules" => "Installed packages",
+        "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".tox" | ".nox"
+        | ".eggs" => "Python cache",
+        ".next" | ".nuxt" | ".svelte-kit" | ".turbo" | ".parcel-cache" | ".angular" | ".vite" => {
+            "Build output"
+        }
+        ".cache" | ".gradle" | ".dart_tool" | ".vs" => "Tool cache",
+        "target" if dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file()) => {
+            "Cargo build output"
+        }
+        _ if preview::disposable(dir) => "Build output, environment or cache",
+        _ => return None,
+    })
+}
+
+/// The files an archive holds, after leaving out what a project does not
+/// need to be rebuilt (PA-I72): Git data, installed packages, environments,
+/// caches and build output (`generated`, relative folders found by the
+/// cleanup inspection), and anything that cannot be packed. Only a file
+/// count beyond the archive limit is an error.
+pub(super) fn archive_inventory(
+    root: &Path,
+    generated: &BTreeSet<String>,
+    tracked: &BTreeSet<String>,
+    tick: &dyn Fn() -> Res<()>,
+) -> Res<(Vec<Member>, Vec<Omission>)> {
+    let _root = lock(root)?;
+    let shared = SharedPaths::configured();
+    let mut names = HashSet::new();
+    let mut members = Vec::new();
+    let mut omitted = Vec::new();
+    let holds_tracked = |p: &str| {
+        let prefix = format!("{p}/");
+        tracked.contains(p)
+            || tracked
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|t| t.starts_with(&prefix))
+    };
+    let mut pending = vec![String::new()];
+    while let Some(prefix) = pending.pop() {
+        tick()?;
+        let dir = if prefix.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&prefix)
+        };
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                omitted.push(Omission {
+                    path: prefix.clone(),
+                    reason: format!("Folder could not be read ({e})"),
+                    keep: true,
+                });
+                continue;
+            }
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            tick()?;
+            let Ok(entry) = entry else { continue };
+            let Ok(name) = entry.file_name().into_string() else {
+                omitted.push(Omission {
+                    path: format!("{prefix}{}", entry.file_name().to_string_lossy()),
+                    reason: "Name not allowed in a ZIP".into(),
+                    keep: true,
+                });
+                continue;
+            };
+            found.push(name);
+        }
+        found.sort_unstable();
+        for name in found {
+            let path = format!("{prefix}{name}");
+            let full = root.join(&path);
+            let mut omit = |reason: &str, keep: bool| {
+                omitted.push(Omission {
+                    path: path.clone(),
+                    reason: reason.into(),
+                    keep,
+                })
+            };
+            let Ok(meta) = fs::symlink_metadata(&full) else {
+                omit("Could not be read", true);
+                continue;
+            };
+            if name.eq_ignore_ascii_case(".git") {
+                // Nested repositories with nowhere to fetch from hold the
+                // only copy of their history.
+                let keep = !prefix.is_empty() && !preview::refetchable(&dir);
+                omit("Git history", keep);
+                continue;
+            }
+            if locations::placeholder(&meta) {
+                omit("Online-only file; not on this computer", true);
+                continue;
+            }
+            if linked(&meta) {
+                omit("Link; what it points to is not archived", false);
+                continue;
+            }
+            if !(meta.is_dir() || meta.is_file()) || shared.contains(&full) {
+                omit("Special or shared item", true);
+                continue;
+            }
+            if locations::sensitive(&full) || locations::inventory_only(&full) {
+                omit("Protected location", true);
+                continue;
+            }
+            if !codec::safe_name(&path) {
+                omit("Name not allowed in a ZIP", true);
+                continue;
+            }
+            if !names.insert(path.to_uppercase()) {
+                omit("Same name as another item except for letter case", true);
+                continue;
+            }
+            if meta.is_dir() && !holds_tracked(&path) {
+                if generated.contains(&path) {
+                    omit("Rebuildable: build output, environment or cache", false);
+                    continue;
+                }
+                if let Some(reason) = rebuildable_name(&name, &full) {
+                    omit(&format!("Rebuildable: {reason}"), false);
+                    continue;
+                }
+            }
+            if members.len() >= MAX_ENTRIES {
+                return Err(format!(
+                    "More than {MAX_ENTRIES} files would go into the ZIP, even after leaving out Git data, packages, caches and build output. Choose Deep clean, or zip the folder with File Explorer."
+                ));
+            }
+            if meta.is_dir() {
+                members.push(Member {
+                    path: path.clone(),
+                    directory: true,
+                    bytes: 0,
+                    sha256: String::new(),
+                });
+                pending.push(format!("{path}/"));
+            } else {
+                match digest(root, &path, false, tick) {
+                    Ok((bytes, sha256)) => members.push(Member {
+                        path,
+                        directory: false,
+                        bytes,
+                        sha256,
+                    }),
+                    Err(e) if e.contains("anceled") => return Err(e),
+                    Err(e) => omit(&format!("Could not be read ({e})"), true),
+                }
+            }
+        }
+    }
+    members.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    omitted.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok((members, omitted))
 }

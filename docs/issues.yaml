@@ -580,7 +580,7 @@ issues:
     expected: Prepare a fresh review without duplicating the full inspection for each scope or folder.
     trace_link: catalog/src/actions.rs
     status: investigating
-    next_action: Break down fresh per-item confirmation and consolidate Git calls within each live check. Track cache misses from journal volume traffic.
+    next_action: Retime the 35-project desktop batch without competing work. The item boundary is now mostly Git process start-up (8 launches per item).
     history:
       - {timestamp: 2026-12-20T13:29:00Z, note: Owner feedback and synthetic Windows baseline recorded in status.}
       - {timestamp: 2026-12-20T13:48:00Z, note: "Synthetic single-project desktop readiness improved from 7168 to 2098 ms. Catalog with 40000 additional files improved from 19053 to 4072 ms. Owner layout remains unverified."}
@@ -588,6 +588,7 @@ issues:
       - {timestamp: 2026-12-20T14:22:00Z, note: Final desktop first and repeat were 1450 and 101 ms after tests settled. Cold batch processing and confirmation remain expensive.}
       - {timestamp: 2026-12-20T15:04:00Z, note: Cold preparation for 35 Git fixtures went from 46108 to 8803 ms. Desktop completion still took over a minute after preparation. Profile per-item Git and deletion work next.}
       - {timestamp: 2026-12-20T15:14:00Z, note: Serial confirmation timing for four outputs was 5925 ms for Clean and 5603 ms for Deep clean. Both launched 136 Git processes. The final 35-project desktop run took 75931 ms including preparation.}
+      - {timestamp: 2026-12-20T18:30:00Z, note: "PA-8.10 serial confirmation for four outputs 2690 ms Clean and 2875 ms Deep clean, 88 Git each (was 136). Index shared within a boundary, one final mutation check."}
   - id: PA-I59
     title: A protected item prevented reuse of a completed cleanup review
     severity: medium
@@ -641,15 +642,17 @@ issues:
     history:
       - {timestamp: 2026-12-20T15:05:00Z, note: "Read-only unchanged catch-up decreased from 342 to 21 ms on an explicitly authorized Windows checkout."}
   - id: PA-I64
-    title: Startup changed grid geometry and blanked saved sizes
+    title: Status and action changes shift pane geometry
     severity: medium
     observed: Loading and refreshing changed the available width or size cells.
     expected: Retain existing values and stable geometry during refresh.
     trace_link: verification/walk.mjs
     status: resolved
-    next_action: Retain the PA-8.9 regression coverage when changing this path.
+    next_action: Keep --pane-stability in the desktop gate when changing either pane.
     history:
       - {timestamp: 2026-12-20T15:05:00Z, note: "The output-sizes desktop walk verified startup geometry and reindexing."}
+      - {timestamp: 2026-12-20T15:39:33Z, note: "Reopened after owner report. Right-pane controls and left-pane progress still move adjacent content. The earlier grid check covered different transitions."}
+      - {timestamp: 2026-12-20T18:30:00Z, note: "0 px movement in both panes across all states at four window and text-scale combinations. Before, right pane moved up to 166 px and left up to 41 px."}
   - id: PA-I65
     title: Already missing generated folders interrupted cleanup
     severity: high
@@ -660,3 +663,83 @@ issues:
     next_action: Retain the PA-8.9 regression coverage when changing this path.
     history:
       - {timestamp: 2026-12-20T15:05:00Z, note: "Reproduced the mixed receipt mismatch. Restore reviewed IDs after fresh matching and preserve the absence guard."}
+  - id: PA-I66
+    title: Changes and cleanup trigger too much background work
+    severity: high
+    observed: The owner reports frequent checking. The watcher dispatches changes and can recheck projects before the next scan.
+    expected: Update saved remaining estimates from receipts and queue affected projects for the next scan. Invalidate safety evidence immediately.
+    trace_link: catalog/src/watch.rs
+    status: resolved
+    next_action: Retain the schedule tests and --schedule walk. Consider a scoped scan for new folders instead of the whole root (about 104 Git).
+    history:
+      - {timestamp: 2026-12-20T15:39:33Z, note: "Requested scheduling change. Exact trigger frequency remains unmeasured."}
+      - {timestamp: 2026-12-20T18:30:00Z, note: "Edits mark projects pending until the 15-minute pass or Check now. Idle pass 52 ms, 0 Git. Receipts lower saved estimates once. Fixed a self-retrigger from directory listing hints."}
+  - id: PA-I67
+    title: Verify unchanged projects bypass expensive checks
+    severity: high
+    observed: PA-8.9 timed restart but did not establish how often steady-state events cause avoidable scans.
+    expected: Explain every expensive fallback and reuse unchanged results when coverage is reliable.
+    trace_link: catalog/tests/startup.rs
+    status: resolved
+    next_action: Retain catalog/tests/schedule.rs counts when changing the watcher or stamps.
+    history:
+      - {timestamp: 2026-12-20T15:39:33Z, note: "Coverage task. No new stale-result defect established."}
+      - {timestamp: 2026-12-20T18:30:00Z, note: "Counted triggers, stamps, walks and Git for idle, burst, nested edit, output writes, commit, deletion, new clone, lost events, external hard link and restart. Hard link from outside a root stays undetected by design; confirmation rechecks."}
+  - id: PA-I68
+    title: Quick filter for older projects with cleanup potential
+    severity: medium
+    observed: Older projects can sort by build size. The owner wants direct access to the best Clean or Deep clean candidates.
+    expected: Use saved eligible estimates for older projects in descending order without summing overlapping scopes or starting reviews.
+    trace_link: ui/OutputSizes.tsx
+    status: resolved
+    next_action: Review with the owner on a real library. Unknown and blocked sections are covered by fixtures only.
+    history:
+      - {timestamp: 2026-12-20T15:39:33Z, note: "Feature request. Validate the proposed age tie-breaker."}
+      - {timestamp: 2026-12-20T18:30:00Z, note: "Most space view ranks older projects by one saved scope estimate, labels changed, blocked, nothing found and unknown, and starts no review."}
+  - id: PA-I69
+    title: Focus a project when its context menu opens
+    severity: medium
+    observed: The owner suggests selecting the row at menu open. PA-I40 verified targeting when Clean is invoked.
+    expected: Make the menu target obvious and keep batch scope predictable.
+    trace_link: ui/FolderMenu.tsx
+    status: resolved
+    next_action: Keep --context-menu in the desktop gate.
+    history:
+      - {timestamp: 2026-12-20T15:39:33Z, note: "Interaction proposal. Batch checkbox changes were not requested."}
+      - {timestamp: 2026-12-20T18:30:00Z, note: "Menu focuses the row and shows its details, preserves checked boxes and names single or batch scope. Keyboard invocation and Escape verified."}
+  - id: PA-I70
+    title: Stale linked-worktree registrations blocked all cleanup
+    severity: high
+    observed: "An owner-named checkout reported Shared or inaccessible worktree metadata in both scopes. Its .git/worktrees held two registrations from a Linux container whose folders never existed on this machine (Git lists them as prunable)."
+    expected: Linked worktrees have their own working trees. Block only a worktree registered inside the checkout or a registration that cannot be read.
+    trace_link: catalog/src/evidence.rs
+    status: resolved
+    next_action: Retain linked_worktrees_block_cleanup_only_when_registered_inside_the_checkout. The owner can also run git worktree prune in that checkout; Projectarium does not.
+    history:
+      - {timestamp: 2026-12-20T17:40:00Z, note: "Read-only check of the named checkout. Any .git/worktrees entry blocked preview and refused eligibility in policy::evaluate."}
+      - {timestamp: 2026-12-20T17:55:00Z, note: "Both checks now use worktree_blocker. A read-only preview with a disposable catalog showed no blockers and about 19.7 GiB in three generated folders. Tests, Clippy and four walks passed."}
+  - id: PA-I71
+    title: Confirmation refused generated folders after harmless writes inside them
+    severity: high
+    observed: "Deep clean of an owner-named checkout stopped with Something changed since this review opened. Two fresh reviews were identical and passed recheck; the preflight compared each whole generated tree byte for byte and a rebuilt review matched entries by exact size."
+    expected: A reviewed target, node_modules or environment folder is deleted when it is still the same folder and still eligible, whatever a tool wrote inside it. User-work signals still stop it.
+    trace_link: catalog/src/actions.rs
+    status: resolved
+    next_action: Retain a_generated_folder_rewritten_after_review_is_still_cleaned and the --recommended walk (folder replaced after review).
+    history:
+      - {timestamp: 2026-12-20T19:10:00Z, note: "Read-only check of the named checkout: reviews stable, no recent writes under generated folders; cause inferred from exact tree comparison at confirmation."}
+      - {timestamp: 2026-12-20T20:30:00Z, note: "Preflight revalidates units by folder identity and eligibility and refreshes their evidence; refresh_draft keys units without size. Per-item check in the run stays strict. 261 tests and the cleanup walks passed."}
+  - id: PA-I72
+    title: Cleanup blocked real projects for leftovers that put no work at risk
+    severity: high
+    observed: "A read-only sweep of all 305 configured projects found whole projects refused for an empty FETCH_HEAD in never-committed repositories, crashed-Git index.lock files, shallow clones, submodule folders, tracked symlinks, nested independent repositories, certifi's cacert.pem in .venv, tool caches with their own .gitignore or database, Deep clean past the listing limit, a 4,118-item Deep clean that could not be confirmed, and a 180 GiB Deep clean whose recheck failed because a build changed a folder's size."
+    expected: Block only what could lose work (docs/indexing-rules.md, What counts as a real risk). Offer generated folders whatever tools left beside or inside them.
+    trace_link: catalog/tests/cleanup_flow.rs
+    status: resolved
+    next_action: "Run just library-sweep after any change to cleanup eligibility and sort each new reason. Plain folders, worktrees and submodules are cleanable since 2026-12-21 (R6.25)."
+    history:
+      - {timestamp: 2026-12-20T22:30:00Z, note: "Before sweep (read-only, throwaway catalog): Clean 387.0 GiB in 44 projects, Deep clean 390.7 GiB in 113. Unsupported Git state 35 projects, not an independent checkout 100, conflicted index 6, Deep limit 6, private names in .venv 6, recheck failures 4."}
+      - {timestamp: 2026-12-21T01:40:00Z, note: "After: Clean 460.1 GiB in 61 projects, Deep clean 476.2 GiB in 135. Unsupported Git state 6, not independent 93, conflicted index 0, Deep limit 0 (8 fall back to build output), private names in .venv 0, recheck failures 1 then 0 after raising the confirmable item limit. About 17 GiB of the gain is one project's target growing between sweeps. Seven new real-Git tests cover the fixes and fail without them; the size-during-walk change (R6.16) has no deterministic test. 268 workspace tests and the cleanup walks pass."}
+      - {timestamp: 2026-12-21T06:30:00Z, note: "Owner asked for a simpler flow and reported Archive refused for 'Alternate streams are protected'. Saved list shown at once, one live check at accept, already-gone items done, unoffered items reported alone, remeasure after the run (R6.23). Zone.Identifier and SmartScreen streams allowed (R6.24). 272 tests, Clippy and 9 walks pass."}
+      - {timestamp: 2026-12-21T13:00:00Z, note: "Owner approved cleaning worktrees, submodules and plain folders, and defined Archive as clean, ZIP, delete folder. Done (R6.25, R6.26). 278 tests, Clippy and 13 walks pass. The next_action note about plain folders and submodules staying inventory only no longer holds."}
+      - {timestamp: 2026-12-21T15:30:00Z, note: "Owner's archive of an old repository failed with 'Oversized, conflicting or unsafe member list'. Clean and Deep clean archives now leave out and list what cannot be packed instead of failing, keep .git and private files out of the ZIP (private files saved beside it), and keep the folder only when something left out would be lost (R6.27). Also both cleanup totals side by side (R6.28), card state marks and right-click Archive (R6.29). New test archive_leaves_out_what_it_cannot_pack_and_explains (120,000-file node_modules, junction, nested repo with its own commit). 279 tests, Clippy and 13 walks pass."}

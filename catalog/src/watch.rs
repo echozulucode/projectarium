@@ -10,6 +10,15 @@ use std::{
 pub struct Watcher {
     stop: Arc<AtomicBool>,
     _coverage: dirty::Coverage,
+    lost: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Watcher {
+    /// Tests: behave as if the backend reported lost events or overflow.
+    #[doc(hidden)]
+    pub fn simulate_lost_events(&self) {
+        (self.lost)()
+    }
 }
 
 impl Drop for Watcher {
@@ -27,6 +36,23 @@ fn rescan_gap() -> Duration {
         .ok()
         .and_then(|v| v.parse().ok())
         .map_or(Duration::from_secs(180), Duration::from_millis)
+}
+
+/// Scheduled reconciliation interval: 15 minutes, or
+/// `PROJECTARIUM_RECONCILE_MS` (tests).
+fn reconcile_interval() -> Duration {
+    std::env::var("PROJECTARIUM_RECONCILE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(900), Duration::from_millis)
+}
+
+/// Why the watcher started a prompt root scan (metrics).
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Cause {
+    #[default]
+    Outside,
+    Offline,
 }
 
 fn directory_hint(e: &Event) -> bool {
@@ -99,6 +125,13 @@ fn collect(coverage: &dirty::Coverage, changes: &Mutex<Changes>, event: notify::
             coverage.session.invalidate(path);
         }
     }
+    // A directory timestamp hint alone changes nothing a pass would measure.
+    // Windows reports one when a folder is merely listed, so treating it as
+    // a change made every measurement mark its own project pending again.
+    // Entries added, removed or written inside report their own events.
+    if hint {
+        return;
+    }
     let relevant = discover(&e, hint);
     let Ok(mut c) = changes.lock() else { return };
     c.latest = Some(Instant::now());
@@ -142,17 +175,58 @@ fn owner<'a>(projects: &'a [(PathBuf, String)], path: &Path) -> Option<&'a (Path
         .max_by_key(|(p, _)| p.as_os_str().len())
 }
 
+/// Top-level files whose text the catalog shows (README, license) or that
+/// define submodules. A change rechecks the project promptly: these are
+/// rare, cheap for folder projects, and visible in the list.
+fn shown_metadata(project: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(project) else {
+        return false;
+    };
+    let mut parts = rel.components();
+    let (Some(name), None) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let name = name.as_os_str().to_string_lossy().to_ascii_lowercase();
+    name == "readme.md"
+        || name == ".gitmodules"
+        || name.starts_with("licen")
+        || name.starts_with("copying")
+}
+
+/// The callback type for project ids.
+pub type Ids = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+
 impl Catalog {
     pub fn watch(&self, progress: Arc<Progress<'static>>) -> Res<Watcher> {
         self.watch_with(progress, Arc::new(|_| {}))
     }
-    /// Watch every root. Changes inside a known project mark its saved
-    /// analysis old and call `changed`; Git and README changes recheck that
-    /// project only; anything else rescans the root it belongs to.
-    pub fn watch_with(
+    /// Earlier interface: `changed` receives both the immediate pending
+    /// marks and the ids of each scheduled pass.
+    pub fn watch_with(&self, progress: Arc<Progress<'static>>, changed: Ids) -> Res<Watcher> {
+        self.watch_scheduled(progress, changed.clone(), changed)
+    }
+    /// Watch every root.
+    ///
+    /// Review evidence is invalidated at once for every event (before any
+    /// debounce or filter). A change inside a known project only marks it
+    /// pending and calls `pending` (display only; nothing is measured).
+    /// README, license and `.gitmodules` edits also recheck that project's
+    /// catalog details promptly. A new folder outside every project rescans
+    /// its root (at most once per rescan gap) so a new project is listed;
+    /// other changes outside projects wait for the scheduled pass.
+    ///
+    /// The scheduled pass (every 15 minutes, `PROJECTARIUM_RECONCILE_MS`)
+    /// compares walked folders and project stamps from listings
+    /// (`reconcile`), rescanning only roots that moved, then handles the
+    /// pending projects (`run_pending`) and calls `changed` once with them;
+    /// the app measures those again. Lost events or overflow reconcile at
+    /// once after the debounce. A root going offline rescans every root; a
+    /// returning one is rescanned alone.
+    pub fn watch_scheduled(
         &self,
         progress: Arc<Progress<'static>>,
-        changed: Arc<dyn Fn(Vec<String>) + Send + Sync>,
+        changed: Ids,
+        pending: Ids,
     ) -> Res<Watcher> {
         let cat = self.clone();
         self.analysis_watching();
@@ -160,12 +234,24 @@ impl Catalog {
         let incoming = changes.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let coverage = self.dirty.register()?;
+        let (send, recv) = mpsc::sync_channel(1);
+        let lost = {
+            let (coverage, changes, send) = (coverage.clone(), changes.clone(), send.clone());
+            Box::new(move || {
+                collect(
+                    &coverage,
+                    &changes,
+                    Err(notify::Error::generic("lost events")),
+                );
+                let _ = send.try_send(());
+            })
+        };
         let handle = Watcher {
             stop: stop.clone(),
             _coverage: coverage.clone(),
+            lost,
         };
         let callback = coverage.clone();
-        let (send, recv) = mpsc::sync_channel(1);
         let mut backend = RecommendedWatcher::new(
             move |e| {
                 collect(&callback, &incoming, e);
@@ -179,19 +265,27 @@ impl Catalog {
             .spawn(move || {
                 let mut watched = HashSet::<PathBuf>::new();
                 let mut next = Instant::now();
-                let mut dirty = None;
                 let mut offline = HashSet::new();
                 let mut reconnect = HashSet::new();
                 let mut projects: Vec<(PathBuf, String)> = Vec::new();
                 let mut projects_at = Instant::now();
+                // Prompt catalog rechecks (README, license, submodules).
                 let mut recheck = HashSet::<String>::new();
+                // Prompt root scans: new folders outside projects, offline roots.
+                let mut dirty: Option<Instant> = None;
                 let mut scoped = HashSet::<String>::new();
                 let mut all = false;
+                let mut cause = Cause::default();
                 let gap = rescan_gap();
                 let mut last_scan: Option<Instant> = None;
-
-                // Some OS backends can silently drop a burst of notifications.
-                let mut reconcile = Instant::now() + Duration::from_secs(900);
+                // Roots with other changes outside projects, for the pass.
+                let mut deferred = HashSet::<String>::new();
+                let mut deferred_all = false;
+                // Coverage was lost: reconcile without waiting for the pass,
+                // once the watches are back (the next root tick).
+                let mut lost: Option<Instant> = None;
+                let every = reconcile_interval();
+                let mut pass_at = Instant::now() + every;
                 while !stop.load(Ordering::Acquire) {
                     if Instant::now() >= next {
                         next = Instant::now() + Duration::from_millis(500);
@@ -211,6 +305,7 @@ impl Catalog {
                                 reconnect.extend(offline.difference(&missing).cloned());
                                 if missing.difference(&offline).next().is_some() {
                                     dirty = Some(Instant::now());
+                                    cause = Cause::Offline;
                                     all = true;
                                 }
                                 offline = missing;
@@ -222,6 +317,7 @@ impl Catalog {
                                     coverage.set(p, false);
                                     let _ = backend.unwatch(p);
                                     dirty = Some(Instant::now());
+                                    cause = Cause::Offline;
                                     all = true;
                                     false
                                 }
@@ -236,12 +332,6 @@ impl Catalog {
                             }
                         }
                     }
-                    if Instant::now() >= reconcile {
-                        cat.dirty.gap();
-                        dirty.get_or_insert_with(Instant::now);
-                        all = true;
-                        reconcile = Instant::now() + Duration::from_secs(900);
-                    }
                     let _ = recv.recv_timeout(Duration::from_millis(80));
                     // Let a burst (a build, a checkout) settle first.
                     let settled = changes.lock().ok().and_then(|mut c| {
@@ -250,6 +340,7 @@ impl Catalog {
                             .then(|| std::mem::take(&mut *c))
                     });
                     if let Some(c) = settled {
+                        cat.trigger(|t| t.batches += 1);
                         if c.everything {
                             // A backend error can also mean a dead subscription.
                             // Re-establish watches on the following root tick.
@@ -257,8 +348,7 @@ impl Catalog {
                                 coverage.set(&p, false);
                                 let _ = backend.unwatch(&p);
                             }
-                            all = true;
-                            dirty.get_or_insert_with(Instant::now);
+                            lost = Some(Instant::now());
                         }
                         if !c.discovery.is_empty() || !c.touched.is_empty() {
                             if projects.is_empty() || projects_at.elapsed() > Duration::from_secs(5)
@@ -274,6 +364,7 @@ impl Catalog {
                                 projects_at = Instant::now();
                             }
                             let mut touched = HashSet::new();
+                            let mut metadata = HashSet::new();
                             let mut removed = false;
                             for p in &c.touched {
                                 if let Some((_, id)) = owner(&projects, p) {
@@ -286,8 +377,12 @@ impl Catalog {
                                         touched.insert(id.clone());
                                     }
                                     Some((path, id)) if p != path => {
-                                        touched.insert(id.clone());
-                                        recheck.insert(id.clone());
+                                        if shown_metadata(path, p) {
+                                            touched.insert(id.clone());
+                                            recheck.insert(id.clone());
+                                        } else {
+                                            metadata.insert(id.clone());
+                                        }
                                     }
                                     // Something outside every project left (moved
                                     // or deleted): drop projects that went with
@@ -298,14 +393,29 @@ impl Catalog {
                                         removed = true;
                                     }
                                     _ => {
-                                        dirty.get_or_insert_with(Instant::now);
-                                        if let Ok(roots) = cat.visible_roots() {
-                                            match roots.iter().find(|r| p.starts_with(&r.path)) {
-                                                Some(r) => {
-                                                    scoped.insert(r.id.clone());
+                                        let root = cat.visible_roots().ok().and_then(|roots| {
+                                            roots
+                                                .into_iter()
+                                                .filter(|r| p.starts_with(&r.path))
+                                                .max_by_key(|r| r.path.as_os_str().len())
+                                                .map(|r| r.id)
+                                        });
+                                        // A folder that appeared may be a new
+                                        // project: list it soon.
+                                        let folder = fs::symlink_metadata(p)
+                                            .is_ok_and(|m| m.is_dir() && !linked(&m));
+                                        match root {
+                                            Some(id) if folder => {
+                                                if dirty.is_none() {
+                                                    cause = Cause::Outside;
                                                 }
-                                                None => all = true,
+                                                dirty.get_or_insert_with(Instant::now);
+                                                scoped.insert(id);
                                             }
+                                            Some(id) => {
+                                                deferred.insert(id);
+                                            }
+                                            None => deferred_all = true,
                                         }
                                     }
                                 }
@@ -317,10 +427,27 @@ impl Catalog {
                                     }
                                 }
                             }
+                            touched.retain(|id| !metadata.contains(id));
+                            // Never weaken a metadata mark to an ordinary one.
                             if !touched.is_empty() {
-                                let ids: Vec<String> = touched.into_iter().collect();
-                                cat.changed(ids.clone());
-                                changed(ids);
+                                if let Ok(marks) = cat.pending() {
+                                    for m in marks {
+                                        if m.reason == "metadata" && touched.remove(&m.id) {
+                                            metadata.insert(m.id);
+                                        }
+                                    }
+                                }
+                            }
+                            let mut ids = Vec::new();
+                            for (set, reason) in [(touched, "changed"), (metadata, "metadata")] {
+                                let set: Vec<String> = set.into_iter().collect();
+                                if !set.is_empty() && cat.mark_pending(&set, reason).is_ok() {
+                                    ids.extend(set);
+                                }
+                            }
+                            if !ids.is_empty() {
+                                cat.trigger(|t| t.marked += ids.len() as u64);
+                                pending(ids);
                             }
                         }
                     }
@@ -332,7 +459,7 @@ impl Catalog {
                                 Err(_) => {
                                     recheck.remove(&id);
                                     // Deleted: drop it without a scan. Replaced
-                                    // or unreadable: let the root decide.
+                                    // or unreadable: the pass decides.
                                     let gone = projects
                                         .iter()
                                         .find(|(_, i)| *i == id)
@@ -347,8 +474,10 @@ impl Catalog {
                                             }
                                         }
                                         _ => {
-                                            dirty.get_or_insert_with(Instant::now);
-                                            all = true;
+                                            let _ = cat.mark_pending(
+                                                std::slice::from_ref(&id),
+                                                "metadata",
+                                            );
                                         }
                                     }
                                 }
@@ -359,12 +488,15 @@ impl Catalog {
                         }
                     }
                     // Rescans the watcher starts are rate-limited: a busy
-                    // tree (assets moving, builds) is reconciled at most once
-                    // per interval, with the latest changes.
+                    // tree is rescanned at most once per interval.
                     if dirty.is_some_and(|t| t.elapsed() >= Duration::from_millis(250))
                         && last_scan.is_none_or(|t| t.elapsed() >= gap)
                     {
                         last_scan = Some(Instant::now());
+                        cat.trigger(|t| match cause {
+                            Cause::Outside => t.scans_outside += 1,
+                            Cause::Offline => t.scans_offline += 1,
+                        });
                         let target = if all || scoped.len() != 1 {
                             None
                         } else {
@@ -387,14 +519,20 @@ impl Catalog {
                                 all = false;
                             }
                             Ok(_) => {
+                                match &target {
+                                    Some(id) => {
+                                        deferred.remove(id);
+                                    }
+                                    None => {
+                                        deferred.clear();
+                                        deferred_all = false;
+                                        reconnect.clear();
+                                    }
+                                }
                                 dirty = None;
                                 scoped.clear();
                                 all = false;
-                                recheck.clear();
                                 projects.clear();
-                                if target.is_none() {
-                                    reconnect.clear();
-                                }
                             }
                         }
                     } else if dirty.is_none() && !reconnect.is_empty() {
@@ -406,10 +544,91 @@ impl Catalog {
                                 }) {
                                     return false;
                                 }
+                                cat.trigger(|t| t.scans_reconnect += 1);
                                 matches!(cat.scan(Some(id.clone()), false, &*progress),
                                     Err(e) if e.starts_with("Catalog busy"))
                             });
                         }
+                    }
+                    // The scheduled pass, or a prompt reconciliation after
+                    // lost events (once their watches are back). A burst
+                    // settles into pending marks first, so the pass does not
+                    // take an unsettled change for a lost one (for at most
+                    // 30 s of continuous writes).
+                    let unsettled = changes.lock().is_ok_and(|c| c.latest.is_some());
+                    let scheduled = Instant::now() >= pass_at
+                        && (!unsettled || pass_at.elapsed() >= Duration::from_secs(30));
+                    let lost_due = lost.is_some_and(|t| t.elapsed() >= Duration::from_millis(600));
+                    if scheduled || lost_due {
+                        let clock = Instant::now();
+                        // A waiting prompt scan joins this pass.
+                        if dirty.take().is_some() {
+                            if all {
+                                deferred_all = true;
+                            }
+                            deferred.extend(scoped.drain());
+                            all = false;
+                        }
+                        let extra: Vec<String> = if deferred_all {
+                            cat.visible_roots()
+                                .map(|r| r.into_iter().map(|r| r.id).collect())
+                                .unwrap_or_default()
+                        } else {
+                            deferred.iter().cloned().collect()
+                        };
+                        if !scheduled {
+                            cat.trigger(|t| t.scans_lost += 1);
+                        }
+                        let marked = cat.reconcile(&*progress, &extra);
+                        let handled = match marked {
+                            Err(e) if e.starts_with("Catalog busy") => false,
+                            Err(message) => {
+                                progress(ScanEvent {
+                                    outcome: ScanOutcome::Partial,
+                                    message,
+                                    ..Default::default()
+                                });
+                                true
+                            }
+                            Ok(ids) => {
+                                if !ids.is_empty() {
+                                    pending(ids);
+                                }
+                                true
+                            }
+                        };
+                        if handled {
+                            deferred.clear();
+                            deferred_all = false;
+                            projects.clear();
+                            lost = None;
+                        }
+                        if scheduled {
+                            cat.trigger(|t| t.passes += 1);
+                            // Busy: check again soon, still reporting what was handled.
+                            pass_at = Instant::now()
+                                + if handled {
+                                    every
+                                } else {
+                                    Duration::from_secs(2)
+                                };
+                            match cat.run_pending(&*progress) {
+                                Ok(ids) if !ids.is_empty() => {
+                                    cat.trigger(|t| {
+                                        t.emits += 1;
+                                        t.emitted += ids.len() as u64;
+                                    });
+                                    changed(ids);
+                                }
+                                Ok(_) => {}
+                                Err(_) => pass_at = Instant::now() + Duration::from_secs(2),
+                            }
+                        } else if !handled {
+                            // Busy: try again on the next loop after a short wait.
+                            thread::sleep(Duration::from_millis(200));
+                        }
+                        let ms = clock.elapsed().as_millis() as u64;
+                        cat.trigger(|t| t.pass_ms += ms);
                     }
                 }
             })
@@ -494,5 +713,10 @@ mod tests {
         assert!(!directory_hint(
             &Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(root.path().into())
         ));
+        // A listing hint is not a change: nothing is queued for the pass.
+        let changes = Mutex::new(Changes::default());
+        collect(&callback, &changes, Ok(hint));
+        let c = changes.lock().unwrap();
+        assert!(c.touched.is_empty() && c.discovery.is_empty() && c.latest.is_none());
     }
 }

@@ -1,26 +1,27 @@
-# Projectarium: review and gap-closing hand-off
+# Projectarium · PA-8.10 session prompt
 
-Open a new session in `C:/Projects/projectarium` and paste the prompt below. The previous M1 brief is in Git history.
+Copy the text below into a new session in the Projectarium workspace.
 
 ---
 
-> You are the lead for a review and gap-closing round on Projectarium, a Windows-first Tauri 2 + React + Rust desktop app for finding development projects and reclaiming disk space. Use a team of subagents.
->
-> **Read first:** `AGENTS.md` (main objectives and boundaries), `docs/plan.md`, `docs/status.md` (latest sections at the end), `docs/indexing-rules.md`, `docs/indexing.md`, `docs/issues.yaml`, `docs/lessons.yaml`. Use the project-docs skill at kickoff and close.
->
-> **Phase 1: evaluate against the goals (read-only, parallel).** Start four reviewers at once. Each writes findings to `docs/reviews/2026-12-gaps/<area>.md` with evidence (file and line, test name, or measured timing) and a severity. No code changes in this phase.
->
-> 1. *Reclaim space.* For each common ecosystem (npm, Yarn, pnpm, Cargo, Python venv/conda/uv, Next.js including `distDir` and Next 16 `dev` output, Vite, .NET `bin`/`obj`, Gradle, CMake, Unity, Unreal, Godot, Flutter), build a disposable fixture that mimics what the real tool writes, including links and hard links. Run Clean and Deep clean reviews through the catalog API. Record what is offered, its size, how long the review takes, and anything that blocks it. A large regenerable folder that is not offered is a gap.
-> 2. *Never lose user work.* Review `catalog/src/trees.rs`, `catalog/src/quarantine.rs`, `catalog/src/actions.rs` and `preview/src`. Confirm that deletion never follows a link, never removes tracked files, `.env` and similar files, nested repositories or cloud placeholders, and always revalidates the reviewed tree. Try to break it with fixtures (a junction pointing outside the project, a file changed between review and confirm, a tracked file inside `node_modules`).
-> 3. *Find projects fast.* Generate a synthetic tree of 300+ projects with nested folders, tool folders (`.agents`, `.claude`, skills), submodules, package caches and README-only subfolders. Time first scan, restart with nothing changed, and restart after one change (`verification/index-bench.mjs`). Check the listed projects against `docs/indexing-rules.md` sections 2 and 3.
-> 4. *Usability.* Drive the app through `verification/walk.mjs` and screenshots. Check the Clean and Deep clean dialogs, the indexing panel, right-click actions and error text. Flag anything that makes a typical cleanup take more than one review and one confirmation, or that hides why something is not offered.
->
-> **Phase 2: triage.** Merge the findings into `docs/issues.yaml` (new IDs after the last one), ranked by the order of objectives in `AGENTS.md`. Pick the top gaps that fit one round. Split them into work packages with **disjoint file ownership** and write that split into `docs/plan.md` before any edits.
->
-> **Phase 3: fix (parallel).** Give each package to one subagent with its own files, a failing test or measurement to make pass, and the boundaries from `AGENTS.md`. Subagents add deterministic Rust tests with synthetic fixtures (real Git where Git matters) and update `docs/indexing-rules.md` for any rule they change. Raise `catalog::RULES` if discovery changes. The lead alone edits shared types in `model/`, migrations and the justfile.
->
-> **Phase 4: integrate and verify.** Run `cargo fmt --all --check`, Clippy with `-D warnings`, the full workspace tests, the UI build, and all 13 app walks listed in `CLAUDE.md`. Re-measure every timing from phase 1 that a fix touched. Update status, plan, issues and lessons with what actually ran.
->
-> **Boundaries.** Never clean, archive or remove anything in a real project. Read-only checks of a real project are allowed only when the owner names it. Do not commit or push unless asked. Do not stop the owner's running app (`target\debug`, port 1420); build into `target/pa81` and test into `target/pa81t`.
->
-> **Report back:** a short summary that leads with the space a typical project now frees and what still blocks it, then each fixed gap with its before and after, the gaps left for later, and anything not verified.
+Lead PA-8.10 for Projectarium, a Windows-first Tauri 2, React and Rust app. Help people find older development projects and reclaim the most space in one review and one confirmation. Keep their work safe, show saved results immediately and keep the desktop steady while background work runs. Use a team of subagents. Measure first, implement, then verify.
+
+Read `AGENTS.md`, `docs/index.yaml`, the latest sections of `docs/plan.md` and `docs/status.md`, `docs/indexing-rules.md`, `docs/indexing.md`, `docs/contract.md`, `docs/issues.yaml` and `docs/lessons.yaml`. Use project-docs at kickoff and close and bdd-gherkin-feature-author for observable changes. Inspect staged, unstaged and untracked work and preserve it. Confirm disjoint ownership in the PA-8.10 plan before parallel edits. The lead owns shared types, migrations, the justfile and integration.
+
+## First reproduce and measure
+
+1. Trace startup, unchanged idle through a scheduled pass, a burst of writes, one nested edit, cleanup and restart. Follow watcher notifications through catalog, desktop listeners, activity, sizing and review warming. Record trigger counts, cache misses and reasons, directory walks, Git launches and wall time. Separate waiting from actual work. Use synthetic real-Git fixtures, a single checkout root, the 51-project bench and a 40,000-file dependency tree. Include a lost watcher event, offline change, external hard link and journal gap. Determine exactly when a cheap change check escalates.
+2. Reproduce both panes moving in the native desktop. Capture coordinates of adjacent content through checking, Pause, Resume checks, changing percentages, completion and errors. Repeat at narrow and wide windows and increased text scale. The previous grid test missed these transitions.
+3. Compare against PA-8.9 Windows debug results. Unchanged restart took 116 ms for 51 projects, one edit 290 ms and initial checks 11.1 s with 596 Git launches. Deep clean preparation for 35 projects took 8.7 s cold and 186 ms warm. Desktop Clean took 11.1 s to prepare and 75.9 s through completion. Confirmation alone launched 136 Git processes for four small projects in each mode. Run `just startup-speed`, `just inventory-speed`, `just review-speed` and `just confirmation-speed` serially for comparable results.
+
+## Implement and verify
+
+- **PA-I66 and PA-I67.** Immediately invalidate unsafe evidence and mark changed checkouts pending. Coalesce ordinary events until the next scheduled or manual scan. Avoid immediate activity, sizing or discovery loops after edits and cleanup. Update remaining estimates in the database from receipts once, including partial success and already absent folders. Keep failures and unchecked choices. Reconcile pending work across restart. Measure before choosing a slower cadence. Preserve explicit refresh, safe fallbacks and prompt protection against stale actions.
+- **PA-I58.** Remove duplicate Git work within each live inspection. Retain independent final Git, identity, eligibility and tree checks. Stored estimates may be old. Never authorize deletion from a timestamp. Preserve whole generated folders, link boundaries, tracked files, protected data and database companions under the current rules. Recheck mixed absent selections, changed files, junctions and Windows path separators.
+- **PA-I64.** Reserve space for the largest allowed controls and text in each state. Assert stable positions at fixed viewport and scale without clipping or hiding actions.
+- **PA-I68.** Add one quick filter for older projects with the most potential space to reclaim. Use the configured inactivity threshold and saved Clean and Deep clean estimates. Sort largest first, show which scope the estimate represents and avoid double counting. Handle stale, unknown and blocked candidates explicitly. Opening the filter should start no reviews.
+- **PA-I69.** Try focusing the right-clicked row and showing its details when the menu opens. Preserve checked batch members and make action scope clear. Verify keyboard invocation, dismissal and single versus batch behavior.
+
+Use only disposable fixtures outside user roots for mutations. Only inspect a real project read-only when explicitly named by the owner. Never run project code or package managers on a user project. Keep evidence synthetic. Leave the owner’s app, `target/debug` and port 1420 alone. Build into `target/pa81` and test and lint into `target/pa81t`. Do not commit or push.
+
+Run deterministic Rust and real-Git tests, formatting, all-target workspace Clippy with warnings denied, full workspace tests, UI and isolated desktop/CLI builds, all 13 walks from `CLAUDE.md` with `PA_FIXTURE_BIN=target/pa81/debug` and `just absent-check`. Add regression walks for both panes, scheduling, filter and menu. Update indexing rules for behavior changes and raise `catalog::RULES` if discovery changes. Repeat affected timings and validate project docs. Report space offered, remaining blockers, scan frequency, before/after timings, safety checks and anything unverified. Keep the next recommendation tied to measurements.

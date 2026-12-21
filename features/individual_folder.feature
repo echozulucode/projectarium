@@ -26,11 +26,10 @@ Feature: Include an individual folder as a project
     Then the previous project is unavailable
     And the replacement cannot be archived under the old identity
 
-  Scenario: Preserve artwork without moving the original
+  Scenario: Archive an artwork folder
     Given I have included an individual artwork folder
-    When I confirm its full archive and restore a separate copy
-    Then the restored artwork matches the original
-    And forgetting the project leaves the original untouched
+    When I archive it and restore the ZIP to a separate folder
+    Then the restored artwork matches the original files
 
   Scenario: Find old creative work
     Given an individual project contains only artwork older than my threshold

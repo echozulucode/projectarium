@@ -1,7 +1,12 @@
+@legacy
 Feature: Quarantining reviewed artifacts
   As a developer
   I want to review the generated folders or files that will move
   So that new or protected work remains in place
+
+  Legacy: the desktop no longer moves cleanup output into quarantine. Clean
+  deletes build output and Deep clean uses the Recycle Bin. These scenarios
+  cover the engine path and finding output moved by earlier versions.
 
   Scenario: Deliberate selection
     Given a local checkout has verified build output

@@ -45,3 +45,8 @@
   background: currentColor;
   opacity: 0.15;
 }
+.folder-menu-scope {
+  padding: 4px 9px 2px;
+  color: var(--muted);
+  font-size: 11px;
+}

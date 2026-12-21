@@ -1,17 +1,24 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { invoke } from "@tauri-apps/api/core";
-import { Copy, FolderOpen, Sparkles, Trash2 } from "lucide-react";
+import { invoke } from "./ipc";
+import { Archive, Copy, FolderOpen, Sparkles, Trash2 } from "lucide-react";
 import type { Project } from "./main";
 import "./FolderMenu.css";
 
 type Props = {
   rows: Project[];
   roots: { root: { id: string; path: string }; last: { outcome: string } }[];
-  /** Opens the Clean or Deep clean review for a project. */
-  onClean?: (id: string, mode: "artifacts" | "squeaky") => void;
-  /** Why a project can't be cleaned right now, or nothing when it can. */
-  cleanBlocked?: (id: string) => string | undefined;
+  /** Opens the Clean or Deep clean review for these projects. */
+  onClean?: (ids: string[], mode: "artifacts" | "squeaky") => void;
+  /** Why these projects can't be cleaned right now, or nothing when they can. */
+  cleanBlocked?: (ids: string[]) => string | undefined;
+  /** The menu opened on a project: focus it and show its details. */
+  onOpen?: (id: string) => void;
+  /** The projects an action applies to: the checked group when the project
+   * belongs to it, otherwise the project alone. */
+  scope?: (id: string) => string[];
+  /** Opens the archive review for these projects. */
+  onArchive?: (ids: string[]) => void;
 };
 type Target = {
   id: string;
@@ -24,10 +31,20 @@ type Target = {
 const selector =
   "[data-checkout],[data-include],[data-location],[data-folder-id]";
 
-export function FolderMenu({ rows, roots, onClean, cleanBlocked }: Props) {
+export function FolderMenu({
+  rows,
+  roots,
+  onClean,
+  cleanBlocked,
+  onOpen,
+  scope,
+  onArchive,
+}: Props) {
   const [target, setTarget] = useState<Target>();
   const [error, setError] = useState("");
   const menu = useRef<HTMLDivElement>(null);
+  const opened = useRef(onOpen);
+  opened.current = onOpen;
   const root = target?.location
     ? roots.find((r) => r.root.id === target.id)
     : undefined;
@@ -36,6 +53,10 @@ export function FolderMenu({ rows, roots, onClean, cleanBlocked }: Props) {
       ? rows.find((r) => r.candidate.id === target.id)
       : undefined;
   const path = root?.root.path ?? project?.candidate.path;
+  const targets = project
+    ? (scope?.(project.candidate.id) ?? [project.candidate.id])
+    : [];
+  const batch = targets.length > 1;
   const unavailable =
     (!!root && root.last.outcome !== "complete") || !!project?.stale;
 
@@ -53,6 +74,9 @@ export function FolderMenu({ rows, roots, onClean, cleanBlocked }: Props) {
       const pointer =
         event instanceof MouseEvent && (event.clientX || event.clientY);
       setError("");
+      // Focus the project the menu is for and show its details. Checked
+      // projects stay checked.
+      if (data.location === undefined) opened.current?.(id);
       setTarget({
         anchor,
         id,
@@ -107,15 +131,27 @@ export function FolderMenu({ rows, roots, onClean, cleanBlocked }: Props) {
       if (!(e.target instanceof Node && menu.current?.contains(e.target)))
         dismiss();
     }
+    // Showing the project's details can scroll the details pane; only a
+    // scroll that moves the menu's project dismisses the menu.
+    function scrolled(e: Event) {
+      const node = e.target;
+      if (
+        node === document ||
+        (node instanceof Node &&
+          !menu.current?.contains(node) &&
+          node.contains(target!.anchor))
+      )
+        dismiss();
+    }
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("focusin", outside, true);
-    document.addEventListener("scroll", outside, true);
+    document.addEventListener("scroll", scrolled, true);
     window.addEventListener("resize", dismiss);
     window.addEventListener("blur", dismiss);
     return () => {
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("focusin", outside, true);
-      document.removeEventListener("scroll", outside, true);
+      document.removeEventListener("scroll", scrolled, true);
       window.removeEventListener("resize", dismiss);
       window.removeEventListener("blur", dismiss);
     };
@@ -195,30 +231,59 @@ export function FolderMenu({ rows, roots, onClean, cleanBlocked }: Props) {
       {project && onClean && (
         <>
           <div className="folder-menu-separator" role="separator" />
+          <div className="folder-menu-scope" data-testid="menu-scope">
+            {batch
+              ? "Cleanup applies to " + targets.length + " checked projects"
+              : "Cleanup applies to this project only"}
+          </div>
           {(
             [
-              ["artifacts", "clean-folder", "Clean…", Sparkles],
-              ["squeaky", "deep-clean-folder", "Deep clean…", Trash2],
+              ["artifacts", "clean-folder", "Clean", Sparkles],
+              ["squeaky", "deep-clean-folder", "Deep clean", Trash2],
             ] as const
           ).map(([mode, test, label, Icon]) => {
-            const blocked = cleanBlocked?.(project.candidate.id);
+            const blocked = cleanBlocked?.(targets);
             return (
               <button
                 key={mode}
                 role="menuitem"
                 tabIndex={-1}
                 data-testid={test}
+                data-targets={targets.length}
                 disabled={!!blocked}
                 title={blocked}
                 onClick={() => {
                   setTarget(undefined);
-                  onClean(project.candidate.id, mode);
+                  onClean(targets, mode);
                 }}
               >
-                <Icon aria-hidden /> {label}
+                <Icon aria-hidden />{" "}
+                {batch
+                  ? label + " " + targets.length + " checked projects…"
+                  : label + " this project…"}
               </button>
             );
           })}
+          {onArchive && (
+            <button
+              role="menuitem"
+              tabIndex={-1}
+              data-testid="archive-folder"
+              disabled={unavailable}
+              title={
+                unavailable ? "Refresh this location first." : undefined
+              }
+              onClick={() => {
+                setTarget(undefined);
+                onArchive(targets);
+              }}
+            >
+              <Archive aria-hidden />{" "}
+              {batch
+                ? "Archive " + targets.length + " checked projects…"
+                : "Archive this project…"}
+            </button>
+          )}
         </>
       )}
       {error && <div role="alert">{error}</div>}

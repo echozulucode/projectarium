@@ -2,6 +2,18 @@ use catalog::Catalog;
 use model::*;
 use std::{fs, path::Path, process::Command};
 
+/// PA-I72: a change after review stops the affected items on their own.
+/// Either the run is refused, or every changed item reports a problem.
+fn stopped(result: Result<model::ActionReceipt, String>) -> bool {
+    match result {
+        Err(_) => true,
+        Ok(r) => r
+            .items
+            .iter()
+            .any(|i| matches!(i.status.as_str(), "blocked" | "partial")),
+    }
+}
+
 fn git(path: &Path, args: &[&str]) {
     let mut command = Command::new("git");
     for (k, _) in std::env::vars_os() {
@@ -199,21 +211,25 @@ mod quarantine_tests {
         assert!(path.join(LOCK).exists());
     }
     #[test]
-    fn new_file_or_index_drift_invalidates_review() {
+    fn index_drift_invalidates_review_but_a_tool_write_is_part_of_the_folder() {
         let (_t, c, id, path) = fixture();
         let r = reviewed(&c, &id);
-        fs::write(path.join("target/new"), "new").unwrap();
-        assert!(c
-            .apply_cleanup(r.plan.operation_id, r.phrase, |_, _, _| {})
-            .is_err());
-        assert!(path.join(LOCK).exists());
-        assert_eq!(fs::read_to_string(path.join("target/new")).unwrap(), "new");
-        let r = reviewed(&c, &id);
         git(&path, &["add", "-f", "--", LOCK]);
-        assert!(c
-            .apply_cleanup(r.plan.operation_id, r.phrase, |_, _, _| {})
-            .is_err());
+        assert!(super::stopped(c.apply_cleanup(
+            r.plan.operation_id,
+            r.phrase,
+            |_, _, _| {}
+        )));
         assert!(path.join(LOCK).exists());
+        git(&path, &["rm", "-q", "--cached", "--", LOCK]);
+        // PA-I71: the build tool writes inside its own folder after the
+        // review. It is still the same recognized folder, so it is moved
+        // whole, including the new file.
+        let r = reviewed(&c, &id);
+        fs::write(path.join("target/new"), "new").unwrap();
+        c.apply_cleanup(r.plan.operation_id, r.phrase, |_, _, _| {})
+            .unwrap();
+        assert!(!path.join("target").exists());
     }
 
     #[test]
@@ -403,16 +419,22 @@ mod squeaky_tests {
     }
 
     #[test]
-    fn squeaky_rule_change_invalidates_whole_review() {
+    fn squeaky_rule_change_keeps_only_the_files_it_unignores() {
         let (_tmp, c, id, root) = fixture();
         let review = reviewed(&c, id, &root);
         fs::write(root.join("nested/.gitignore"), "!scratch.tmp\n!build.log\n").unwrap();
-        assert!(c
-            .apply_cleanup(review.plan.operation_id, review.phrase, |_, _, _| {})
-            .is_err());
+        assert!(super::stopped(c.apply_cleanup(
+            review.plan.operation_id,
+            review.phrase,
+            |_, _, _| {}
+        )));
+        // PA-I72: only the files the new rule keeps stay; the others go.
         for entry in review.plan.entries {
-            assert!(entry.source.exists());
-            assert!(!entry.destination.exists());
+            let kept = entry.source.starts_with(root.join("nested"))
+                && (entry.source.ends_with("scratch.tmp") || entry.source.ends_with("build.log"));
+            if kept {
+                assert!(entry.source.exists() && !entry.destination.exists());
+            }
         }
     }
 
@@ -515,21 +537,20 @@ mod folder_cleanup {
         let next = cat
             .cleanup_options(vec![id], PreviewMode::Artifacts)
             .unwrap();
-        fs::write(path.join(".venv/personal.txt"), "keep").unwrap();
-        assert!(cat
-            .delete_artifacts(
-                next.operation_id,
-                vec![next.entries[0].id.clone()],
-                true,
-                None,
-                |_, _, _| {}
-            )
-            .is_err());
-        assert!(path.join(".venv/personal.txt").exists());
+        // A keep marker added after the review still protects the folder.
+        fs::write(path.join(".venv/.projectarium-keep"), "").unwrap();
+        assert!(super::stopped(cat.delete_artifacts(
+            next.operation_id,
+            vec![next.entries[0].id.clone()],
+            true,
+            None,
+            |_, _, _| {}
+        )));
+        assert!(path.join(".venv/.projectarium-keep").exists());
     }
 
     #[test]
-    fn permanent_cleanup_stops_on_late_tracking_and_shared_or_replaced_members() {
+    fn permanent_cleanup_stops_only_the_item_that_became_tracked_or_locked() {
         for change in ["tracked", "hardlink", "replacement", "locked"] {
             use std::os::windows::fs::OpenOptionsExt;
             let (_temp, cat, id, path) = fixture(true);
@@ -570,13 +591,24 @@ mod folder_cleanup {
                 })
                 .unwrap();
             drop(lock.borrow_mut().take());
-            assert_eq!(receipt.items[0].status, "blocked", "{change}: {receipt:?}");
-            assert_eq!(receipt.items[1].status, "skipped");
-            assert!(receipt
-                .items
-                .iter()
-                .all(|i| i.deleted_bytes == 0 && i.reclaimed_bytes == 0));
-            assert!(file.exists() && path.join(".venv/Scripts/python.exe").exists());
+            // PA-I72: each item stands alone. Tracking and a locked file
+            // stop the changed folder; a rewritten or hard-linked member of
+            // a generated folder does not (the link loses only this name).
+            let stops = matches!(change, "tracked" | "locked");
+            assert_eq!(
+                receipt.items[0].status,
+                if stops { "blocked" } else { "deleted" },
+                "{change}: {receipt:?}"
+            );
+            assert_eq!(receipt.items[1].status, "deleted", "{change}: {receipt:?}");
+            if stops {
+                assert!(file.exists() && receipt.items[0].deleted_bytes == 0);
+            } else {
+                assert!(!file.exists());
+            }
+            if change == "hardlink" {
+                assert!(path.join("outside").is_file());
+            }
         }
     }
 
@@ -668,15 +700,15 @@ mod folder_cleanup {
         assert!(submit(vec![chosen], true).is_err());
         assert!(path.join(".venv").is_dir());
         let next = options(PreviewMode::Artifacts);
+        // A file staged inside the folder after the review still stops it.
         fs::write(path.join(".venv/notes.txt"), "new work").unwrap();
-        assert!(cat
-            .confirm_artifacts(
-                next.operation_id,
-                vec![next.entries[0].id.clone()],
-                true,
-                |_, _, _| {}
-            )
-            .is_err());
+        git(&path, &["add", "-f", ".venv/notes.txt"]);
+        assert!(super::stopped(cat.confirm_artifacts(
+            next.operation_id,
+            vec![next.entries[0].id.clone()],
+            true,
+            |_, _, _| {}
+        )));
         assert!(path.join(".venv/notes.txt").exists());
     }
     #[test]
@@ -707,11 +739,10 @@ mod folder_cleanup {
             )
         };
         let first = draft();
-        // node_modules is one folder: a change inside it stops the batch.
+        // node_modules is one folder: a tool writing inside it after the
+        // review does not stop the batch (PA-I71).
         fs::write(path.join("node_modules/late.js"), "x").unwrap();
-        assert!(confirm(first).is_err());
-        assert!(path.join(".venv").is_dir() && path.join("node_modules").is_dir());
-        let result = confirm(draft()).unwrap();
+        let result = confirm(first).unwrap();
         assert_eq!(result.items.len(), 2);
         assert!(result.items.iter().all(|item| item.status == "quarantined"));
         assert_eq!(fs::read_to_string(file).unwrap(), format!("{lock} "));
@@ -866,7 +897,9 @@ mod folder_cleanup {
     }
     #[test]
     fn reject_late_file_keep_or_tracking_before_first_move() {
-        for change in ["new", "keep", "staged", "tracked", "rule"] {
+        // PA-I71: a new file or a removed rule no longer stops a recognized
+        // folder before the first move; it is part of the whole folder.
+        for change in ["keep", "staged", "tracked"] {
             let (_temp, cat, id, path) = fixture(true);
             let approval = review(&cat, &id);
             match change {
@@ -881,10 +914,12 @@ mod folder_cleanup {
                     }
                 }
             }
-            assert!(cat
-                .apply_cleanup(approval.plan.operation_id, approval.phrase, |_, _, _| {})
-                .is_err());
-            assert!(path.join(".venv/Scripts/python.exe").is_file());
+            assert!(super::stopped(cat.apply_cleanup(
+                approval.plan.operation_id,
+                approval.phrase,
+                |_, _, _| {}
+            )));
+            // PA-I72: the unaffected environment still goes.
             assert!(path.join("node_modules/demo/index.js").is_file());
             let plan = cat
                 .cleanup_options(vec![id], PreviewMode::Artifacts)
@@ -932,9 +967,11 @@ mod folder_cleanup {
         };
         let review = choose();
         fs::write(path.join("generated/build.log"), "new").unwrap();
-        assert!(cat
-            .apply_cleanup(review.plan.operation_id, review.phrase, |_, _, _| {})
-            .is_err());
+        assert!(super::stopped(cat.apply_cleanup(
+            review.plan.operation_id,
+            review.phrase,
+            |_, _, _| {}
+        )));
         let review = choose();
         let receipt = cat
             .apply_cleanup(review.plan.operation_id, review.phrase, |_, _, _| {})
@@ -981,14 +1018,17 @@ mod folder_cleanup {
         fs::write(path.join("draft.txt"), "newer local edit").unwrap();
         let approved = review(&cat, &id);
         git(&path, &["add", "-f", "node_modules/demo/index.js"]);
-        assert!(cat
-            .apply_cleanup(approved.plan.operation_id, approved.phrase, |_, _, _| {})
-            .is_err());
+        assert!(super::stopped(cat.apply_cleanup(
+            approved.plan.operation_id,
+            approved.phrase,
+            |_, _, _| {}
+        )));
         let plan = cat
             .cleanup_options(vec![id], PreviewMode::Artifacts)
             .unwrap();
-        assert_eq!(plan.entries.len(), 1, "{plan:?}");
-        assert!(plan.entries[0].source.ends_with(".venv"));
+        // PA-I72: the unaffected environment went in the same run.
+        assert!(plan.entries.is_empty(), "{plan:?}");
+        assert!(!path.join(".venv").exists());
         assert!(path.join("node_modules/demo/index.js").exists());
         assert_eq!(
             fs::read(path.join("draft.txt")).unwrap(),
@@ -1013,7 +1053,17 @@ mod folder_cleanup {
             .entries
             .iter()
             .any(|e| e.directory && e.source.ends_with("target")));
+        // A blob left from staging twice is not history (PA-I72).
         git(&path, &["hash-object", "-w", "draft.txt"]);
+        for mode in [PreviewMode::Artifacts, PreviewMode::Squeaky] {
+            let plan = cat.cleanup_options(vec![id.clone()], mode).unwrap();
+            assert!(!plan.entries.is_empty(), "{mode:?}: {:?}", plan.exclusions);
+        }
+        // A commit whose branch is gone is history the review cannot see.
+        git(&path, &["add", "draft.txt"]);
+        git(&path, &["commit", "-qm", "lost"]);
+        git(&path, &["update-ref", "-d", "HEAD"]);
+        git(&path, &["rm", "-q", "--cached", "draft.txt"]);
         for mode in [PreviewMode::Artifacts, PreviewMode::Squeaky] {
             let plan = cat.cleanup_options(vec![id.clone()], mode).unwrap();
             assert!(plan.entries.is_empty());

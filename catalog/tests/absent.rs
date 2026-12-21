@@ -151,7 +151,15 @@ fn mixed_absence_rechecks_remaining_selection() {
         }
         let result = cat.confirm_cleanup(plan.operation_id, selected.clone(), vec![], |_, _, _| {});
         if changed {
-            assert!(result.is_err(), "{result:?}");
+            // PA-I72: the kept folder stops only itself.
+            let receipt = result.unwrap();
+            assert_absent(&receipt);
+            let venv = receipt
+                .items
+                .iter()
+                .find(|i| i.entry.source.ends_with(".venv"))
+                .unwrap();
+            assert_eq!(venv.status, "blocked", "{receipt:?}");
             assert!(app.join(".venv/.projectarium-keep").exists());
         } else {
             let receipt = result.unwrap();
@@ -192,9 +200,26 @@ fn checkout_replacement_and_dangling_junction_are_never_absence() {
             fs::rename(&app, &removed).unwrap();
             fs::create_dir(&app).unwrap();
         }
-        assert!(cat
-            .confirm_cleanup(plan.operation_id, selected, vec![], |_, _, _| {})
-            .is_err());
+        // Neither counts as already gone, and nothing is deleted (PA-I72:
+        // reported on its own, or the whole run refused).
+        match cat.confirm_cleanup(plan.operation_id, selected, vec![], |_, _, _| {}) {
+            Err(_) => {}
+            Ok(r) => assert!(
+                r.items
+                    .iter()
+                    .all(|i| i.status == "blocked" && i.deleted_bytes == 0),
+                "{r:?}"
+            ),
+        }
+        let kept = if junction { "moved" } else { "removed" };
+        assert!(
+            tmp.path().join(kept).join("node_modules").exists()
+                || tmp.path().join(kept).join("demo").exists()
+                || fs::read_dir(tmp.path().join(kept))
+                    .unwrap()
+                    .next()
+                    .is_some()
+        );
     }
 }
 #[test]
@@ -242,7 +267,7 @@ fn restarted_inventory_accepts_absence_after_review() {
 }
 
 #[test]
-fn absent_ignored_file_cannot_be_reported_as_generated_output() {
+fn an_accepted_file_already_gone_is_done() {
     let tmp = tempfile::tempdir_in(fixture_base()).unwrap();
     let (cat, app, id) = fixture(tmp.path());
     fs::write(app.join("extra.tmp"), b"data").unwrap();
@@ -250,7 +275,11 @@ fn absent_ignored_file_cannot_be_reported_as_generated_output() {
     let selected = ids(&plan, |e| e.source.ends_with("extra.tmp"));
     assert_eq!(selected.len(), 1, "{plan:?}");
     fs::rename(app.join("extra.tmp"), tmp.path().join("removed")).unwrap();
-    assert!(cat
+    // PA-I72: an accepted file that is already gone is simply done.
+    let receipt = cat
         .confirm_cleanup(plan.operation_id, selected.clone(), selected, |_, _, _| {})
-        .is_err());
+        .unwrap();
+    assert_eq!(receipt.items.len(), 1);
+    assert_eq!(receipt.items[0].status, "already_absent");
+    assert!(tmp.path().join("removed").is_file());
 }

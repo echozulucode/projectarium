@@ -753,3 +753,105 @@ pub fn cache_stamps(db: &Path) -> Res<std::collections::HashMap<CheckoutId, Vec<
     }
     Ok(result)
 }
+
+// Projects whose saved activity, sizes or catalog details are out of date and
+// wait for the next scheduled or explicit pass. Created on first use, like
+// `analysis`, so older catalogs need no migration. A pending mark never
+// authorizes an action: reviews and confirmation keep their own live checks.
+fn pending_table(c: &Connection) -> Res<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pending(checkout TEXT PRIMARY KEY, since INTEGER NOT NULL, latest INTEGER NOT NULL, reason TEXT NOT NULL)",
+    )
+    .map_err(err)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Mark projects pending and return the mark time (Unix ms). An existing
+/// mark keeps its first time; the latest time and reason move forward,
+/// except that a plain change never downgrades a pending `metadata` recheck.
+pub fn pending_add(db: &Path, checkouts: &[String], reason: &str) -> Res<i64> {
+    let at = now_ms();
+    if checkouts.is_empty() {
+        return Ok(at);
+    }
+    let mut c = open(db)?;
+    pending_table(&c)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
+    for id in checkouts {
+        tx.execute(
+            "INSERT INTO pending VALUES(?1,?2,?2,?3) ON CONFLICT(checkout) DO UPDATE SET latest=max(latest,excluded.latest),reason=CASE WHEN reason='metadata' AND excluded.reason='changed' THEN reason ELSE excluded.reason END",
+            params![id, at, reason],
+        )
+        .map_err(err)?;
+    }
+    tx.commit().map_err(err)?;
+    Ok(at)
+}
+
+/// Pending projects: id, first and latest mark (Unix ms) and latest reason.
+pub fn pending_list(db: &Path) -> Res<Vec<(CheckoutId, i64, i64, String)>> {
+    let c = open(db)?;
+    pending_table(&c)?;
+    let mut q = c
+        .prepare("SELECT checkout,since,latest,reason FROM pending WHERE checkout IN (SELECT checkout FROM projects) ORDER BY since,checkout")
+        .map_err(err)?;
+    let rows = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    Ok(rows)
+}
+
+/// Clear marks a pass has handled. A mark whose latest change came after
+/// `through` (Unix ms, taken before the pass started) stays pending.
+pub fn pending_clear(db: &Path, checkouts: &[String], through: i64) -> Res<()> {
+    if checkouts.is_empty() {
+        return Ok(());
+    }
+    let mut c = open(db)?;
+    pending_table(&c)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
+    for id in checkouts {
+        tx.execute(
+            "DELETE FROM pending WHERE checkout=? AND latest<=?",
+            params![id, through],
+        )
+        .map_err(err)?;
+    }
+    tx.commit().map_err(err)
+}
+
+/// Every saved result of one kind prefix, for display without measuring.
+pub fn cache_all(db: &Path, kind_prefix: &str) -> Res<Vec<(CheckoutId, String, Cached)>> {
+    let c = cache(db)?;
+    let mut q = c
+        .prepare("SELECT checkout,kind,stamp,measured,ms,value FROM analysis WHERE substr(kind,1,length(?1))=?1")
+        .map_err(err)?;
+    let rows = q
+        .query_map([kind_prefix], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                Cached {
+                    stamp: r.get(2)?,
+                    measured: r.get(3)?,
+                    ms: r.get::<_, i64>(4)? as u64,
+                    value: r.get(5)?,
+                },
+            ))
+        })
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    Ok(rows)
+}

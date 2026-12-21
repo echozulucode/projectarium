@@ -1017,6 +1017,8 @@ pub fn plumbing(dir: &Path, args: &[&str], input: Option<Vec<u8>>) -> Res<Output
             | ["ls-files", "-v", "-z"]
             | ["ls-files", "--others", "--exclude-standard", "-z"]
             | ["rev-parse", "--is-inside-work-tree"]
+            // Commits no remote has: history an archive would not hold.
+            | ["rev-list", "--count", "--branches", "--not", "--remotes"]
             | ["fsck", "--full", "--no-dangling", "--no-progress"]
             | ["for-each-ref", "--format=%(objectname) %(refname)"]
             | [

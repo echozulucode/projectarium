@@ -27,14 +27,54 @@ const OBSERVATION_AGE: i64 = 24 * 60 * 60;
 
 #[derive(Default)]
 pub(super) struct Session {
-    /// Projects the watcher saw change since their last measurement.
-    dirty: Mutex<HashSet<String>>,
+    /// Projects reported changed (by the watcher, a pending mark or a
+    /// pass), with the kinds measured again since the report. A kind not
+    /// yet measured again is not reused, whatever its stamp.
+    dirty: Mutex<std::collections::HashMap<String, HashSet<String>>>,
     metrics: Mutex<BTreeMap<String, KindMetrics>>,
     /// While the watcher runs, a project's stamp is computed once and kept
     /// until the watcher reports a change in it (or 15 minutes pass), so
     /// startup, checks and sizes do not each list the whole project again.
     stamps: Mutex<std::collections::HashMap<String, (Instant, String)>>,
     pub(super) watching: std::sync::atomic::AtomicBool,
+    triggers: Mutex<TriggerMetrics>,
+}
+
+/// What started background work in this session, and how much it did.
+/// Counts only: no project names or paths.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TriggerMetrics {
+    /// Watcher batches that settled after the debounce.
+    pub batches: u64,
+    /// Project ids the watcher marked pending (display only, no work).
+    pub marked: u64,
+    /// Calls of the `changed` callback, and ids passed in them. Each id
+    /// asks the app to check activity and measure sizes again.
+    pub emits: u64,
+    pub emitted: u64,
+    /// Calls of `refresh_project` (a walk of one project, with Git).
+    pub refreshes: u64,
+    /// Roots walked by `scan`, and folders visited by scans and refreshes.
+    pub root_scans: u64,
+    pub walked_dirs: u64,
+    /// Root scans the watcher started, by cause.
+    pub scans_outside: u64,
+    pub scans_reconcile: u64,
+    pub scans_lost: u64,
+    pub scans_offline: u64,
+    pub scans_reconnect: u64,
+    /// Scheduled passes, and projects they found changed without a watcher
+    /// report (a lost event or a change made while unwatched).
+    pub passes: u64,
+    pub unreported: u64,
+    /// Wall time of scheduled passes and reconciliations (ms), including
+    /// root scans they escalated to.
+    pub pass_ms: u64,
+    /// Project stamps computed from listings, and stamps answered from memory.
+    pub stamps_fresh: u64,
+    pub stamps_cached: u64,
+    /// Review evidence gaps (every in-session freshness hint forgotten).
+    pub gaps: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -60,6 +100,7 @@ pub struct AnalysisMetrics {
     pub saved: Vec<(String, u64, u64)>,
     pub git_calls: u64,
     pub git_ms: u64,
+    pub triggers: TriggerMetrics,
 }
 
 fn mark(meta: Option<fs::Metadata>, out: &mut String) {
@@ -146,7 +187,7 @@ impl Catalog {
             .analysis
             .dirty
             .lock()
-            .map(|d| d.contains(&c.id))
+            .map(|d| d.get(&c.id).is_some_and(|kinds| !kinds.contains(kind)))
             .unwrap_or(true);
         let saved = index::cache_get(&self.db, &c.id, kind)?;
         let reason = match &saved {
@@ -199,7 +240,9 @@ impl Catalog {
                 },
             )?;
             if let Ok(mut dirty) = self.analysis.dirty.lock() {
-                dirty.remove(&c.id);
+                if let Some(kinds) = dirty.get_mut(&c.id) {
+                    kinds.insert(kind.to_string());
+                }
             }
         }
         Ok(value)
@@ -241,8 +284,25 @@ impl Catalog {
             }
         }
         if let Ok(mut dirty) = self.analysis.dirty.lock() {
-            dirty.extend(ids);
+            for id in ids {
+                dirty.insert(id, HashSet::new());
+            }
         }
+    }
+
+    /// Projects reported changed and not measured since: their saved
+    /// stamps are known to be old.
+    pub(super) fn reported(&self) -> Vec<String> {
+        self.analysis
+            .dirty
+            .lock()
+            .map(|d| {
+                d.iter()
+                    .filter(|(_, kinds)| kinds.is_empty())
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Forget saved analysis for one project, or for every project of a root,
@@ -268,7 +328,26 @@ impl Catalog {
             saved: index::cache_summary(&self.db)?,
             git_calls: discovery::git_invocations(),
             git_ms: discovery::git_micros() / 1000,
+            triggers: self.trigger_metrics(),
         })
+    }
+
+    pub(super) fn trigger(&self, f: impl FnOnce(&mut TriggerMetrics)) {
+        if let Ok(mut t) = self.analysis.triggers.lock() {
+            f(&mut t);
+        }
+    }
+
+    /// Counters of what started background work in this session.
+    pub fn trigger_metrics(&self) -> TriggerMetrics {
+        let mut t = self
+            .analysis
+            .triggers
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default();
+        t.gaps = self.dirty.gaps();
+        t
     }
 }
 
@@ -279,7 +358,10 @@ impl Catalog {
             if let Ok(stamps) = self.analysis.stamps.lock() {
                 if let Some((at, s)) = stamps.get(&c.id) {
                     if at.elapsed() < std::time::Duration::from_secs(900) {
-                        return Ok(s.clone());
+                        let s = s.clone();
+                        drop(stamps);
+                        self.trigger(|t| t.stamps_cached += 1);
+                        return Ok(s);
                     }
                 }
             }
@@ -293,6 +375,7 @@ impl Catalog {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
     fn stamp_fresh(&self, c: &Candidate) -> Res<String> {
+        self.trigger(|t| t.stamps_fresh += 1);
         let s = stamp(c)?;
         if let Ok(mut stamps) = self.analysis.stamps.lock() {
             stamps.insert(c.id.clone(), (Instant::now(), s.clone()));

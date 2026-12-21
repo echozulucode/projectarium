@@ -299,3 +299,19 @@ aside button.age-setting {
   white-space: normal;
   text-align: left;
 }
+/* Most space (PA-I68) */
+.space-section {
+  margin: 14px 4px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.space-estimate {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.space-estimate[data-scope="blocked"],
+.space-estimate[data-scope="unknown"],
+.space-estimate[data-scope="empty"] {
+  color: var(--muted);
+}

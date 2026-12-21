@@ -75,19 +75,56 @@ fn marked_builds_are_whole_units_but_lookalikes_survive() {
         "native/build/CMakeFiles/demo.dir/main.obj",
         "native/build/CMakeLists.txt",
         "native/build/main.cpp",
+        "out/vs/CMakeCache.txt",
+        "out/vs/CMakeFiles/demo.dir/main.obj",
+        "out/vs/demo.sln",
+        "out/vs/_deps/lib-src/CMakeLists.txt",
+        "mine/CMakeCache.txt",
+        "mine/CMakeFiles/demo.dir/main.obj",
+        "mine/_deps/own-src/notes.txt",
     ] {
         let p = app.join(file);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, "x").unwrap();
     }
+    // PA-I72: CMake FetchContent clones (they name a remote) go with the
+    // build tree; a repository without a remote may be someone's only copy.
+    let fetched = app.join("out/vs/_deps/lib-src");
+    git(&fetched, &["init", "-q"]);
+    git(
+        &fetched,
+        &["remote", "add", "origin", "https://example.invalid/lib.git"],
+    );
+    let own = app.join("mine/_deps/own-src");
+    git(&own, &["init", "-q", "-b", "main"]);
+    git(&own, &["add", "."]);
+    git(&own, &["commit", "-qm", "only copy"]);
+    // A tool's scratch project with no commits (corrosion's `cargo new`).
+    let scratch = app.join("out/vs/corrosion/required_libs");
+    fs::create_dir_all(&scratch).unwrap();
+    fs::write(scratch.join("Cargo.toml"), "x").unwrap();
+    git(&scratch, &["init", "-q"]);
     let cat = Catalog::at(temp.path().join("state")).unwrap();
     cat.add(root, false, true).unwrap();
     cat.scan(None, false, &|_| {}).unwrap();
     let id = identity(&app).unwrap();
     for mode in [PreviewMode::Squeaky, PreviewMode::Artifacts] {
         let plan = cat.cleanup_options(vec![id.clone()], mode).unwrap();
-        assert_eq!(plan.entries.len(), 3, "{plan:?}");
-        for (folder, bytes) in [(".godot", 3), ("build", 2), ("custom-build", 3)] {
+        // PA-I72: Godot owns `.godot` beside project.godot whatever is in
+        // it. The in-source CMake tree (native/build) still survives.
+        assert_eq!(plan.entries.len(), 5, "{plan:?}");
+        assert!(
+            plan.entries
+                .iter()
+                .any(|e| e.source == app.join("out/vs") && e.directory),
+            "{plan:?}"
+        );
+        for (folder, bytes) in [
+            (".godot", 3),
+            ("build", 2),
+            ("custom-build", 3),
+            ("other/.godot", 3),
+        ] {
             assert!(
                 plan.entries.iter().any(|e| e.source == app.join(folder)
                     && e.recommended
@@ -107,15 +144,14 @@ fn marked_builds_are_whole_units_but_lookalikes_survive() {
             );
         }
     }
-    for dir in [".godot", "build", "custom-build"] {
+    for dir in [".godot", "build", "custom-build", "other/.godot", "out/vs"] {
         assert!(!app.join(dir).exists());
     }
     for file in [
         "src/server/index.js",
         "other-build/BUILD_ID",
         "mixed-build/main.rs",
-        "other/.godot/imported/foo.ctex",
-        "other/.godot/main.gd",
+        "mine/_deps/own-src/notes.txt",
         "native/build/CMakeFiles/demo.dir/main.obj",
         "native/build/CMakeLists.txt",
         "native/build/main.cpp",
@@ -275,7 +311,9 @@ fn compiler_marker_drift_and_linked_configuration_prevent_deletion() {
         vec![],
         |_, _, _| {},
     );
-    assert!(result.unwrap_err().starts_with(catalog::CHANGED));
+    // PA-I72: the folder whose project marker disappeared is reported on
+    // its own and kept.
+    assert_eq!(result.unwrap().items[0].status, "blocked");
     assert!(app.join("build/libs/demo.jar").is_file());
     assert!(outside.join("net8.0/App.dll").is_file());
 }

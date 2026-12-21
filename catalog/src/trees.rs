@@ -100,7 +100,8 @@ fn environment_tree(root: &Path, relative: &str, draft: bool) -> Res<Tree> {
     // Only recognized tool-owned outputs have whole-cache semantics.
     let whole_cache = preview::dependency_folder(&dir)
         || preview::unity_package_cache(&dir)
-        || preview::next_build(&dir);
+        || preview::next_build(&dir)
+        || (preview::tool_cache(&dir) && !preview::environment_marker(&dir));
     let mut members = Members::new();
     let mut bytes = 0u64;
     // Keep the parent handle live until every child has been inspected.
@@ -127,7 +128,22 @@ fn environment_tree(root: &Path, relative: &str, draft: bool) -> Res<Tree> {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or("Invalid filename")?;
-        if !whole_cache && private_member(name) {
+        // Installed packages ship certificates (certifi's cacert.pem), SQL
+        // and key fixtures. Personal names count outside them.
+        let packaged = || {
+            path.strip_prefix(&dir).is_ok_and(|rel| {
+                rel.parent().is_some_and(|p| {
+                    p.components().any(|c| {
+                        let c = c.as_os_str();
+                        c.eq_ignore_ascii_case("site-packages")
+                            || c.eq_ignore_ascii_case("dist-packages")
+                            || c.eq_ignore_ascii_case("node_modules")
+                            || c.eq_ignore_ascii_case("_deps")
+                    })
+                })
+            })
+        };
+        if !whole_cache && private_member(name) && !packaged() {
             return Err(
                 "Private settings, credentials or a database are inside this folder".into(),
             );
@@ -141,8 +157,12 @@ fn environment_tree(root: &Path, relative: &str, draft: bool) -> Res<Tree> {
         {
             return Err("A .projectarium-keep marker protects this folder".into());
         }
-        if name.eq_ignore_ascii_case(".git")
+        // A checkout a build tool fetched (it names a remote) goes with the
+        // folder; one without a remote stays protected (PA-I72).
+        let fetched = || path.parent().is_some_and(preview::refetchable);
+        if (name.eq_ignore_ascii_case(".git") && !fetched())
             || (name.eq_ignore_ascii_case("HEAD")
+                && !path.parent().is_some_and(preview::fetched_git)
                 && discovery::repository_marker(path.parent().ok_or("Missing member parent")?)?)
         {
             return Err("Nested repository inside the folder".into());
@@ -182,7 +202,7 @@ pub(super) fn inspect_environment(root: &Path, relative: &str, draft: bool) -> R
     }
     let shared = SharedPaths::configured();
     let dir = root.join(relative);
-    if shared.contains(&dir) || locations::sensitive(&dir) || locations::inventory_only(&dir) {
+    if shared.contains(&dir) || locations::protected_for_cleanup(&dir) {
         return Err("Shared or protected environment location".into());
     }
     #[cfg(windows)]
@@ -329,8 +349,7 @@ mod windows {
         let m = fs::symlink_metadata(path).map_err(err)?;
         if linked(&m)
             || locations::placeholder(&m)
-            || locations::sensitive(path)
-            || locations::inventory_only(path)
+            || locations::protected_for_cleanup(path)
             || shared.contains(path)
             || m.file_attributes()
                 & (FILE_ATTRIBUTE_HIDDEN
@@ -600,7 +619,9 @@ mod windows {
                 handles.push(handle);
             }
         }
-        check()?;
+        // Every member stays pinned from here to disposal. The Git, rule and
+        // location checks run once, after the listing check below and
+        // immediately before the first removal (PA-I58).
         actions::check_keep(&dir)?;
         for name in std::iter::once("").chain(
             expected
@@ -695,7 +716,9 @@ mod windows {
         {
             return Err("Environment changed after review".into());
         }
-        check()?;
+        // Git, rule and location checks run once, after the preflight walk
+        // below and immediately before the first removal (PA-I58). Nothing
+        // is changed before then.
         actions::check_keep(&dir)?;
         let members = expected
             .environment
@@ -816,15 +839,16 @@ mod tests {
             "node_modules",
             &tree,
             &|| {
+                // The only Git and rule check runs after the preflight walk
+                // (PA-I58). A member written then must still survive.
                 calls.set(calls.get() + 1);
-                if calls.get() == 2 {
-                    fs::write(&late, "mine").map_err(err)?;
-                }
+                fs::write(&late, "mine").map_err(err)?;
                 Ok(())
             },
             &mut Removed::default(),
         );
         assert!(result.is_err());
+        assert_eq!(calls.get(), 1);
         assert_eq!(fs::read_to_string(late).unwrap(), "mine");
     }
 

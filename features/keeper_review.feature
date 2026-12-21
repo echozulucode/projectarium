@@ -1,4 +1,8 @@
 Feature: Preserve a preferred checkout while reviewing old projects
+  As a developer with several copies of the same repository
+  I want to mark the copy I keep and see what each action frees
+  So that I tidy old copies without losing the one that matters
+
   Scenario: Retain a keeper across restarts
     Given two independent checkouts share an origin
     When a developer designates one checkout as the keeper
@@ -16,15 +20,11 @@ Feature: Preserve a preferred checkout while reviewing old projects
     Then it appears as an older candidate with limited evidence
     And no human activity is inferred
 
+  @wip
   Scenario: Check storage after archiving
-    Given the original project remains on disk
-    When a developer creates a verified archive
-    Then the receipt distinguishes ZIP size from recovered disk space
-
-  Scenario: Check storage after cleanup
-    Given the project and quarantine share a drive
-    When approved files move into local quarantine
-    Then the receipt distinguishes moved bytes from freed disk space
+    Given a developer archived a project
+    When the archive finishes
+    Then the result shows the space reclaimed and the size of the ZIP separately
 
   Scenario: Select duplicate projects around a keeper
     Given a developer has designated one of three independent copies as the keeper
@@ -40,21 +40,12 @@ Feature: Preserve a preferred checkout while reviewing old projects
 
   Scenario: Archive a draft before its first Git commit
     Given a new repository contains untracked source before its first commit
-    When the developer confirms a full archive and restores it to a separate location
-    Then the restored files match the draft
-    And the original remains in place
+    When the developer archives it and restores the ZIP to a separate location
+    Then the restored source files match the draft
 
-  @pa_7_2
-  Scenario: Know what moving output will do to the drive
-    Given 2 GB of verified output is selected for quarantine on the same drive
-    When a developer chooses the recoverable option in ordinary cleanup
-    Then the review shows 2 GB will move
-    And no space is expected back on that drive
-    And the destination is visible before confirmation
-
-  @pa_7_2
-  Scenario: Check the cost of keeping a ZIP
-    Given the archive destination is on the project drive
+  @pa_7_2 @wip
+  Scenario: Know what archiving will do to the drive
+    Given the archive folder is on the project's drive
     When a developer reviews an archive
-    Then the review explains that the original stays and the ZIP needs additional space
-    And the uncompressed project size is not offered as savings
+    Then the review estimates the space freed after the ZIP is written
+    And the folders left out of the ZIP count toward the space freed

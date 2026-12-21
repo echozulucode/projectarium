@@ -110,3 +110,13 @@ lessons:
   - Check an ignored database as a family. Test individual ignored choices even when the enclosing directory is blocked (PA-I62).
   - Measure an ordinary Git checkout configured directly as a root separately from a collection of repositories. Their traversal records differ (PA-I63).
   - A missing leaf needs a valid parent chain. Match stable selection IDs through a live draft refresh so the desktop can recognize completed work (PA-I65).
+  - A stable grid can still move when its header grows. Measure neighboring elements across every progress and button state at a fixed viewport and text scale (PA-I64).
+  - Count how often each trigger runs as well as how long it takes. A fast unchanged restart says little about repeated work during an idle session (PA-I66, PA-I67).
+  - Separate immediate invalidation of action evidence from scheduled recomputation of display estimates. An already absent unit reduces remaining potential while reclaiming zero bytes (PA-I65, PA-I66).
+  - Compare Git launches per confirmed unit alongside wall time. Concurrent work changed the elapsed time substantially while the launch count stayed constant (PA-I58).
+  - Log the watcher's own events while the app measures. A directory listing produced a timestamp hint on the project folder that marked the project changed again after every measurement (PA-I66).
+  - Replace a periodic full rescan with a listing-only comparison and escalate per root. The idle pass went from about 104 Git launches to none on 51 projects (PA-I66, PA-I67).
+  - Share one index read within one live boundary only. Bracket the boundary with fresh HEAD and index reads and keep one final check before the first removal (PA-I58).
+  - Save a blocked review outcome separately from reusable rows. A ranking that only saw apparent sizes put a tracked build folder near the top (PA-I68).
+  - Sweep the owner's whole library read-only before calling a cleanup rule safe. Synthetic fixtures never had shallow clones, crashed-Git locks, unborn repositories with an empty FETCH_HEAD, tracked symlinks, certifi's cacert.pem or tool caches that ignore themselves, and each blocked real projects outright (PA-I72).
+  - Write each block as a real risk or a false alarm before adding it. A guard that refuses anything unusual turns every tool's normal leftovers into a block the owner hits one project at a time (PA-I72).

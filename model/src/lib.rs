@@ -386,3 +386,33 @@ pub fn fixture_base() -> PathBuf {
         std::env::temp_dir()
     }
 }
+
+/// A project whose saved display results wait for the next scheduled or
+/// explicit pass. Never an authorization for any action.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingProject {
+    pub id: CheckoutId,
+    /// First and latest change since the last pass (Unix ms).
+    pub since: i64,
+    pub latest: i64,
+    /// `changed`, `metadata`, `cleanup` or `restart`.
+    pub reason: String,
+}
+
+/// Saved cleanup estimates for one project, read without starting a review.
+/// Display only. Deep clean may include what Clean offers, so the two are
+/// alternatives and never added together.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CleanupPotential {
+    pub id: CheckoutId,
+    /// Saved Clean estimate (recognized build and dependency folders).
+    pub clean: Option<u64>,
+    pub clean_checked: Option<i64>,
+    /// Saved Deep clean estimate from the last Deep clean review, if any.
+    pub deep: Option<u64>,
+    pub deep_checked: Option<i64>,
+    /// The saved Deep clean review found only protected or blocked items.
+    pub blocked: bool,
+    /// The project changed or was cleaned since these were saved.
+    pub pending: bool,
+}

@@ -85,6 +85,121 @@ pub struct ArchiveReceipt {
     pub excluded: Vec<String>,
     pub restored: Vec<PathBuf>,
 }
+pub use crate::source::Omission;
+
+/// What an archive would hold and leave out (`archive_preview`).
+#[derive(Debug, Serialize, Clone)]
+pub struct ArchivePreview {
+    pub source: PathBuf,
+    /// The archive folder the ZIP goes into.
+    pub destination: PathBuf,
+    pub files: usize,
+    pub bytes: u64,
+    /// Left out whatever is chosen: Git data, packages, caches, build
+    /// output, and anything that cannot be packed.
+    pub omitted: Vec<Omission>,
+    /// Ignored files (logs, data) left out only by Deep clean.
+    pub ignored: usize,
+    pub ignored_bytes: u64,
+    /// Private files (`.env`, keys): never in the ZIP; kept beside it when
+    /// the folder is deleted.
+    pub secrets: Vec<String>,
+    /// Git history that exists only in this folder.
+    pub history: Option<String>,
+    /// The folder can be deleted after archiving.
+    pub removable: bool,
+}
+
+struct Smart {
+    c: Candidate,
+    members: Vec<Member>,
+    omitted: Vec<Omission>,
+    generated: BTreeSet<String>,
+    tracked: BTreeSet<String>,
+    ignored: Vec<String>,
+    secrets: Vec<String>,
+    history: Option<String>,
+}
+impl Smart {
+    fn removable(&self) -> bool {
+        self.c.parent.is_none()
+            && matches!(self.c.kind, DiscoveryKind::Git | DiscoveryKind::Folder)
+            && !self.omitted.iter().any(|o| o.keep)
+    }
+}
+
+/// Commits on local branches that no remote has, and stashes: history the
+/// ZIP does not hold.
+fn local_history(root: &Path) -> Option<String> {
+    let count = |args: &[&str]| -> Option<usize> {
+        let out = discovery::plumbing(root, args, None).ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().parse().ok())
+            .flatten()
+    };
+    let has_head = discovery::plumbing(root, &["rev-parse", "--verify", "--quiet", "HEAD"], None)
+        .is_ok_and(|o| o.status.success());
+    if !has_head {
+        return None;
+    }
+    let commits = count(&["rev-list", "--count", "--branches", "--not", "--remotes"]);
+    let stashes = discovery::plumbing(
+        root,
+        &["for-each-ref", "--format=%(objectname) %(refname)"],
+        None,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| {
+        usize::from(
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.ends_with(" refs/stash")),
+        )
+    });
+    match (commits, stashes) {
+        (Some(0), Some(0)) => None,
+        (None, _) | (_, None) => {
+            Some("Git history could not be checked; it is not in the ZIP.".into())
+        }
+        (Some(c), Some(st)) => {
+            let mut parts = vec![];
+            if c > 0 {
+                parts.push(format!(
+                    "{c} commit{} not pushed to any remote",
+                    if c == 1 { "" } else { "s" }
+                ));
+            }
+            if st > 0 {
+                parts.push("stashed changes".to_string());
+            }
+            Some(format!(
+                "{} exist only in this folder; the ZIP holds the files, not the history. Push first to keep them.",
+                parts.join(" and ")
+            ))
+        }
+    }
+}
+
+/// What `archive_project` did.
+#[derive(Debug, Serialize)]
+pub struct ArchiveOutcome {
+    pub receipt: ArchiveReceipt,
+    /// The cleanup run before packing, when one was asked for and offered
+    /// anything.
+    pub cleaned: Option<ActionReceipt>,
+    /// The project folder was deleted.
+    pub removed: bool,
+    /// Set aside but not fully deleted: what remains, to delete by hand.
+    pub left: Option<PathBuf>,
+    /// Deletion was asked for but the folder was kept, and why.
+    pub kept: Option<String>,
+    /// What the ZIP leaves out, and why.
+    pub omitted: Vec<Omission>,
+    /// Where private files were saved beside the ZIP.
+    pub private: Option<PathBuf>,
+}
 #[derive(Serialize)]
 pub struct ArchiveHistory {
     pub receipts: Vec<ArchiveReceipt>,
@@ -357,6 +472,357 @@ impl Catalog {
         progress: &dyn Fn(&str),
     ) -> Res<ArchiveReceipt> {
         let _guard = self.begin_archive()?;
+        self.pack_reviewed(id, excluded, false, progress)
+    }
+
+    /// What an archive made with `archive_project` would hold and leave
+    /// out, for the dialog. Nothing is written.
+    pub fn archive_preview(&self, checkout: &str, progress: &dyn Fn(&str)) -> Res<ArchivePreview> {
+        let _guard = self.begin_archive()?;
+        progress("Reading files");
+        let s = self.smart_snapshot(checkout)?;
+        let size = |paths: &[String]| {
+            s.members
+                .iter()
+                .filter(|m| paths.contains(&m.path))
+                .map(|m| m.bytes)
+                .sum::<u64>()
+        };
+        Ok(ArchivePreview {
+            source: s.c.path.clone(),
+            destination: self.archive_location(),
+            files: s.members.iter().filter(|m| !m.directory).count(),
+            bytes: s.members.iter().map(|m| m.bytes).sum(),
+            ignored: s.ignored.len(),
+            ignored_bytes: size(&s.ignored),
+            secrets: s.secrets.clone(),
+            history: s.history.clone(),
+            removable: s.removable(),
+            omitted: s.omitted,
+        })
+    }
+
+    /// The owner's archive (PA-I72). `clean` chooses what is left out:
+    /// Clean leaves out Git data, private files, installed packages,
+    /// environments, caches and build output; Deep clean also leaves out
+    /// files the project ignores, such as logs. Items that cannot be packed
+    /// are left out and listed instead of failing. The ZIP is extracted and
+    /// checked; with `remove` the project folder is then deleted, unless
+    /// something in it was neither packed nor rebuildable. Private files
+    /// are kept beside the ZIP (`private/`), never in it.
+    ///
+    /// Without `clean`, the exact copy: every file and Git history, as the
+    /// review-based archive makes it.
+    pub fn archive_project(
+        &self,
+        checkout: &str,
+        clean: Option<PreviewMode>,
+        remove: bool,
+        progress: &dyn Fn(&str),
+    ) -> Res<ArchiveOutcome> {
+        let Some(mode) = clean else {
+            return self.exact_archive(checkout, remove, progress);
+        };
+        let receipt;
+        let s;
+        {
+            let _guard = self.begin_archive()?;
+            progress("Reading files");
+            s = self.smart_snapshot(checkout)?;
+            let mut excluded: BTreeSet<String> = s.secrets.iter().cloned().collect();
+            if mode == PreviewMode::Squeaky {
+                excluded.extend(s.ignored.iter().cloned());
+            }
+            let id = uuid();
+            let manifest = Manifest {
+                version: 1,
+                id: id.clone(),
+                files: s
+                    .members
+                    .iter()
+                    .filter(|m| !excluded.contains(&m.path))
+                    .cloned()
+                    .collect(),
+                excluded: excluded.into_iter().collect(),
+                git: None,
+            };
+            let storage = self
+                .archive_storage()?
+                .map(|_pin| checked_directory(&self.archive_location()))
+                .transpose()?;
+            let destination = self
+                .archive_location()
+                .join(format!("archive-{id}"))
+                .join("project.zip");
+            let recheck = || {
+                let (members, _) =
+                    source::archive_inventory(&s.c.path, &s.generated, &s.tracked, &|| {
+                        self.checkpoint()
+                    })?;
+                if members != s.members {
+                    return Err(
+                        "Files changed while packing. Nothing was deleted; try again.".into(),
+                    );
+                }
+                Ok(())
+            };
+            receipt = self.pack_into_storage(
+                &s.c.path,
+                &destination,
+                manifest,
+                storage,
+                &recheck,
+                progress,
+            )?;
+        }
+        let mut outcome = ArchiveOutcome {
+            receipt,
+            cleaned: None,
+            removed: false,
+            left: None,
+            kept: None,
+            omitted: s.omitted.clone(),
+            private: None,
+        };
+        if !remove {
+            return Ok(outcome);
+        }
+        if !s.removable() {
+            let items = s
+                .omitted
+                .iter()
+                .filter(|o| o.keep)
+                .take(5)
+                .map(|o| format!("{} ({})", o.path, o.reason))
+                .collect::<Vec<_>>()
+                .join(", ");
+            outcome.kept = Some(if items.is_empty() {
+                "Only standalone projects are deleted after archiving.".into()
+            } else {
+                format!(
+                    "The project folder was kept because these could not go into the ZIP: {items}"
+                )
+            });
+            return Ok(outcome);
+        }
+        let bundle = outcome
+            .receipt
+            .destination
+            .parent()
+            .ok_or("Missing archive")?
+            .to_path_buf();
+        if !s.secrets.is_empty() {
+            progress("Saving private files beside the ZIP");
+            let private = bundle.join("private");
+            for path in &s.secrets {
+                let target = private.join(path);
+                if let Some(dir) = target.parent() {
+                    fs::create_dir_all(dir).map_err(err)?;
+                }
+                fs::copy(s.c.path.join(path), &target).map_err(err)?;
+                let saved = digest(&mut File::open(&target).map_err(err)?, &|| Ok(()))?;
+                let original = s.members.iter().find(|m| &m.path == path);
+                if original.is_none_or(|m| m.sha256 != saved) {
+                    return Err(format!(
+                        "Could not save {path} beside the ZIP. The project folder was kept."
+                    ));
+                }
+            }
+            outcome.private = Some(private);
+        }
+        progress("Deleting the project folder");
+        self.delete_archived(
+            &s.c,
+            &|p: &Path| {
+                Ok(
+                    source::archive_inventory(p, &s.generated, &s.tracked, &|| self.checkpoint())?
+                        .0
+                        == s.members,
+                )
+            },
+            &mut outcome,
+        )?;
+        Ok(outcome)
+    }
+
+    /// Move the project folder aside in one step, compare it with what was
+    /// packed, then delete it; anything different is moved back.
+    fn delete_archived(
+        &self,
+        c: &Candidate,
+        same: &dyn Fn(&Path) -> Res<bool>,
+        outcome: &mut ArchiveOutcome,
+    ) -> Res<()> {
+        let source = c.path.clone();
+        let name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("Missing project name")?;
+        let parent = source.parent().ok_or("Missing project parent")?;
+        let aside = parent.join(format!(".{name}.archived-{}", &outcome.receipt.id[..8]));
+        fs::create_dir(&aside).map_err(err)?;
+        let holding = aside.join(name);
+        // A scan, indexer or antivirus may hold the folder for a moment.
+        let mut moved = quarantine::move_checkout(&source, &holding, &c.id, &|| Ok(()));
+        for wait in [200, 500, 1000, 2000] {
+            if moved.is_ok() || !source.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            moved = quarantine::move_checkout(&source, &holding, &c.id, &|| Ok(()));
+        }
+        if let Err(e) = moved {
+            let _ = fs::remove_dir(&aside);
+            outcome.kept = Some(format!(
+                "The ZIP is saved, but the project folder could not be moved for deletion ({e}). Close programs using it and delete it by hand."
+            ));
+            return Ok(());
+        }
+        if !same(&holding).unwrap_or(false) {
+            quarantine::move_checkout(&holding, &source, &c.id, &|| Ok(())).map_err(|_| {
+                format!(
+                    "The project changed after packing and could not be put back. It is at {}. The ZIP was kept.",
+                    holding.display()
+                )
+            })?;
+            let _ = fs::remove_dir(&aside);
+            outcome.kept = Some("The project changed while it was packed, so the folder was kept. Archive it again to include the changes.".into());
+            return Ok(());
+        }
+        match fs::remove_dir_all(&aside) {
+            Ok(()) => outcome.removed = true,
+            Err(_) => outcome.left = Some(aside),
+        }
+        let _ = self.remove_missing_below(&source);
+        Ok(())
+    }
+
+    /// The exact copy: every file and Git history, through the review.
+    fn exact_archive(
+        &self,
+        checkout: &str,
+        remove: bool,
+        progress: &dyn Fn(&str),
+    ) -> Res<ArchiveOutcome> {
+        let plan = self.archive_plan(checkout, progress).map_err(|e| {
+            format!("{e}. The exact copy needs every file and Git's data in a plain state; choose Clean or Deep clean to leave out what cannot be packed.")
+        })?;
+        let receipt = {
+            let _guard = self.begin_archive()?;
+            self.pack_reviewed(&plan.id, vec![], remove, progress)?
+        };
+        let mut outcome = ArchiveOutcome {
+            receipt,
+            cleaned: None,
+            removed: false,
+            left: None,
+            kept: None,
+            omitted: vec![],
+            private: None,
+        };
+        if remove {
+            progress("Deleting the project folder");
+            let c = self.detail(checkout)?.project.candidate;
+            let git = plan.git.is_some();
+            self.delete_archived(
+                &c,
+                &|p: &Path| {
+                    Ok(source::inventory(p, git, &|| self.checkpoint(), false)? == plan.files)
+                },
+                &mut outcome,
+            )?;
+        }
+        Ok(outcome)
+    }
+
+    fn smart_snapshot(&self, checkout: &str) -> Res<Smart> {
+        locations::refresh();
+        let c = self.detail(checkout)?.project.candidate;
+        self.live(&c)?;
+        if c.kind == DiscoveryKind::Bare {
+            return Err("A bare repository has no working files to archive.".into());
+        }
+        if locations::inventory_only(&c.path) {
+            return Err("This folder is managed by a sync service; archive it from there.".into());
+        }
+        let git = preview::git_dirs(&c.path).ok().flatten().is_some();
+        let items = |mode: PreviewMode| {
+            self.preview(vec![checkout.into()], mode)
+                .ok()
+                .and_then(|p| p.projects.into_iter().next())
+                .map(|r| r.inspection.items)
+                .unwrap_or_default()
+        };
+        let generated: BTreeSet<String> = items(PreviewMode::Artifacts)
+            .into_iter()
+            .filter(|i| {
+                matches!(i.group.as_str(), "environment" | "artifact") && i.decision != "blocked"
+            })
+            .map(|i| i.path)
+            .collect();
+        let mut tracked = BTreeSet::new();
+        let mut history = None;
+        if git {
+            if let Ok(out) = discovery::plumbing(&c.path, &["ls-files", "--stage", "-z"], None) {
+                if out.status.success() {
+                    tracked = out
+                        .stdout
+                        .split(|b| *b == 0)
+                        .filter_map(|r| r.splitn(2, |b| *b == b'\t').nth(1))
+                        .map(|p| String::from_utf8_lossy(p).into_owned())
+                        .collect();
+                }
+            }
+            history = local_history(&c.path);
+        }
+        let (members, omitted) =
+            source::archive_inventory(&c.path, &generated, &tracked, &|| self.checkpoint())?;
+        let secrets: Vec<String> = members
+            .iter()
+            .filter(|m| !m.directory && secret(&m.path))
+            .map(|m| m.path.clone())
+            .collect();
+        let mut ignored = Vec::new();
+        if git {
+            let units: Vec<(String, bool)> = items(PreviewMode::Squeaky)
+                .into_iter()
+                .filter(|i| {
+                    i.decision != "blocked"
+                        && !matches!(i.group.as_str(), "environment" | "artifact")
+                })
+                .map(|i| (i.path, i.group == "ignored_folder"))
+                .collect();
+            ignored = members
+                .iter()
+                .filter(|m| !m.directory && !secret(&m.path) && !tracked.contains(&m.path))
+                .filter(|m| {
+                    units.iter().any(|(p, folder)| {
+                        m.path == *p || (*folder && m.path.starts_with(&format!("{p}/")))
+                    })
+                })
+                .map(|m| m.path.clone())
+                .collect();
+        }
+        self.checkpoint()?;
+        Ok(Smart {
+            c,
+            members,
+            omitted,
+            generated,
+            tracked,
+            ignored,
+            secrets,
+            history,
+        })
+    }
+
+    fn pack_reviewed(
+        &self,
+        id: &str,
+        excluded: Vec<String>,
+        with_secrets: bool,
+        progress: &dyn Fn(&str),
+    ) -> Res<ArchiveReceipt> {
         let Draft {
             checkout,
             plan,
@@ -376,17 +842,54 @@ impl Catalog {
         if skip.len() != excluded.len() || excluded.iter().any(|p| !plan.optional.contains(p)) {
             return Err("Unapproved archive exclusion".into());
         }
-        // Secrets never enter the ZIP, whatever was chosen.
-        skip.extend(plan.secrets.iter());
+        // Secrets stay out of a ZIP made beside the project, whatever was
+        // chosen. When the folder is deleted they go in, or they are lost.
+        let secrets: &[String] = if with_secrets { &[] } else { &plan.secrets };
+        skip.extend(secrets.iter());
         let excluded: Vec<String> = excluded
             .iter()
-            .chain(plan.secrets.iter())
+            .chain(secrets.iter())
             .cloned()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         progress("Rechecking source");
         self.revalidate_archive(&checkout, &plan)?;
+        let manifest = Manifest {
+            version: 1,
+            id: id.into(),
+            files: plan
+                .files
+                .iter()
+                .filter(|m| !skip.contains(&m.path))
+                .cloned()
+                .collect(),
+            excluded,
+            git: plan.git.clone(),
+        };
+        self.pack_into_storage(
+            &plan.source,
+            &plan.destination,
+            manifest,
+            storage,
+            &|| self.revalidate_archive(&checkout, &plan),
+            progress,
+        )
+    }
+
+    /// Pack `manifest` from `source` into a new bundle in archive storage,
+    /// extract and check it, run `recheck` on the source, then publish.
+    fn pack_into_storage(
+        &self,
+        source: &Path,
+        destination: &Path,
+        manifest: Manifest,
+        storage: Option<String>,
+        recheck: &dyn Fn() -> Res<()>,
+        progress: &dyn Fn(&str),
+    ) -> Res<ArchiveReceipt> {
+        let id = manifest.id.as_str();
+        let excluded = manifest.excluded.clone();
         let location = self.archive_location();
         if storage.is_none() {
             fs::create_dir(&location).map_err(err)?;
@@ -402,18 +905,6 @@ impl Catalog {
         if present(&out)? || present(&self.home.join(&name))? {
             return Err("Archive already exists".into());
         }
-        let manifest = Manifest {
-            version: 1,
-            id: id.into(),
-            files: plan
-                .files
-                .iter()
-                .filter(|m| !skip.contains(&m.path))
-                .cloned()
-                .collect(),
-            excluded: excluded.clone(),
-            git: plan.git.clone(),
-        };
         let stage = tempfile::Builder::new()
             .prefix("packing-")
             .tempdir_in(&location)
@@ -429,7 +920,7 @@ impl Catalog {
             .map_err(err)?;
         progress("Packing ZIP");
         tick()?;
-        codec::pack(&plan.source, &mut zip, &manifest, &tick)?;
+        codec::pack(source, &mut zip, &manifest, &tick)?;
         drop(zip);
         let mut zip = source::open_file(stage.path(), "project.zip")?;
         let sha256 = digest(&mut zip, &tick)?;
@@ -447,12 +938,12 @@ impl Catalog {
             scratch.close().map_err(err)?;
         }
         progress("Checking source after packing");
-        self.revalidate_archive(&checkout, &plan)?;
+        recheck()?;
         let receipt = ArchiveReceipt {
             bundle_id: Some(checked_directory(stage.path())?),
             id: id.into(),
-            source: plan.source,
-            destination: plan.destination,
+            source: source.to_path_buf(),
+            destination: destination.to_path_buf(),
             sha256,
             bytes,
             finished: now()?,

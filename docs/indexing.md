@@ -84,16 +84,24 @@ Inside a repository, discovery asks Git once for untracked, not ignored folders 
 
 ### Watcher
 
-The watcher groups events for 400 ms after the last one, then routes each changed path:
+The watcher groups events for 400 ms after the last one. Every event first invalidates in-session cleanup evidence for its paths, before any filtering or debounce, so an open review asks to be checked again and confirmation refuses changed evidence. Display work then waits for the scheduled pass (PA-8.10):
 
 | Change | Action |
 | --- | --- |
-| Inside a known project, ordinary file | Mark the project changed. The app checks and sizes it again. No scan |
-| README, license, `.gitmodules`, anything in `.git`, or a new nested `.git` | Recheck that project and its subtree only |
-| Outside any project, or the project folder itself moved | Rescan the root that contains it |
-| Lost events, a root appearing or disappearing, every 15 minutes | Rescan every root |
+| Inside a known project, ordinary file (sources, `target`, `node_modules`, a burst of writes) | Mark the project pending (`changed`). The app shows it as changed and keeps the earlier results. Nothing is measured until the pass |
+| Anything in `.git` or a new nested `.git` | Mark the project pending (`metadata`). Its details are read again at the pass |
+| Top-level README, license or `.gitmodules` | Recheck that project and its subtree at once |
+| A new folder outside every project | Scan its root at once, at most once per 3 minutes, so new projects appear |
+| Other changes outside projects | Scan that root at the pass |
+| A listed project folder deleted | Drop it at once without a scan |
+| Lost events or overflow | Cheap check at once and drop session coverage |
+| A root appearing or disappearing | Rescan the affected roots |
 
-Before this change, any file created or removed anywhere under a root rescanned every root, and every rescan restarted all background checks.
+The scheduled pass runs every 15 minutes (`PROJECTARIUM_RECONCILE_MS` in tests). It compares walked-folder times and the stamps of projects not already pending, without Git. A stamp mismatch counts as a lost event for that project. A moved folder, a missing project, an incomplete pass, older rules or a changed root identity rescans that root. Then pending projects are rechecked where needed and reported once through `analysis-changed`, and the app measures each of them again. **Check now** in the location panel runs the same handling immediately. Pending marks live in the catalog, so a restart reconciles them once through catch-up.
+
+On the 51-project synthetic root the idle pass took 90 to 106 ms with no Git process and no walk. Before, every 15 minutes rescanned every root (about 104 Git launches and 2.4 s) and invalidated every saved review. A write burst, a nested edit or a deleted 40,000-file `node_modules` now costs one pending mark and one measurement at the pass (11 Git) instead of immediate and repeated measurement.
+
+After a cleanup the engine lowers the saved Clean and Deep clean estimates once from the receipt (completed and already absent folders leave, failed and unchosen ones stay) and marks the projects pending. The display shows the lowered estimate until the pass measures again.
 
 ## Reindex
 

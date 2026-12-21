@@ -63,6 +63,13 @@ Feature: Clean many projects at once
     Then I see how much Clean and Deep clean would each free
     And I can switch to Deep clean without closing the review
 
+  @wip
+  Scenario: See what Deep clean adds before choosing
+    Given a project has saved estimates for Clean and Deep clean
+    When I open its cleanup review
+    Then both totals appear at once
+    And I can see which items only Deep clean removes
+
   Scenario: A cleanup without problems ends with a short notice
     Given I confirmed cleanup
     When every selected item is deleted

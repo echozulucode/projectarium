@@ -153,3 +153,32 @@ startup-speed:
 
 confirmation-speed:
     cargo test --locked --offline --target-dir target/pa81t -p catalog --test inventory confirmation_speed -- --ignored --nocapture --test-threads=1
+
+# PA-8.10: scheduled checks, stable panes, Most space filter and context menu.
+schedule-check:
+    cargo test --locked --offline --target-dir target/pa81t -p catalog --test schedule --test startup
+
+schedule-speed:
+    cargo test --locked --offline --target-dir target/pa81t -p catalog --test schedule -- --ignored --nocapture --test-threads=1
+
+desktop-stability: frontend
+    cargo build --locked --offline --target-dir target/pa81 -p desktop -p cli
+    node --test verification/potential.mjs
+    $env:PA_FIXTURE_BIN='target/pa81/debug'; node verification/walk.mjs --pane-stability
+    $env:PA_FIXTURE_BIN='target/pa81/debug'; node verification/walk.mjs --space-filter
+    $env:PA_FIXTURE_BIN='target/pa81/debug'; node verification/walk.mjs --context-menu
+    $env:PA_FIXTURE_BIN='target/pa81/debug'; node verification/walk.mjs --schedule
+
+# PA-I72: read-only sweep of the owner's configured roots through a throwaway
+# catalog; prints space offered and every block by reason. Takes about an hour
+# on a 300-project library. The output file names real projects: keep it local.
+library-sweep:
+    cargo test --locked --offline --target-dir target/pa81t -p catalog --test library_sweep -- --ignored --nocapture
+
+# PA-I72: regression tests for the false alarms the sweep found.
+false-alarm-check:
+    cargo test --locked --offline --target-dir target/pa81t -p catalog --test cleanup_flow nested_checkout stale_git packaged_certificates deep_clean_beyond tool_marked shallow_clones
+
+# Scenario-to-test traceability, read-only. See docs/traceability.md.
+trace *ARGS:
+    node verification/trace.mjs {{ARGS}}

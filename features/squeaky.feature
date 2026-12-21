@@ -1,7 +1,15 @@
 Feature: Deep clean
   As a developer
-  I want to delete everything my project's .gitignore matches in one step
+  I want my project taken down to what Git holds as source
   So that I get the most space back without reviewing each file
+
+  Deep clean is Clean plus everything the project's own .gitignore matches.
+  Tracked files, private files and nested repositories always stay.
+
+  Scenario: Without Git, Deep clean is the same as Clean
+    Given a folder project without Git has build output
+    When the developer reviews Deep clean
+    Then it offers the same folders and total as Clean
 
   Scenario: Personal rules
     Given personal excludes hide local files
@@ -67,11 +75,15 @@ Feature: Deep clean
     And the result says why it was not cleaned
 
   @pa_8_5
-  Scenario: Recycle ignored files in several folders together
-    Given a project ignores temporary files in its root and in folders with spaces
+  Scenario: See what goes to the Recycle Bin before confirming
+    Given a project has build output and ignored temporary files
     When I review Deep clean
     Then I see how much will be deleted permanently and how much will go to the Recycle Bin
-    When I confirm once
+
+  @pa_8_5
+  Scenario: Recycle ignored files in several folders together
+    Given a project ignores temporary files in its root and in folders with spaces
+    When I confirm Deep clean once
     Then the ignored temporary files go to the Recycle Bin
     And my other files stay in place
 

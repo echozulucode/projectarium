@@ -228,10 +228,14 @@ mod nt {
         Ok((id.VolumeSerialNumber, id.FileId.Identifier))
     }
 
+    /// Only the default data stream, plus the markers Windows itself adds
+    /// to downloaded files (`Zone.Identifier`, `SmartScreen`). Those hold
+    /// where a file came from, not work, so they neither block cleanup nor
+    /// archiving (PA-I72). Any other named stream stays protected.
     fn streams(f: &File) -> Res<()> {
-        let mut buf = [0u64; 128];
-        // SAFETY: aligned buffer spans FILE_STREAM_INFO and the default stream name.
-        // Buffer overflow (many streams) also fails closed.
+        let mut buf = [0u64; 512];
+        // SAFETY: aligned buffer for a FILE_STREAM_INFO chain. Overflow (very
+        // many streams) fails the call and so fails closed.
         check(unsafe {
             GetFileInformationByHandleEx(
                 f.as_raw_handle(),
@@ -240,21 +244,46 @@ mod nt {
                 size_of_val(&buf) as u32,
             )
         })?;
-        // SAFETY: successful query, initialized buffer holds at least a complete header.
-        let header = unsafe { &*buf.as_ptr().cast::<FILE_STREAM_INFO>() };
-        let name: [u16; 7] = [58, 58, 36, 68, 65, 84, 65]; // ::$DATA
-                                                           // SAFETY: the seven code units starting at the SDK name offset fit in buf.
-        let actual = unsafe {
-            buf.as_ptr()
-                .cast::<u8>()
-                .add(offset_of!(FILE_STREAM_INFO, StreamName))
-                .cast::<[u16; 7]>()
-                .read()
-        };
-        if header.NextEntryOffset != 0 || header.StreamNameLength != 14 || name != actual {
-            return Err("Alternate streams are protected".into());
+        let bytes = size_of_val(&buf);
+        let base = buf.as_ptr().cast::<u8>();
+        let name_at = offset_of!(FILE_STREAM_INFO, StreamName);
+        let mut offset = 0usize;
+        let mut default = false;
+        loop {
+            if offset + name_at > bytes {
+                return Err("Alternate streams are protected".into());
+            }
+            // SAFETY: offset stays inside buf, which the call filled with a
+            // chain of 8-byte aligned FILE_STREAM_INFO records.
+            let header = unsafe { &*base.add(offset).cast::<FILE_STREAM_INFO>() };
+            let len = header.StreamNameLength as usize;
+            if !len.is_multiple_of(2) || offset + name_at + len > bytes {
+                return Err("Alternate streams are protected".into());
+            }
+            // SAFETY: bounds checked above; u16 reads of the name.
+            let name: Vec<u16> = (0..len / 2)
+                .map(|i| unsafe {
+                    base.add(offset + name_at + 2 * i)
+                        .cast::<u16>()
+                        .read_unaligned()
+                })
+                .collect();
+            match String::from_utf16_lossy(&name).as_str() {
+                "::$DATA" => default = true,
+                n if n.eq_ignore_ascii_case(":Zone.Identifier:$DATA")
+                    || n.eq_ignore_ascii_case(":SmartScreen:$DATA") => {}
+                _ => return Err("Alternate streams are protected".into()),
+            }
+            if header.NextEntryOffset == 0 {
+                break;
+            }
+            offset += header.NextEntryOffset as usize;
         }
-        Ok(())
+        if default {
+            Ok(())
+        } else {
+            Err("Alternate streams are protected".into())
+        }
     }
 
     fn part(name: &str) -> bool {
@@ -854,6 +883,14 @@ fn archive_handles_allow_git_but_refuse_streams() {
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("config"), "ok").unwrap();
     let _guard = archive_directory(&root).unwrap();
+    drop(read_file(temp.path(), ".git/config").unwrap());
+    // PA-I72: the download marker Windows adds is not work.
+    std::fs::write(
+        root.join("config:Zone.Identifier"),
+        "[ZoneTransfer]\r\nZoneId=3\r\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("config:SmartScreen"), "Anaheim").unwrap();
     drop(read_file(temp.path(), ".git/config").unwrap());
     std::fs::write(root.join("config:private"), "secret").unwrap();
     assert!(read_file(temp.path(), ".git/config").is_err());

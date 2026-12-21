@@ -1,0 +1,180 @@
+.shelf {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.shelf svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.shelf-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 15px;
+  padding: 0 10px;
+  background: var(--tile);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+}
+.shelf-search input {
+  flex: 1;
+  border: none;
+  background: none;
+  padding: 7px 0;
+  color: var(--fg);
+  outline: none;
+}
+.shelf-columns {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  border-top: 1px solid var(--border);
+}
+.shelf-list {
+  width: clamp(240px, 34%, 380px);
+  flex: none;
+  overflow: auto;
+  border-right: 1px solid var(--border);
+  padding: 6px;
+  scrollbar-gutter: stable;
+}
+.shelf-list button,
+.shelf-files button {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  gap: 8px;
+}
+.shelf-archive {
+  align-items: flex-start;
+  padding: 7px 8px;
+}
+.shelf-archive svg {
+  margin-top: 2px;
+}
+.shelf-archive span {
+  display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.shelf-archive small,
+.shelf-head small,
+.shelf-more {
+  color: var(--muted);
+  font-size: 11px;
+}
+.shelf-archive.active,
+.shelf-files .active {
+  background: var(--soft);
+  color: var(--accent);
+}
+.shelf-problem {
+  color: #ffb38a !important;
+}
+.shelf-match {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 4px;
+  margin-bottom: 4px;
+}
+.shelf-hit {
+  padding: 3px 8px 3px 30px;
+  font-size: 12px;
+}
+.shelf-hit span,
+.shelf-files span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.shelf-more {
+  display: block;
+  padding: 2px 8px 2px 30px;
+}
+.shelf-detail {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 10px 15px;
+  overflow: hidden;
+}
+.shelf-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.shelf-head div {
+  margin-right: auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.shelf-head h3 {
+  margin: 0;
+  font-size: 14px;
+}
+.shelf-head button {
+  flex: none;
+  font-size: 12px;
+}
+.shelf-filter {
+  margin: 8px 0 4px;
+}
+.shelf-crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.shelf-crumbs button {
+  padding: 2px 5px;
+}
+.shelf-files {
+  flex: 1 1 40%;
+  min-height: 80px;
+  overflow: auto;
+  margin-top: 4px;
+}
+.shelf-files button {
+  padding: 3px 8px;
+}
+.shelf-files small {
+  margin-left: auto;
+  padding-left: 10px;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.shelf-preview {
+  flex: 1 1 50%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  margin-top: 6px;
+}
+.shelf-preview pre {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  background: var(--tile);
+  border-radius: 6px;
+  font:
+    12px/1.45 "Cascadia Mono",
+    Consolas,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.shelf-note {
+  font-size: 12px;
+  color: var(--muted);
+}

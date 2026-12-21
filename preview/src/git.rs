@@ -39,7 +39,12 @@ pub fn tracked(dir: &Path) -> Res<BTreeSet<String>> {
     if !out.status.success() || !out.stderr.is_empty() {
         return Err("Cannot verify Git index".into());
     }
-    let data = String::from_utf8(out.stdout).map_err(|_| "Unsupported Git path encoding")?;
+    tracked_from(&out.stdout)
+}
+
+/// Parse `ls-files --stage -z` output that the caller read successfully.
+pub fn tracked_from(listing: &[u8]) -> Res<BTreeSet<String>> {
+    let data = std::str::from_utf8(listing).map_err(|_| "Unsupported Git path encoding")?;
     let mut paths = BTreeSet::new();
     for rec in data.split_terminator('\0') {
         let (header, path) = rec.split_once('\t').ok_or("Invalid Git index record")?;
@@ -172,4 +177,77 @@ fn check(
         return Err("Unexpected Git ignore records".into());
     }
     Ok(result)
+}
+
+/// Where a checkout keeps its Git data. In an ordinary checkout `.git` is
+/// a folder; in a linked worktree or a submodule it is a file naming the
+/// folder (`gitdir: ...`). `common` holds refs, objects and config: a linked
+/// worktree shares its main repository's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GitDirs {
+    pub own: std::path::PathBuf,
+    pub common: std::path::PathBuf,
+    /// `.git` is a file pointing elsewhere.
+    pub pointer: bool,
+}
+
+/// None: the folder has no `.git` of its own (a plain folder project).
+pub fn git_dirs(checkout: &Path) -> Res<Option<GitDirs>> {
+    let marker = checkout.join(".git");
+    let meta = match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("Unreadable Git marker".into()),
+        Ok(m) => m,
+    };
+    if linked(&meta) {
+        return Err("Linked Git marker".into());
+    }
+    let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !linked(&m));
+    if meta.is_dir() {
+        return Ok(Some(GitDirs {
+            own: marker.clone(),
+            common: marker,
+            pointer: false,
+        }));
+    }
+    if !meta.is_file() || meta.len() > 4096 {
+        return Err("Unsupported Git marker".into());
+    }
+    let text = std::fs::read_to_string(&marker).map_err(|_| "Unreadable Git marker")?;
+    let target = text
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or("Unsupported Git marker")?;
+    let own = std::path::PathBuf::from(target);
+    let own = if own.is_absolute() {
+        own
+    } else {
+        checkout.join(own)
+    };
+    if !real_dir(&own) {
+        return Err("Git data folder missing or linked".into());
+    }
+    let common = match std::fs::read_to_string(own.join("commondir")) {
+        Ok(rel) => {
+            let rel = std::path::PathBuf::from(rel.trim());
+            if rel.is_absolute() {
+                rel
+            } else {
+                own.join(rel)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => own.clone(),
+        Err(_) => return Err("Unreadable shared Git folder".into()),
+    };
+    if !real_dir(&common) {
+        return Err("Shared Git folder missing or linked".into());
+    }
+    Ok(Some(GitDirs {
+        own,
+        common,
+        pointer: true,
+    }))
 }

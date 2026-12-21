@@ -125,7 +125,7 @@ fn modules(options: &CleanupOptions) -> &CleanupEntry {
 }
 
 #[test]
-fn watched_review_reuses_until_nested_write_and_rejects_stale_confirmation() {
+fn saved_list_opens_at_once_and_never_approves_a_member_that_stopped_qualifying() {
     let temp = tempfile::tempdir_in(fixture_base()).unwrap();
     let (cat, app, id) = fixture(temp.path());
     let (_watch, changes) = watch(&cat, temp.path());
@@ -142,19 +142,28 @@ fn watched_review_reuses_until_nested_write_and_rejects_stale_confirmation() {
         .recv_timeout(Duration::from_secs(10))
         .unwrap()
         .contains(&id));
-    assert!(cat
-        .confirm_cleanup(warm.operation_id, selected, vec![], |_, _, _| {})
-        .is_err());
+    let _ = (warm, selected);
+    // PA-I72: the dialog shows the saved list at once; measuring in the
+    // background brings it up to date.
+    let (shown, hits) = review(&cat, &id);
+    assert_eq!(hits, 1);
+    assert_eq!(modules(&shown).bytes, old);
+    cat.warm_cleanup(vec![id.clone()], Squeaky).unwrap();
+    let (refreshed, hits) = review(&cat, &id);
+    assert_eq!(hits, 1);
+    assert_eq!(modules(&refreshed).bytes, old + 2);
+    // A saved list never approves a member that stopped qualifying: it is
+    // reported on its own. A content rewrite alone is part of the folder.
+    git(&app, &["add", "-f", FILE]);
+    let selected = vec![modules(&refreshed).id.clone()];
+    let receipt = cat
+        .confirm_cleanup(refreshed.operation_id, selected, vec![], |_, _, _| {})
+        .unwrap();
+    assert_eq!(receipt.items[0].status, "blocked", "{receipt:?}");
     assert_eq!(
         fs::read_to_string(app.join(FILE)).unwrap(),
         "export default 123"
     );
-    let (changed, hits) = review(&cat, &id);
-    assert_eq!(hits, 0);
-    assert_eq!(modules(&changed).bytes, old + 2);
-    let (refreshed, hits) = review(&cat, &id);
-    assert_eq!(hits, 1);
-    assert_eq!(modules(&refreshed).bytes, old + 2);
 }
 
 #[test]
@@ -171,12 +180,14 @@ fn newly_staged_dependency_stays_protected() {
         .recv_timeout(Duration::from_secs(10))
         .unwrap()
         .contains(&id));
-    assert!(cat
+    let receipt = cat
         .confirm_cleanup(warm.operation_id, selected, vec![], |_, _, _| {})
-        .is_err());
+        .unwrap();
+    assert_eq!(receipt.items[0].status, "blocked", "{receipt:?}");
     assert!(app.join(FILE).is_file());
+    cat.remeasure_cleanup(vec![id.clone()], Squeaky).unwrap();
     let (changed, hits) = review(&cat, &id);
-    assert_eq!(hits, 0);
+    assert_eq!(hits, 1);
     assert!(changed
         .entries
         .iter()
@@ -219,14 +230,19 @@ fn restart_requires_journal_continuity_and_recounts_offline_edits() {
         let (_watch, _changes) = watch(&cat, temp.path());
         let (unchanged, hits) = review(&cat, &id);
         assert_eq!(modules(&unchanged).bytes, before);
-        assert_eq!(hits, usize::from(row["cursor"].is_string()));
+        assert_eq!(hits, 1);
+        let _ = &row;
         eprintln!("unchanged restart hits {hits}");
     }
     fs::write(app.join(FILE), "export default 1234").unwrap();
     let cat = Catalog::at(state).unwrap();
     let (_watch, _changes) = watch(&cat, temp.path());
-    let (changed, hits) = review(&cat, &id);
-    assert_eq!(hits, 0);
+    // PA-I72: the saved list shows first; the next measure recounts.
+    let (shown, hits) = review(&cat, &id);
+    assert_eq!(hits, 1);
+    assert_eq!(modules(&shown).bytes, before);
+    cat.warm_cleanup(vec![id.clone()], Squeaky).unwrap();
+    let (changed, _) = review(&cat, &id);
     assert_eq!(modules(&changed).bytes, before + 3);
 }
 
@@ -296,10 +312,12 @@ fn reopened_inventory_requires_live_evidence_even_without_notification() {
                 .is_err());
         }
         if changed {
-            fs::write(app.join(FILE), "changed before apply").unwrap();
+            git(&app, &["add", "-f", FILE]);
         }
-        let result = cat.confirm_cleanup(plan.operation_id, selected, vec![], |_, _, _| {});
-        assert_eq!(result.is_err(), changed, "{result:?}");
+        let receipt = cat
+            .confirm_cleanup(plan.operation_id, selected, vec![], |_, _, _| {})
+            .unwrap();
+        assert_eq!(receipt.items[0].status == "blocked", changed, "{receipt:?}");
         assert_eq!(app.join(FILE).exists(), changed);
         assert!(app.join("package.json").is_file());
     }
@@ -326,14 +344,22 @@ fn batch_refreshes_only_the_edited_project_and_keeps_modes_separate() {
         .recv_timeout(Duration::from_secs(10))
         .unwrap()
         .contains(&id));
+    // PA-I72: both saved lists show at once; measuring the edited
+    // project brings its list up to date, and only for that scope.
+    assert!(batch(Squeaky)
+        .0
+        .entries
+        .iter()
+        .all(|e| !e.source.ends_with("local.tmp")));
+    cat.warm_cleanup(vec![id.clone()], Squeaky).unwrap();
     let (deep, _, hits) = batch(Squeaky);
-    assert_eq!(hits, 1);
+    assert_eq!(hits, 2);
     assert!(deep
         .entries
         .iter()
         .any(|e| e.source.ends_with("local.tmp") && e.recycle));
     let (clean, _, hits) = batch(Artifacts);
-    assert_eq!(hits, 1);
+    assert_eq!(hits, 2);
     assert!(clean
         .entries
         .iter()
@@ -437,11 +463,12 @@ fn month_old_clean_estimate_can_reopen_but_never_approves_changed_members() {
     assert_eq!(hits, 1);
     assert_eq!(snapshot.checked, saved.measured);
     let selected = vec![modules(&draft).id.clone()];
-    fs::write(app.join(FILE), "drift").unwrap();
-    assert!(cat
+    git(&app, &["add", "-f", FILE]);
+    let receipt = cat
         .confirm_cleanup(draft.operation_id, selected, vec![], |_, _, _| {})
-        .is_err());
-    assert_eq!(fs::read_to_string(app.join(FILE)).unwrap(), "drift");
+        .unwrap();
+    assert_eq!(receipt.items[0].status, "blocked", "{receipt:?}");
+    assert!(app.join(FILE).is_file());
 }
 
 #[test]
@@ -484,6 +511,276 @@ fn confirmation_speed() {
             let previous = before.kinds.get(&kind).map_or(0, |m| m.measured_ms);
             if stage.measured_ms > previous {
                 eprintln!("{kind} {} ms", stage.measured_ms - previous);
+            }
+        }
+    }
+}
+
+// PA-I58 and PA-I66 · confirmation evidence and receipt estimates.
+
+/// Projects with verified npm output and one ignored scratch file that only
+/// Deep clean offers. The catalog root is registered as given.
+fn scratch_projects(temp: &Path, root: &Path, names: &[&str]) -> (Catalog, Vec<String>) {
+    let ids = names
+        .iter()
+        .map(|name| {
+            let path = root.join(name);
+            project(&path);
+            fs::write(path.join("notes.tmp"), "scratch notes\n").unwrap();
+            identity(&path).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let cat = catalog(temp, root);
+    cat.warm_cleanup(ids.clone(), Artifacts).unwrap();
+    cat.warm_cleanup(ids.clone(), Squeaky).unwrap();
+    for id in &ids {
+        cat.output_bytes(id, || false).unwrap();
+    }
+    (cat, ids)
+}
+
+fn potential(cat: &Catalog, id: &str) -> CleanupPotential {
+    cat.cleanup_potential()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap()
+}
+
+/// File names of the entries in a saved review row.
+fn saved_row(temp: &Path, id: &str, mode: PreviewMode) -> Vec<String> {
+    let db = temp.join("state").join("catalog.sqlite");
+    let saved = index::cache_get(&db, id, &format!("cleanup-1-{mode:?}"))
+        .unwrap()
+        .unwrap();
+    let row: serde_json::Value = serde_json::from_str(&saved.value).unwrap();
+    let mut names = row["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            Path::new(e["source"].as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+fn entry<'a>(plan: &'a CleanupOptions, id: &str, name: &str) -> &'a CleanupEntry {
+    plan.entries
+        .iter()
+        .find(|e| e.checkout_id == id && e.source.ends_with(name))
+        .unwrap()
+}
+
+#[test]
+fn receipt_lowers_saved_estimates_once_and_survives_restart() {
+    let temp = tempfile::tempdir_in(fixture_base()).unwrap();
+    let root = temp.path().join("work");
+    let (cat, ids) = scratch_projects(temp.path(), &root, &["app"]);
+    let id = &ids[0];
+    let before = potential(&cat, id);
+    let output = before.clean.unwrap();
+    assert!(output > 0 && !before.pending);
+    assert_eq!(
+        saved_row(temp.path(), id, Squeaky),
+        ["node_modules", "notes.tmp"]
+    );
+    assert_eq!(saved_row(temp.path(), id, Artifacts), ["node_modules"]);
+    let plan = cat.cleanup_options(vec![id.clone()], Artifacts).unwrap();
+    let modules = entry(&plan, id, "node_modules").clone();
+    let deep = cat.cleanup_options(vec![id.clone()], Squeaky).unwrap();
+    let notes = entry(&deep, id, "notes.tmp").bytes;
+    assert_eq!(before.deep, Some(modules.bytes + notes));
+    let receipt = cat
+        .confirm_cleanup(
+            plan.operation_id,
+            vec![modules.id.clone()],
+            vec![],
+            |_, _, _| {},
+        )
+        .unwrap();
+    assert_eq!(receipt.items.len(), 1);
+    assert_eq!(receipt.items[0].status, "deleted");
+    let check = |cat: &Catalog| {
+        let after = potential(cat, id);
+        assert_eq!(after.clean, Some(output.saturating_sub(modules.bytes)));
+        // The remaining estimate is dated by the receipt, not the old measurement.
+        assert!(after.clean_checked >= before.clean_checked);
+        // The folder left both scopes once: Deep clean keeps only the file.
+        assert_eq!(after.deep, Some(notes));
+        assert!(after.pending);
+        assert_eq!(saved_row(temp.path(), id, Squeaky), ["notes.tmp"]);
+        assert!(saved_row(temp.path(), id, Artifacts).is_empty());
+        assert!(cat
+            .pending()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == *id && p.reason == "cleanup"));
+    };
+    check(&cat);
+    assert!(!cat.apply_receipt(&receipt).unwrap());
+    check(&cat);
+    drop(cat);
+    let cat = Catalog::at(temp.path().join("state")).unwrap();
+    check(&cat);
+    assert!(!cat.apply_receipt(&receipt).unwrap());
+    check(&cat);
+    // An updated row is display only: a new review inspects live evidence.
+    let fresh = cat.cleanup_options(vec![id.clone()], Squeaky).unwrap();
+    assert_eq!(fresh.entries.len(), 1);
+    assert!(fresh.entries[0].source.ends_with("notes.tmp"));
+}
+
+#[test]
+fn partial_receipt_keeps_failed_and_unchecked_entries() {
+    let temp = tempfile::tempdir_in(fixture_base()).unwrap();
+    let root = temp.path().join("work");
+    let (cat, ids) = scratch_projects(temp.path(), &root, &["a", "b"]);
+    let (a, b) = (&ids[0], &ids[1]);
+    let before_b = potential(&cat, b);
+    let output_a = potential(&cat, a).clean.unwrap();
+    let plan = cat.cleanup_options(ids.clone(), Squeaky).unwrap();
+    let modules = entry(&plan, a, "node_modules").clone();
+    let failing = entry(&plan, b, "notes.tmp").id.clone();
+    // The Recycle Bin refuses b's scratch file; a's notes stay unchecked.
+    cat.simulate_recycle_bin(None);
+    let receipt = cat
+        .confirm_cleanup(
+            plan.operation_id,
+            vec![modules.id.clone(), failing.clone()],
+            vec![failing],
+            |_, _, _| {},
+        )
+        .unwrap();
+    let status = |id: &str| {
+        receipt
+            .items
+            .iter()
+            .find(|i| i.entry.checkout_id == id)
+            .unwrap()
+            .status
+            .clone()
+    };
+    assert_eq!(status(a), "deleted");
+    assert_eq!(status(b), "blocked");
+    assert!(root.join("b/notes.tmp").is_file());
+    let after_a = potential(&cat, a);
+    assert_eq!(after_a.clean, Some(output_a.saturating_sub(modules.bytes)));
+    assert_eq!(saved_row(temp.path(), a, Squeaky), ["notes.tmp"]);
+    let after_b = potential(&cat, b);
+    assert_eq!(
+        (after_b.clean, after_b.deep),
+        (before_b.clean, before_b.deep)
+    );
+    assert_eq!(
+        saved_row(temp.path(), b, Squeaky),
+        ["node_modules", "notes.tmp"]
+    );
+    assert!(after_a.pending && after_b.pending);
+}
+
+#[test]
+fn absent_and_present_units_settle_by_identity_with_forward_slash_root() {
+    let temp = tempfile::tempdir_in(fixture_base()).unwrap();
+    let native = temp.path().join("work");
+    fs::create_dir_all(&native).unwrap();
+    // Register the root with forward slashes; entries still match by identity.
+    let root = std::path::PathBuf::from(native.to_string_lossy().replace('\\', "/"));
+    let (cat, ids) = scratch_projects(temp.path(), &root, &["gone", "kept"]);
+    let (gone, kept) = (&ids[0], &ids[1]);
+    let output = potential(&cat, gone).clean.unwrap();
+    let (plan, _, _) = cat
+        .cleanup_inventory(ids.clone(), Squeaky, |_, _, _| {})
+        .unwrap();
+    let absent = entry(&plan, gone, "node_modules").clone();
+    let present = entry(&plan, kept, "node_modules").id.clone();
+    fs::rename(native.join("gone/node_modules"), temp.path().join("moved")).unwrap();
+    let receipt = cat
+        .confirm_cleanup(
+            plan.operation_id,
+            vec![absent.id.clone(), present],
+            vec![],
+            |_, _, _| {},
+        )
+        .unwrap();
+    let mut statuses = receipt
+        .items
+        .iter()
+        .map(|i| i.status.as_str())
+        .collect::<Vec<_>>();
+    statuses.sort();
+    assert_eq!(statuses, ["already_absent", "deleted"]);
+    assert!(!native.join("kept/node_modules").exists());
+    assert!(native.join("kept/package.json").is_file());
+    assert!(temp.path().join("moved/demo/index.js").is_file());
+    let after = potential(&cat, gone);
+    assert_eq!(after.clean, Some(output.saturating_sub(absent.bytes)));
+    for id in [gone, kept] {
+        assert_eq!(saved_row(temp.path(), id, Squeaky), ["notes.tmp"]);
+        assert!(saved_row(temp.path(), id, Artifacts).is_empty());
+        assert!(potential(&cat, id).pending);
+    }
+}
+
+#[test]
+fn each_item_boundary_rechecks_after_the_preflight() {
+    for mode in [Artifacts, Squeaky] {
+        for staged in [false, true] {
+            let temp = tempfile::tempdir_in(fixture_base()).unwrap();
+            let root = temp.path().join("work");
+            let (cat, ids) = scratch_projects(temp.path(), &root, &["a", "b"]);
+            let plan = cat.cleanup_options(ids.clone(), mode).unwrap();
+            let selected = ids
+                .iter()
+                .map(|id| entry(&plan, id, "node_modules").id.clone())
+                .collect::<Vec<_>>();
+            let touched = std::cell::RefCell::new(None);
+            // After the preflight passed, change the project processed second:
+            // stage a dependency file, or rewrite it with the same size.
+            let receipt = cat
+                .confirm_cleanup(plan.operation_id, selected, vec![], |n, _, current| {
+                    if n != 1 {
+                        return;
+                    }
+                    let other = ids.iter().find(|id| *id != current).unwrap();
+                    let path = root.join(if *other == ids[0] { "a" } else { "b" });
+                    if staged {
+                        git(&path, &["add", "-f", FILE]);
+                    } else {
+                        fs::write(path.join(FILE), "export default 2").unwrap();
+                    }
+                    *touched.borrow_mut() = Some((other.clone(), path));
+                })
+                .unwrap();
+            let (other, path) = touched.into_inner().unwrap();
+            for item in &receipt.items {
+                // PA-I72: a generated folder rewritten by its tool still
+                // goes; a file in it that Git now tracks stops that item.
+                let expected = if item.entry.checkout_id == other && staged {
+                    "blocked"
+                } else {
+                    "deleted"
+                };
+                assert_eq!(item.status, expected, "{mode:?} {staged} {item:?}");
+            }
+            if staged {
+                assert_eq!(
+                    fs::read_to_string(path.join(FILE)).unwrap(),
+                    "export default 1"
+                );
+                // Its saved estimates stay until the pending pass measures again.
+                assert_eq!(
+                    saved_row(temp.path(), &other, Squeaky),
+                    ["node_modules", "notes.tmp"]
+                );
+                assert!(potential(&cat, &other).pending);
+            } else {
+                assert!(!path.join(FILE).exists());
             }
         }
     }

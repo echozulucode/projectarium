@@ -9,7 +9,7 @@ import { Removal } from "./Removal";
 import { SettingsDialog, loadPreferences } from "./SettingsDialog";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./ipc";
 import { listen } from "@tauri-apps/api/event";
 import {
   Archive,
@@ -36,11 +36,21 @@ import {
   ShieldCheck,
   Settings,
   X,
+  FilePen,
+  Moon,
+  Zap,
 } from "lucide-react";
 import "./style.css";
 import { KeeperDialog, KeeperButton, type KeeperChoice } from "./Keeper";
-import { SpaceReceipt, size, type SpaceSample } from "./SpaceReceipt";
+import { SpaceReceipt, size, size as bytesLabel, type SpaceSample } from "./SpaceReceipt";
 import { ageSignal, duplicateGroups, isOlder, lastSignal } from "./triage";
+import {
+  compareSpace,
+  estimate as spaceEstimate,
+  total as spaceTotal,
+  type CleanupPotential,
+  type Estimate,
+} from "./potential";
 import { DuplicateList } from "./DuplicateList";
 import "./library.css";
 import {
@@ -50,6 +60,7 @@ import {
   matchesPath,
 } from "./RecoveryHistory";
 import { ArchiveQueue, type QueueReview } from "./ArchiveQueue";
+import { ArchiveShelf } from "./ArchiveShelf";
 
 type Root = {
   id: string;
@@ -233,6 +244,7 @@ function Preview({ text }: { text: string }) {
 const when = (s: number) => new Date(s * 1000).toLocaleString();
 const activityFilters = {
   older: "Older projects",
+  space: "Older · most space",
   quiet: "Dormant or low activity",
   dormant: "Dormant",
   low: "Low activity",
@@ -245,7 +257,7 @@ const activityFilters = {
 function matchesActivity(a: Assessment | undefined, filter: string) {
   if (!filter) return true;
   if (!a) return filter === "unchecked";
-  if (filter === "older") return isOlder(a);
+  if (filter === "older" || filter === "space") return isOlder(a);
   if (filter === "quiet") return a.rating === "dormant" || a.rating === "low";
   if (filter === "changes") return !!(a.staged || a.unstaged || a.untracked);
   return a.rating === filter;
@@ -781,7 +793,7 @@ function cleanupTitle(paths: string[]) {
 }
 
 /** The default total a scope would remove. */
-type ScopeTotal = { bytes: number; items: number };
+type ScopeTotal = { bytes: number; items: number; saved?: boolean };
 function scopeTotal(result: InspectionResult): ScopeTotal | undefined {
   if (!result.options) return undefined;
   const deep = result.snapshot.mode === "squeaky";
@@ -834,14 +846,21 @@ function ScopeToggle({
             onClick={() => pick(scope)}
           >
             <strong>{label}</strong>
-            <small>
+            <small data-testid={test + "-total"}>
               {total === undefined
-                ? scope === mode
-                  ? "…"
-                  : ""
+                ? "…"
                 : total.items
                   ? size(total.bytes)
                   : "Nothing"}
+              {scope === "squeaky" &&
+                total?.items &&
+                totals.artifacts !== undefined &&
+                total.bytes > totals.artifacts.bytes && (
+                  <span className="scope-extra" data-testid="deep-extra">
+                    {" "}
+                    · +{size(total.bytes - totals.artifacts.bytes)}
+                  </span>
+                )}
             </small>
           </button>
         );
@@ -937,9 +956,12 @@ function Cleanup({
   refresh,
   switchMode,
   totals,
+  other,
   done,
   idle,
 }: {
+  /** The other scope's list, to mark what only Deep clean removes. */
+  other?: CleanupEntry[];
   /** Resolves once no inspection for this review is still running. */
   idle: () => Promise<void>;
   result: InspectionResult;
@@ -999,6 +1021,15 @@ function Cleanup({
     retry(previous);
   }
   const chosen = plan?.entries.filter((e) => selected.includes(e.id)) ?? [];
+  // What Deep clean removes beyond Clean (PA-I72); in Clean, what it would add.
+  const cleanSources = deep && other ? new Set(other.map((e) => e.source)) : undefined;
+  const deepOnly = (e: CleanupEntry) => !!cleanSources && !cleanSources.has(e.source);
+  const extra =
+    !deep && other
+      ? other.filter(
+          (e) => !plan?.entries.some((c) => c.source === e.source),
+        )
+      : [];
   const risky = chosen.filter((e) => !e.recommended);
   const bytes = chosen.reduce((sum, e) => sum + e.bytes, 0);
   const recycled = chosen.reduce((sum, e) => sum + (e.recycle ? e.bytes : 0), 0);
@@ -1037,7 +1068,7 @@ function Cleanup({
     chosen.length > 0 && !stage && !invalid && !receipt && !!plan;
   async function apply() {
     if (!canApply || !plan) return;
-    setStage("Checking the selected items again…");
+    setStage("Cleaning…");
     dialog.current?.scrollTo(0, 0);
     try {
       await idle();
@@ -1325,6 +1356,12 @@ function Cleanup({
                           {size(entry.bytes)}
                           {deep &&
                             (entry.recycle ? " · Recycle Bin" : " · Permanent")}
+                          {deepOnly(entry) && (
+                            <em className="deep-only" data-testid="deep-only">
+                              {" "}
+                              · Deep clean only
+                            </em>
+                          )}
                         </span>
                       </label>
                       <small className="output-path">
@@ -1333,6 +1370,20 @@ function Cleanup({
                     </section>
                   ))}
                 </div>
+              </section>
+            )}
+            {extra.length > 0 && (
+              <section data-testid="deep-adds">
+                <h3 className="cleanup-group">
+                  Deep clean also removes · {size(extra.reduce((n, e) => n + e.bytes, 0))}
+                </h3>
+                {extra.slice(0, 12).map((e) => (
+                  <p key={e.id} className="output-path">
+                    <bdi>{e.source}</bdi> · {size(e.bytes)}
+                    {e.recycle ? " · Recycle Bin" : ""}
+                  </p>
+                ))}
+                {extra.length > 12 && <small>and {extra.length - 12} more</small>}
               </section>
             )}
             {!!skipped.length && (
@@ -1444,16 +1495,33 @@ type ArchiveReceipt = {
   excluded: string[];
   restored: string[];
 };
+type ArchiveClean = "artifacts" | "squeaky" | null;
+type Omission = { path: string; reason: string; keep: boolean };
+type ArchivePreview = {
+  source: string;
+  destination: string;
+  files: number;
+  bytes: number;
+  omitted: Omission[];
+  ignored: number;
+  ignored_bytes: number;
+  secrets: string[];
+  history: string | null;
+  removable: boolean;
+};
 function ArchiveReview({
   plan,
   apply,
+  remove,
 }: {
   plan: ArchivePlan;
   apply: (excluded: string[]) => void;
+  remove: boolean;
 }) {
   const [excluded, setExcluded] = useState(new Set<string>());
   const [filter, setFilter] = useState("");
   const [limit, setLimit] = useState(100);
+  const simple = !remove;
   const retained = plan.files.filter((file) => !excluded.has(file.path));
   const visible = retained.filter((file) =>
     file.path.toLowerCase().includes(filter.toLowerCase()),
@@ -1463,9 +1531,11 @@ function ArchiveReview({
     <>
       <p className="blocked">
         <strong>Unencrypted ZIP.</strong> The archive may contain credentials,
-        private files and Git history. Keep it in a trusted location. The
-        original project stays in place. The ZIP needs extra space, plus a
-        temporary copy for verification.
+        private files and Git history. Keep it in a trusted location.{" "}
+        {remove
+          ? "The project folder is deleted once the ZIP is verified; private files such as .env go into the ZIP so they are not lost."
+          : "The original project stays in place."}{" "}
+        The ZIP needs extra space, plus a temporary copy for verification.
       </p>
       <dl>
         <dt>Project</dt>
@@ -1487,7 +1557,7 @@ function ArchiveReview({
         <dt>Expires</dt>
         <dd>{when(plan.expires)}</dd>
       </dl>
-      {plan.secrets?.length > 0 && (
+      {simple && plan.secrets?.length > 0 && (
         <p data-testid="archive-secrets">
           Left out: {plan.secrets.length} secret{" "}
           {plan.secrets.length === 1 ? "file" : "files"} (
@@ -1496,7 +1566,7 @@ function ArchiveReview({
           folder.
         </p>
       )}
-      {plan.optional.length > 0 && (
+      {simple && plan.optional.length > 0 && (
         <section className="inspection">
           <h3>Optional omissions · {excluded.size} selected</h3>
           <p>
@@ -1561,10 +1631,144 @@ function ArchiveReview({
       <button
         data-testid="archive-apply"
         className="primary"
-        onClick={() => apply([...excluded])}
+        onClick={() =>
+          apply(simple ? [...excluded] : [])
+        }
       >
-        Create and verify ZIP
+        {remove ? "Archive and delete the folder" : "Create and verify ZIP"}
       </button>
+    </>
+  );
+}
+
+// The owner's archive (PA-I72): what goes in, what is left out and why, and
+// whether the folder is deleted afterwards.
+function ArchiveChoices({
+  preview,
+  clean,
+  setClean,
+  remove,
+  setRemove,
+  start,
+}: {
+  preview: ArchivePreview;
+  clean: ArchiveClean;
+  setClean: (c: ArchiveClean) => void;
+  remove: boolean;
+  setRemove: (r: boolean) => void;
+  start: () => void;
+}) {
+  const keep = preview.omitted.filter((o) => o.keep);
+  const groups = new Map<string, string[]>();
+  for (const o of preview.omitted)
+    groups.set(o.reason, [...(groups.get(o.reason) ?? []), o.path]);
+  const deep = clean === "squeaky";
+  return (
+    <>
+      <p data-testid="archive-summary">
+        <strong>
+          {(preview.files - (deep ? preview.ignored : 0)).toLocaleString()}{" "}
+          files ·{" "}
+          {size(preview.bytes - (deep ? preview.ignored_bytes : 0))}
+        </strong>{" "}
+        go into the ZIP from <code>{preview.source}</code>.{" "}
+        <small>
+          Saved in <code>{preview.destination}</code>. The ZIP needs extra
+          space, plus a temporary copy for verification.
+        </small>
+      </p>
+      <fieldset className="archive-steps" data-testid="archive-steps">
+        <legend>Leave out</legend>
+        {(
+          [
+            [
+              "squeaky",
+              "Deep clean",
+              preview.ignored
+                ? `Also leaves out ${preview.ignored.toLocaleString()} ignored files such as logs (${size(preview.ignored_bytes)}).`
+                : "Same as Clean for this project.",
+            ],
+            [
+              "artifacts",
+              "Clean",
+              "Keeps logs and local data files.",
+            ],
+            [
+              null,
+              "Exact copy",
+              "Every file and the Git history. Can fail on unusual repositories.",
+            ],
+          ] as [ArchiveClean, string, string][]
+        ).map(([value, label, hint]) => (
+          <label key={label}>
+            <input
+              type="radio"
+              name="archive-clean"
+              data-testid={"archive-clean-" + (value ?? "none")}
+              checked={clean === value}
+              onChange={() => setClean(value)}
+            />
+            <strong>{label}</strong> <small>{hint}</small>
+          </label>
+        ))}
+        <label>
+          <input
+            type="checkbox"
+            data-testid="archive-remove"
+            checked={remove}
+            disabled={!preview.removable && !!clean}
+            onChange={(e) => setRemove(e.target.checked)}
+          />
+          <strong>Delete the project folder</strong>{" "}
+          <small>
+            {!preview.removable && clean
+              ? "Not possible: some items below can't go into the ZIP."
+              : "after the ZIP is checked against it."}
+          </small>
+        </label>
+      </fieldset>
+      {preview.history && (
+        <p className="blocked" data-testid="archive-history-warning">
+          {preview.history}
+        </p>
+      )}
+      {preview.secrets.length > 0 && (
+        <p data-testid="archive-private">
+          {preview.secrets.length} private{" "}
+          {preview.secrets.length === 1 ? "file" : "files"} (
+          {preview.secrets.slice(0, 3).join(", ")}
+          {preview.secrets.length > 3 ? ", …" : ""}) never go into the ZIP.{" "}
+          {remove
+            ? "They are kept beside it in a private folder."
+            : "They stay in the project folder."}
+        </p>
+      )}
+      {clean && preview.omitted.length > 0 && (
+        <details className="exceptions" open={keep.length > 0}>
+          <summary data-testid="archive-omitted">
+            Left out: {preview.omitted.length.toLocaleString()} items
+            {keep.length ? ` · ${keep.length} can't be packed` : ""}
+          </summary>
+          {[...groups].map(([reason, paths]) => (
+            <div key={reason}>
+              <strong>{reason}</strong>
+              {paths.slice(0, 8).map((p) => (
+                <div key={p}>
+                  <code>
+                    <bdi>{p}</bdi>
+                  </code>
+                </div>
+              ))}
+              {paths.length > 8 && <small>and {paths.length - 8} more</small>}
+            </div>
+          ))}
+        </details>
+      )}
+      {clean && (
+        <button data-testid="archive-apply" className="primary" onClick={start}>
+          {remove ? "Archive and delete the folder" : "Create and verify ZIP"}
+        </button>
+      )}
     </>
   );
 }
@@ -1582,12 +1786,19 @@ function ArchiveDialog({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [plan, setPlan] = useState<ArchivePlan>();
+  const [preview, setPreview] = useState<ArchivePreview>();
+  // Batch archiving keeps exact copies; one project gets the owner's
+  // archive: Deep clean, ZIP, delete the folder (PA-I72).
+  const [clean, setClean] = useState<ArchiveClean>(queue ? null : "squeaky");
+  const [remove, setRemove] = useState(!queue);
+  const [exactError, setExactError] = useState("");
   const [query, setQuery] = useState("");
   const [incomplete, setIncomplete] = useState<string[]>([]);
   const [receipts, setReceipts] = useState<ArchiveReceipt[]>([]);
   const [space, setSpace] = useState<Readings>();
   const [confirm, setConfirm] = useState<ArchiveReceipt>();
   const [restored, setRestored] = useState<string>();
+  const [removed, setRemoved] = useState("");
   const [stage, setStage] = useState(
     id ? "Inspecting project…" : "Reading archive history…",
   );
@@ -1608,7 +1819,11 @@ function ArchiveDialog({
     listener
       .then(async () => {
         if (!live) return;
-        if (id) {
+        if (id && !queue) {
+          const next = await invoke<ArchivePreview>("archive_preview", { id });
+          setPreview(next);
+          setRemove(next.removable && !next.history);
+        } else if (id) {
           const next = await invoke<ArchivePlan>("archive_plan", { id });
           if (queue && next.source !== queue.path)
             throw new Error("Project path changed. Select the project again.");
@@ -1629,6 +1844,24 @@ function ArchiveDialog({
       void listener.then((stop) => stop()).catch(() => {});
     };
   }, [id]);
+  // The exact copy needs the full review; load it when chosen.
+  useEffect(() => {
+    if (!id || !preview || clean !== null || plan || stage || exactError)
+      return;
+    setStage("Reading every file…");
+    invoke<ArchivePlan>("archive_plan", { id })
+      .then((next) => {
+        setPlan(next);
+        setStage("");
+      })
+      .catch((e) => {
+        setExactError(
+          String(e) +
+            " Choose Clean or Deep clean: they leave out what can't be packed.",
+        );
+        setStage("");
+      });
+  }, [clean, plan, stage, exactError, preview]);
   useEffect(() => {
     if (!plan || stage || error) return;
     const timer = setTimeout(
@@ -1641,6 +1874,7 @@ function ArchiveDialog({
 
   async function apply(excluded: string[]) {
     if (!plan || stage || Date.now() >= plan.expires * 1000) return;
+    if (remove && !queue) return archiveProject(null, true);
     setStage("Creating and verifying ZIP…");
     try {
       const before = await sampleSpace();
@@ -1649,9 +1883,39 @@ function ArchiveDialog({
         excluded,
       });
       setPlan(undefined);
+      setPreview(undefined);
       setSpace({ before, after: await sampleSpace() });
       setReceipts([receipt]);
       onCreated?.(receipt.id);
+      setStage("");
+    } catch (e) {
+      failed(e);
+    }
+  }
+  async function archiveProject(clean: ArchiveClean, remove: boolean) {
+    if (!id || stage) return;
+    setStage("Creating and verifying ZIP…");
+    try {
+      const before = await sampleSpace();
+      const outcome = await invoke<{
+        receipt: ArchiveReceipt;
+        removed: boolean;
+        left: string | null;
+        kept: string | null;
+      }>("archive_project", { id, clean, remove });
+      setPlan(undefined);
+      setPreview(undefined);
+      setSpace({ before, after: await sampleSpace() });
+      setReceipts([outcome.receipt]);
+      setRemoved(
+        outcome.removed
+          ? "Project folder deleted."
+          : outcome.left
+            ? "The ZIP is verified, but part of the project folder could not be deleted: " +
+              outcome.left
+            : (outcome.kept ?? ""),
+      );
+      onCreated?.(outcome.receipt.id);
       setStage("");
     } catch (e) {
       failed(e);
@@ -1751,8 +2015,28 @@ function ArchiveDialog({
             </button>
           )}
         </div>
-      ) : error ? null : plan ? (
-        <ArchiveReview plan={plan} apply={apply} />
+      ) : error ? null : preview ? (
+        <>
+          <ArchiveChoices
+            preview={preview}
+            clean={clean}
+            setClean={(c) => {
+              setClean(c);
+              setExactError("");
+            }}
+            remove={remove}
+            setRemove={setRemove}
+            start={() => archiveProject(clean, remove)}
+          />
+          {clean === null && exactError && (
+            <p role="alert">{exactError}</p>
+          )}
+          {clean === null && plan && (
+            <ArchiveReview plan={plan} apply={apply} remove={remove} />
+          )}
+        </>
+      ) : plan ? (
+        <ArchiveReview plan={plan} apply={apply} remove={false} />
       ) : confirm ? (
         <>
           <p>
@@ -1775,6 +2059,11 @@ function ArchiveDialog({
         </>
       ) : (
         <>
+          {removed && (
+            <p role="status" data-testid="archive-removed">
+              {removed}
+            </p>
+          )}
           {restored && (
             <p role="status" data-testid="restore-result">
               Restored to <code>{restored}</code>
@@ -1885,6 +2174,49 @@ function ArchiveDialog({
   );
 }
 
+// One saved estimate and the scope it represents (PA-I68).
+function SpaceEstimate({ estimate: e }: { estimate: Estimate }) {
+  const when = e.checked
+    ? " · saved " + new Date(e.checked * 1000).toLocaleDateString()
+    : "";
+  if (e.section === "blocked")
+    return (
+      <span className="space-estimate" data-testid="space-estimate" data-scope="blocked">
+        Blocked{e.pending ? " · Changed" : ""}
+      </span>
+    );
+  if (e.section === "empty")
+    return (
+      <span className="space-estimate" data-testid="space-estimate" data-scope="empty" data-bytes={0}>
+        {e.scope} · nothing found{e.pending ? " · Changed" : ""}
+      </span>
+    );
+  if (e.section === "unknown")
+    return (
+      <span className="space-estimate" data-testid="space-estimate" data-scope="unknown">
+        Unknown{e.pending ? " · Changed" : ""}
+      </span>
+    );
+  return (
+    <span
+      className="space-estimate"
+      data-testid="space-estimate"
+      data-scope={e.scope}
+      data-bytes={e.bytes}
+      title={
+        (e.scope === "Deep clean"
+          ? "From the last Deep clean review. Includes what Clean offers."
+          : "Recognized build and dependency folders. Clean reviews them before anything is removed.") +
+        when +
+        (e.pending ? ". Changed since; checked at the next scan." : "")
+      }
+    >
+      {e.scope} · {size(e.bytes ?? 0)}
+      {e.pending && <em> · Changed</em>}
+    </span>
+  );
+}
+
 function App() {
   const [facets, setFacets] = useState(true);
   const [inspector, setInspector] = useState(true);
@@ -1985,6 +2317,16 @@ function App() {
   const [ready, setReady] = useState(false);
   const [rechecks, setRechecks] = useState(0);
   const [library, setLibrary] = useState<Project[]>();
+  // Projects changed since their last check (PA-I66). Shown as changed and
+  // checked at the next scheduled scan; earlier results stay visible.
+  const [pendingIds, setPendingIds] = useState<Set<string>>(new Set());
+  const [pendingSync, syncPending] = useState(0);
+  const [checkingPending, setCheckingPending] = useState(false);
+  // Saved cleanup estimates (PA-I68). Reading them starts no review.
+  const [potential, setPotential] =
+    useState<Map<string, CleanupPotential>>();
+  const [potentialVersion, reloadPotential] = useState(0);
+  const confirmStarted = useRef(0);
   useEffect(() => {
     let live = true;
     invoke<Record<string, string>>("keepers")
@@ -2007,7 +2349,8 @@ function App() {
   const matches = (row: Project, filter: string) =>
     matchesActivity(reports[row.candidate.id], filter);
   const comparing = finding === "duplicates";
-  const browsingOlder = !finding && rating === "older";
+  const browsingOlder = !finding && (rating === "older" || rating === "space");
+  const browsingSpace = !finding && rating === "space";
   const olderOnly = comparing && rating === "older";
   const olderCount = results.filter(
     (row) => !row.stale && matches(row, "older"),
@@ -2129,7 +2472,7 @@ function App() {
     : (finding ? (notice?.items ?? []) : results).filter(
         (row) =>
           matches(row, rating) &&
-          !(rating === "older" && row.stale) &&
+          !((rating === "older" || rating === "space") && row.stale) &&
           (showSubmodules || row.candidate.kind !== "submodule"),
       );
   if (notice && notice.key !== "quiet")
@@ -2138,7 +2481,8 @@ function App() {
     );
   if (
     notice?.key === "quiet" ||
-    (!comparing && ["older", "quiet", "low", "dormant"].includes(rating))
+    (!comparing &&
+      ["older", "space", "quiet", "low", "dormant"].includes(rating))
   ) {
     const age = (row: Project) =>
       ageSignal(reports[row.candidate.id]) ?? Infinity;
@@ -2147,7 +2491,29 @@ function App() {
         age(a) - age(b) || a.candidate.path.localeCompare(b.candidate.path),
     );
   }
-  if (output.ranked && !comparing) rows.sort(output.compare);
+  if (output.ranked && !comparing && !browsingSpace) rows.sort(output.compare);
+  // Most space: one saved estimate per project, largest first.
+  const estimates = new Map<string, Estimate>();
+  if (browsingSpace) {
+    for (const row of rows)
+      estimates.set(
+        row.candidate.id,
+        spaceEstimate(
+          potential?.get(row.candidate.id),
+          output.reading(row.candidate.id),
+          pendingIds.has(row.candidate.id),
+        ),
+      );
+    const key = (row: Project) => ({
+      estimate: estimates.get(row.candidate.id)!,
+      age: ageSignal(reports[row.candidate.id]),
+      path: row.candidate.path,
+    });
+    rows.sort((a, b) => compareSpace(key(a), key(b)));
+  }
+  const pendingCount = (library ?? []).filter(
+    (row) => !row.stale && pendingIds.has(row.candidate.id),
+  ).length;
   function signalLabel(row: Project) {
     const report = reports[row.candidate.id];
     if (!report) return "";
@@ -2156,7 +2522,35 @@ function App() {
       : ageSignal(report)
         ? "Folder estimate · " + date(ageSignal(report))
         : "No dated signal";
-    return report.rating + (matches(row, "changes") ? " · Local changes?" : "") + " · " + activity;
+    return (
+      (pendingIds.has(row.candidate.id) ? "Changed · checked at next scan · " : "") +
+      report.rating +
+      (matches(row, "changes") ? " · Local changes?" : "") +
+      " · " +
+      activity
+    );
+  }
+  // Compact state marks for a card (PA-I72): one colour band for the most
+  // important state, and an icon with a hover label for each.
+  function cardStates(row: Project) {
+    const report = reports[row.candidate.id];
+    const states: { key: string; label: string; Icon: typeof Moon }[] = [];
+    if (matches(row, "changes"))
+      states.push({ key: "changes", label: "Possible local changes", Icon: FilePen });
+    if (pendingIds.has(row.candidate.id))
+      states.push({ key: "pending", label: "Changed · checked again at the next scan", Icon: RefreshCw });
+    const last = report && lastSignal(report);
+    if (last && Date.now() / 1000 - last < 3 * 86400)
+      states.push({ key: "recent", label: "Changed in the last 3 days · " + date(last), Icon: Zap });
+    if (report?.rating === "dormant")
+      states.push({ key: "dormant", label: "Dormant", Icon: Moon });
+    return states;
+  }
+  function cardDate(row: Project) {
+    const report = reports[row.candidate.id];
+    if (!report) return "";
+    const last = lastSignal(report) || ageSignal(report);
+    return last ? date(last) : "";
   }
   const checkedCount = results.filter(
     (row) => !row.stale && fresh[row.candidate.id],
@@ -2393,6 +2787,69 @@ function App() {
 
     setLicense("");
   };
+  // Check these projects again now; earlier results stay visible meanwhile.
+  function remeasure(ids: string[]) {
+    if (!ids.length) return;
+    setChecks(({ fresh, previous }) => {
+      const next = { ...fresh };
+      const moved = { ...previous };
+      for (const id of ids)
+        if (next[id]) {
+          moved[id] = next[id];
+          delete next[id];
+        }
+      return { fresh: next, previous: moved };
+    });
+    dropSizes.current(ids);
+    setRechecks((n) => n + 1);
+    setPendingIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.delete(id);
+      return next.size === prev.size ? prev : next;
+    });
+  }
+  // Explicit request: handle changed projects now instead of at the next
+  // scheduled scan.
+  async function checkPendingNow() {
+    setCheckingPending(true);
+    try {
+      const ids = await invoke<string[]>("check_pending");
+      remeasure(ids);
+      reloadPotential((n) => n + 1);
+      syncPending((n) => n + 1);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setCheckingPending(false);
+    }
+  }
+  // After a cleanup: no immediate activity or size pass. Open drafts become
+  // stale, the reviewed projects are marked changed for the next scan, and
+  // displayed estimates come from what the backend saved from the receipt.
+  function afterCleanup(ids: string[]) {
+    epoch.current++;
+    setPendingIds((prev) => new Set([...prev, ...ids]));
+    bump((n) => n + 1);
+    const since = Math.floor(confirmStarted.current / 1000);
+    invoke<CleanupPotential[]>("cleanup_potential")
+      .then((list) => {
+        const saved = new Map(list.map((p) => [p.id, p]));
+        setPotential(saved);
+        reloadPotential((n) => n + 1);
+        // Only estimates recorded since this confirmation replace a reading.
+        output.assume(
+          ids.flatMap((id) => {
+            const p = saved.get(id);
+            return typeof p?.clean === "number" &&
+              (p.clean_checked ?? 0) >= since
+              ? [[id, p.clean] as [string, number]]
+              : [];
+          }),
+        );
+      })
+      .catch(() => undefined);
+    syncPending((n) => n + 1);
+  }
   async function reindex(id: string | null) {
     try {
       for (const r of id ? [id] : roots.map((s) => s.root.id))
@@ -2664,6 +3121,7 @@ function App() {
       !results[mode]?.options || results[mode]?.prior ||
       results[other] || targets.length > 8
     ) return;
+    // Started at once so both totals show side by side (PA-I72).
     speculative.current = window.setTimeout(async () => {
       if (token !== epoch.current) return;
       try {
@@ -2674,9 +3132,22 @@ function App() {
       } catch {
         // The other scope is inspected again if it is chosen.
       }
-    }, 600);
+    }, 0);
     return () => clearTimeout(speculative.current);
   }, [cleanup]);
+  // Both scopes' saved totals, so the review shows them side by side at
+  // once; each is replaced by its list when that arrives.
+  function savedTotal(mode: Mode): ScopeTotal | undefined {
+    if (!cleanup) return undefined;
+    let bytes = 0;
+    for (const key of cleanup.targets) {
+      const p = potential?.get(key);
+      const value = mode === "squeaky" ? p?.deep : p?.clean;
+      if (typeof value !== "number" || p?.pending) return undefined;
+      bytes += value;
+    }
+    return { bytes, items: bytes ? 1 : 0, saved: true };
+  }
   function pickScope(mode: Mode) {
     const c = cleanup;
     if (!c) return;
@@ -2733,20 +3204,24 @@ function App() {
       }
     });
     const changes = listen<string[]>("analysis-changed", ({ payload }) => {
-      // Files changed inside these projects: check them again.
-      setChecks(({ fresh, previous }) => {
-        const next = { ...fresh };
-        const moved = { ...previous };
-        for (const id of payload)
-          if (next[id]) {
-            moved[id] = next[id];
-            delete next[id];
-          }
-        return { fresh: next, previous: moved };
-      });
-      dropSizes.current(payload);
-      setRechecks((n) => n + 1);
+      // A scheduled or explicit pass found these projects changed: check
+      // them again.
+      remeasure(payload);
+      syncPending((n) => n + 1);
     });
+    // Display only: files changed inside these projects. Keep the earlier
+    // results and mark them changed until the next scheduled scan; start
+    // no activity or size check here.
+    const pendingChanges = listen<string[]>(
+      "analysis-pending",
+      ({ payload }) => {
+        setPendingIds((prev) => {
+          const next = new Set(prev);
+          for (const id of payload) next.add(id);
+          return next.size === prev.size ? prev : next;
+        });
+      },
+    );
     listening.then(() => invoke("watch")).catch(fail);
     // Startup: update only what changed while the app was closed. Saved
     // projects, checks and sizes are shown straight away.
@@ -2760,20 +3235,10 @@ function App() {
           // open review.
           const report = await invoke<{ changed: string[] }>("catch_up");
           if (report.changed.length) {
-            setChecks(({ fresh, previous }) => {
-              const next = { ...fresh };
-              const moved = { ...previous };
-              for (const id of report.changed)
-                if (next[id]) {
-                  moved[id] = next[id];
-                  delete next[id];
-                }
-              return { fresh: next, previous: moved };
-            });
-            dropSizes.current(report.changed);
-            setRechecks((n) => n + 1);
+            remeasure(report.changed);
             bump((n) => n + 1);
           }
+          syncPending((n) => n + 1);
         } catch (e) {
           fail(e);
         } finally {
@@ -2797,8 +3262,37 @@ function App() {
       document.removeEventListener("keydown", key);
       void listening.then((stop) => stop());
       void changes.then((stop) => stop());
+      void pendingChanges.then((stop) => stop());
     };
   }, []);
+  // The backend keeps the pending list across restarts and clears it after
+  // a scheduled or explicit pass.
+  useEffect(() => {
+    if (!pendingSync) return;
+    let live = true;
+    invoke<{ id: string }[]>("pending_projects")
+      .then((list) => {
+        if (live) setPendingIds(new Set(list.map((p) => p.id)));
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [pendingSync, refreshes]);
+  useEffect(() => {
+    if (!browsingSpace && !potentialVersion) return;
+    let live = true;
+    invoke<CleanupPotential[]>("cleanup_potential")
+      .then((list) => {
+        if (live) setPotential(new Map(list.map((p) => [p.id, p])));
+      })
+      .catch(() => {
+        if (live) setPotential(new Map());
+      });
+    return () => {
+      live = false;
+    };
+  }, [browsingSpace, potentialVersion, refreshes, pendingSync]);
   useEffect(() => {
     let live = true;
     invoke<State[]>("roots")
@@ -3014,20 +3508,49 @@ function App() {
         <FolderMenu
           rows={rows}
           roots={roots}
-          onClean={(key, mode) => {
+          onOpen={(key) => {
+            // Focus the project the menu is for; checked projects stay
+            // checked.
+            select(key);
+            setInspector(true);
+          }}
+          scope={(key) =>
+            ids.length > 1 && ids.includes(key) ? ids : [key]
+          }
+          onArchive={(keys) => {
+            if (keys.length === 1) setArchive({ id: keys[0] });
+            else
+              setQueue(
+                keys.map((key) => ({
+                  id: key,
+                  path:
+                    rows.find((r) => r.candidate.id === key)?.candidate.path ??
+                    "",
+                })),
+              );
+          }}
+          onClean={(keys, mode) => {
             // The details pane follows the project being cleaned, so the
             // review and the details never name different projects.
-            select(key);
-            void inspect(mode, [key]);
+            if (keys.length === 1) {
+              select(keys[0]);
+              void inspect(mode, keys);
+            } else void inspect(mode, keys, undefined, keys);
           }}
-          cleanBlocked={(key) => {
-            const row = rows.find((r) => r.candidate.id === key);
-            if (!row) return "This project is no longer listed.";
-            // A scan may run meanwhile: the review checks the project itself.
-            if (job) return "Wait for the current task to finish.";
-            if (row.stale) return "Refresh this location first.";
-            if (individual(row) || observed[key]?.protected)
-              return "This project is protected from cleanup.";
+          cleanBlocked={(keys) => {
+            for (const key of keys) {
+              const row = rows.find((r) => r.candidate.id === key);
+              if (!row) return "This project is no longer listed.";
+              // A scan may run meanwhile: the review checks the project itself.
+              if (job) return "Wait for the current task to finish.";
+              if (row.stale) return "Refresh this location first.";
+              if (individual(row) || observed[key]?.protected)
+                return keys.length > 1
+                  ? "A checked project is protected from cleanup."
+                  : "This project is protected from cleanup.";
+            }
+            if (keys.length > 1 && batchLocked)
+              return "Wait for checks of the checked projects to finish.";
             return undefined;
           }}
         />
@@ -3051,10 +3574,20 @@ function App() {
               </button>
               <button
                 data-testid="older"
-                aria-pressed={browsingOlder}
-                onClick={() => showView("", browsingOlder ? "" : "older")}
+                aria-pressed={browsingOlder && !browsingSpace}
+                onClick={() =>
+                  showView("", browsingOlder && !browsingSpace ? "" : "older")
+                }
               >
                 <Clock3 /> Older projects <span>{olderCount}</span>
+              </button>
+              <button
+                data-testid="most-space"
+                aria-pressed={browsingSpace}
+                title="Older projects with the largest saved cleanup estimates. Opening this starts no review."
+                onClick={() => showView("", browsingSpace ? "" : "space")}
+              >
+                <HardDrive /> Most space <span>{olderCount}</span>
               </button>
               <button
                 data-testid="duplicates"
@@ -3068,6 +3601,14 @@ function App() {
                 onClick={() => showView(comparing ? "" : "duplicates")}
               >
                 <Copy /> Duplicates <span>{copyCount}</span>
+              </button>
+              <button
+                data-testid="archive-view"
+                aria-pressed={finding === "archive"}
+                title="ZIP files in the archive folder: browse, search and save single files"
+                onClick={() => showView(finding === "archive" ? "" : "archive")}
+              >
+                <Archive /> Archive
               </button>
             </div>
             <IndexingPanel
@@ -3083,6 +3624,11 @@ function App() {
               }
               problems={indexing.problems}
               counters={indexing.counters}
+              pending={{
+                count: pendingCount,
+                busy: checkingPending || busy,
+                check: () => void checkPendingNow(),
+              }}
             />
             <div className="bar">
               <b>Locations</b>
@@ -3230,7 +3776,8 @@ function App() {
               }}
             />
           )}
-          {job && (
+          {/* The clean dialog shows its own progress; never twice. */}
+          {job && !cleanup && (
             <div className="job" role="status">
               <progress />
               {job}
@@ -3240,11 +3787,16 @@ function App() {
             (() => {
               const shown = cleanup.results[cleanup.mode];
               const totals = Object.fromEntries(
-                Object.entries(cleanup.results).flatMap(([m, r]) => {
-                  const total = r && scopeTotal(r);
+                (["artifacts", "squeaky"] as Mode[]).flatMap((m) => {
+                  const r = cleanup.results[m];
+                  const total = r ? scopeTotal(r) : savedTotal(m);
                   return total === undefined ? [] : [[m, total]];
                 }),
               ) as Partial<Record<Mode, ScopeTotal>>;
+              const other =
+                cleanup.results[
+                  cleanup.mode === "artifacts" ? "squeaky" : "artifacts"
+                ]?.options?.entries;
               const close = () => setCleanup(undefined);
               if (!shown)
                 return (
@@ -3272,6 +3824,7 @@ function App() {
                   }
                   result={shown}
                   totals={totals}
+                  other={other}
                   checking={!!job || busy}
                   scopeChanged={
                     !!cleanup.queue &&
@@ -3300,6 +3853,7 @@ function App() {
                   }
                   switchMode={pickScope}
                   idle={async () => {
+                    confirmStarted.current = Date.now();
                     clearTimeout(speculative.current);
                     await Promise.allSettled([...inflight.current.values()]);
                   }}
@@ -3309,7 +3863,7 @@ function App() {
                   }}
                   stale={cleanup.token !== epoch.current}
                   close={close}
-                  refresh={refresh}
+                  refresh={() => afterCleanup(cleanup.targets)}
                 />
               );
             })()}
@@ -3412,6 +3966,8 @@ function App() {
                 </button>
               </div>
             </div>
+          ) : finding === "archive" ? (
+            <ArchiveShelf />
           ) : (
             <div className="columns">
               <section className="results" ref={resultsRef}>
@@ -3419,7 +3975,13 @@ function App() {
                 {(comparing || browsingOlder) && (
                   <div className="library-title">
                     <div>
-                      <h2>{comparing ? "Duplicates" : "Older projects"}</h2>
+                      <h2>
+                        {comparing
+                          ? "Duplicates"
+                          : browsingSpace
+                            ? "Most space"
+                            : "Older projects"}
+                      </h2>
                       <span>
                         {comparing
                           ? rows.length +
@@ -3430,9 +3992,12 @@ function App() {
                             (comparisons.length === 1 ? " origin" : " origins")
                           : rows.length +
                             (rows.length === 1 ? " project" : " projects") +
-                            (output.ranked
-                              ? " · Largest output first"
-                              : " · Oldest first")}
+                            (browsingSpace
+                              ? " · Largest estimate first · Up to " +
+                                bytesLabel(spaceTotal([...estimates.values()]))
+                              : output.ranked
+                                ? " · Largest output first"
+                                : " · Oldest first")}
                       </span>
                     </div>
                     {comparing ? (
@@ -3456,7 +4021,9 @@ function App() {
                       </button>
                     )}
                     <small>
-                      {output.ranked
+                      {browsingSpace
+                        ? "Saved estimates, one scope per project: Deep clean includes Clean, so they are never added. Every cleanup is reviewed and checked again."
+                        : output.ranked
                         ? "Apparent build folder sizes include protected files. No savings assumed."
                         : comparing
                           ? "Shared origins in these results. Contents may differ."
@@ -3483,7 +4050,27 @@ function App() {
                   >
                     Select all ({bulk.length})
                   </button>
-                  {output.controls(rows)}
+                  {!browsingSpace && output.controls(rows)}
+                  {/* One reserved slot for background status, so checks and
+                      sizing never rewrap this bar and move the list. */}
+                  <span className="background-status">
+                    {rechecking && paused ? (
+                      <button
+                        data-testid="resume-checks-results"
+                        onClick={() => setPaused(false)}
+                      >
+                        Resume checks
+                      </button>
+                    ) : rechecking ? (
+                      <small title="Rechecking previous results…">
+                        Rechecking…
+                      </small>
+                    ) : output.sizing ? (
+                      <small data-testid="sizing" aria-live="polite">
+                        Sizing {output.progress}
+                      </small>
+                    ) : null}
+                  </span>
                   {!!dropped && (
                     <button
                       className="selection-change"
@@ -3495,14 +4082,6 @@ function App() {
                       removed · Changed, unavailable or outside results ×
                     </button>
                   )}
-                  {rechecking &&
-                    (paused ? (
-                      <button onClick={() => setPaused(false)}>
-                        Resume checks
-                      </button>
-                    ) : (
-                      <small>Rechecking previous results…</small>
-                    ))}
                   {ids.length > 0 ? (
                     <>
                       <span data-testid="selected-count">
@@ -3583,6 +4162,11 @@ function App() {
                       </>
                     )}
                   </div>
+                ) : browsingSpace && !potential ? (
+                  <div className="library-empty" data-testid="space-loading">
+                    <HardDrive />
+                    <h3>Reading saved estimates…</h3>
+                  </div>
                 ) : (comparing || browsingOlder) && !rows.length ? (
                   <div className="library-empty">
                     {comparing ? <Copy /> : <Clock3 />}
@@ -3648,15 +4232,45 @@ function App() {
                     }}
                   />
                 ) : browsingOlder ? (
-                  <div className="age-list">
-                    {rows.map((row) => {
+                  <div
+                    className="age-list"
+                    data-testid={browsingSpace ? "space-list" : undefined}
+                  >
+                    {rows.map((row, index) => {
                       const key = row.candidate.id;
                       const item = observed[key];
                       const a = item.activity;
                       const latest = ageSignal(a);
                       const copies = groups.get(item.git.origin ?? "");
+                      const est = estimates.get(key);
+                      const section =
+                        est &&
+                        est.section !==
+                          estimates.get(rows[index - 1]?.candidate.id ?? "")
+                            ?.section &&
+                        est.section !== "ranked"
+                          ? est.section
+                          : undefined;
                       return (
-                        <div className="age-row" data-folder-id={key} key={key}>
+                        <React.Fragment key={key}>
+                        {section && (
+                          <h3
+                            className="space-section"
+                            data-testid={"space-section-" + section}
+                          >
+                            {section === "blocked"
+                              ? "Blocked · a saved Deep clean review offered nothing"
+                              : section === "empty"
+                                ? "Nothing found to reclaim"
+                                : "No saved estimate yet · measured at the next scan or review"}
+                          </h3>
+                        )}
+                        <div
+                          className="age-row"
+                          data-folder-id={key}
+                          data-space={est?.section}
+                          data-pending={pendingIds.has(key) || undefined}
+                        >
                           {checkbox(row)}
                           <button
                             className="card"
@@ -3689,12 +4303,21 @@ function App() {
                               )}
                             </span>
                             <span className="age-date">
-                              {output.label(key) ?? activityAge(a)}
+                              {est ? (
+                                <SpaceEstimate estimate={est} />
+                              ) : (
+                                (output.label(key) ?? activityAge(a))
+                              )}
                             </span>
                             <span className="age-path">
                               {row.candidate.path}
                             </span>
                             <span className="age-source">
+                              {pendingIds.has(key) && (
+                                <em data-testid="pending-mark">
+                                  Changed · checked at next scan ·{" "}
+                                </em>
+                              )}
                               {!lastSignal(a)
                                 ? "Folder estimate"
                                 : latest === a.last_write
@@ -3718,6 +4341,7 @@ function App() {
                             </button>
                           )}
                         </div>
+                        </React.Fragment>
                       );
                     })}
                   </div>
@@ -3805,7 +4429,11 @@ function App() {
                         {checkbox(row)}
                         <button
                           className="card"
+                          data-state={cardStates(row)[0]?.key}
                           data-checkout={row.candidate.id}
+                          data-pending={
+                            pendingIds.has(row.candidate.id) || undefined
+                          }
                           aria-pressed={row.candidate.id === id}
                           key={row.candidate.id}
                           title={row.candidate.path}
@@ -3822,19 +4450,25 @@ function App() {
                           <strong>{name(row.candidate.path)}</strong>
                           <span className="meta">
                             {row.stale && <em>Stale · </em>}
-                            {kind(row)} ·{" "}
-                            {row.license === "absent"
-                              ? "No license"
-                              : row.license === "unknown"
-                                ? "License unknown"
-                                : row.license}
+                            {kind(row)}
                           </span>
                           <span
                             className="signal"
                             title={signalLabel(row)}
                             data-rating={reports[row.candidate.id]?.rating}
                           >
-                            {signalLabel(row)}
+                            {cardStates(row).map(({ key, label, Icon }) => (
+                              <span
+                                key={key}
+                                className="state-mark"
+                                data-mark={key}
+                                title={label}
+                                aria-label={label}
+                              >
+                                <Icon aria-hidden />
+                              </span>
+                            ))}
+                            {cardDate(row)}
                           </span>
                           {text && (
                             <span className="snippet">
@@ -3900,23 +4534,36 @@ function App() {
                           : background ||
                             checkedCount + " of " + results.length + " checked"}
                       </small>
-                      {background ? (
-                        <button
-                          onClick={() => {
-                            setPaused(true);
-                            setBackground("");
-                          }}
-                        >
-                          Pause
-                        </button>
-                      ) : paused ? (
-                        <button onClick={() => setPaused(false)}>
-                          Resume checks
-                        </button>
-                      ) : null}
+                      <span className="check-action">
+                        {background ? (
+                          <button
+                            data-testid="pause-checks"
+                            onClick={() => {
+                              setPaused(true);
+                              setBackground("");
+                            }}
+                          >
+                            Pause
+                          </button>
+                        ) : paused ? (
+                          <button
+                            data-testid="resume-checks"
+                            onClick={() => setPaused(false)}
+                          >
+                            Resume checks
+                          </button>
+                        ) : null}
+                      </span>
                     </div>
-                    {expanded && notices.length > 0 && (
-                      <div className="ranked">
+                    {expanded && (
+                      <div className="ranked reserved">
+                        {!notices.length && (
+                          <small className="ranked-empty">
+                            {checkedCount < results.length
+                              ? "Observations appear as projects are checked."
+                              : "Nothing needs attention."}
+                          </small>
+                        )}
                         {notices.map((n) => (
                           <button
                             key={n.key}
@@ -4234,7 +4881,14 @@ function App() {
         />
       )}
       {archive && (
-        <ArchiveDialog id={archive.id} close={() => setArchive(undefined)} />
+        <ArchiveDialog
+          id={archive.id}
+          close={() => {
+            setArchive(undefined);
+            // The folder may be gone after archiving (PA-I72).
+            if (archive.id) refresh();
+          }}
+        />
       )}
       <dialog ref={optionsDialog}>
         <h2>Root settings</h2>

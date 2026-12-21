@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./ipc";
 import { useEffect, useRef, useState } from "react";
 import { ArrowDownWideNarrow } from "lucide-react";
 import { size } from "./SpaceReceipt";
@@ -38,6 +38,9 @@ export function useOutputSizes(
   const run = useRef<{ live: boolean; token?: number } | undefined>(undefined);
   const [busyIds, setBusyIds] = useState<string[]>([]);
   const pending = useRef(false);
+  // Sizes taken from saved estimates after a cleanup, not measured in this
+  // session. They are measured again at the next scheduled scan.
+  const [estimated, setEstimated] = useState<Set<string>>(new Set());
 
   const flush = () => {
     pending.current = false;
@@ -63,6 +66,7 @@ export function useOutputSizes(
     invalidated.current.clear();
     setSizes(new Map());
     setFailed(new Map());
+    setEstimated(new Set());
     failures.current = new Map();
     queue.current = [];
     done.current = 0;
@@ -171,7 +175,25 @@ export function useOutputSizes(
     setPrevious((old) => new Map([...old, ...saved]));
     setSizes(new Map(known.current));
     setFailed(new Map(failures.current));
+    setEstimated((old) => {
+      const next = new Set(old);
+      for (const id of ids) next.delete(id);
+      return next.size === old.size ? old : next;
+    });
     setChanged((n) => n + 1);
+  }
+  // Show saved estimates (for example the remainder recorded from a cleanup
+  // receipt) without measuring anything now.
+  function assume(values: [string, number][]) {
+    if (!values.length) return;
+    for (const [id, bytes] of values) {
+      if (inFlight.current.has(id)) continue;
+      known.current.set(id, bytes);
+      failures.current.delete(id);
+    }
+    setSizes(new Map(known.current));
+    setFailed(new Map(failures.current));
+    setEstimated((old) => new Set([...old, ...values.map(([id]) => id)]));
   }
   const reading = (id: string) => sizes.get(id) ?? previous.get(id);
   function compare(a: Project, b: Project) {
@@ -181,14 +203,20 @@ export function useOutputSizes(
     const bytes = reading(id);
     // No recognized build output: nothing worth a label.
     if (bytes === undefined || bytes === 0) return null;
-    const saved = !sizes.has(id);
+    const saved = !sizes.has(id) || estimated.has(id);
     return (
       <span
         className="output-size"
         data-testid="output-size"
         data-saved={saved}
         title={
-          (saved ? (failed.has(id) ? "Last reading. Refresh failed. " : "Last reading. Checking again. ") : "") +
+          (estimated.has(id) && sizes.has(id)
+            ? "Saved estimate after cleanup. Measured again at the next scan. "
+            : saved
+              ? failed.has(id)
+                ? "Last reading. Refresh failed. "
+                : "Last reading. Checking again. "
+              : "") +
           "Apparent size in recognized build folders, including protected files. Cleanup eligibility is checked separately."
         }
       >
@@ -209,11 +237,6 @@ export function useOutputSizes(
           <ArrowDownWideNarrow />
           Largest first
         </button>
-        {progress && (
-          <span className="sizing" data-testid="sizing" aria-live="polite">
-            Sizing {progress}
-          </span>
-        )}
       </>
     );
   }
@@ -223,7 +246,10 @@ export function useOutputSizes(
     controls,
     label,
     drop,
+    assume,
     sizing: !!progress,
+    progress,
+    reading,
     // Projects being measured right now.
     measuring: busyIds,
     // For the indexing ring: projects measured or failed, of those sizable.

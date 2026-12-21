@@ -1,4 +1,8 @@
 Feature: Routine build cleanup
+  As a developer with new and unfinished projects
+  I want build output cleaned without Git ceremony
+  So that space comes back even before the first commit
+
   Scenario Outline: Clean local output before a first commit
     Given a developer has verified <output> in a new local project
     When the developer reviews build cleanup
@@ -24,20 +28,13 @@ Feature: Routine build cleanup
 
   Scenario: Save work before its first commit
     Given a new local repository has no remote
-    When the developer confirms a full archive
-    Then the archive preserves local work without requiring a commit
+    When the developer archives it
+    Then the ZIP holds the latest source without requiring a commit
 
   Scenario: Protect a staged output
     Given the developer reviews a generated folder before the first commit
     When the developer stages a file from that folder before confirmation
     Then the earlier approval cannot delete the folder
-
-  Scenario: Recover both versions of a draft
-    Given the developer stages a draft before the first commit
-    And the developer edits the draft again
-    When the developer restores a full archive into a separate folder
-    Then the staging area holds the earlier version
-    And the working folder holds the latest edit
 
   @pa_7_5
   Scenario: Reclaim space without retaining another copy

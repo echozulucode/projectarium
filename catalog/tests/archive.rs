@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
 use catalog::{ArchivePlan, Catalog};
+use model::PreviewMode;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -509,4 +510,130 @@ fn secret_files_stay_out_of_the_archive() {
     assert!(!copy.join(".env").exists() && !copy.join("config/server.key").exists());
     // The project folder keeps its secrets.
     assert!(root.join(".env").exists());
+}
+
+/// PA-I72, the owner's archive: Clean or Deep clean, then a verified ZIP in
+/// archive storage, then the project folder is deleted. Secrets go into the
+/// ZIP when the folder goes, so nothing but rebuildable output is lost.
+#[test]
+fn archive_cleans_packs_and_deletes_the_project_folder() {
+    for mode in [PreviewMode::Artifacts, PreviewMode::Squeaky] {
+        let f = Fixture::new();
+        fs::write(f.root.join(".env"), "SECRET=1").unwrap();
+        let outcome = f
+            .cat
+            .archive_project(&f.id, Some(mode), true, &|_| {})
+            .unwrap();
+        assert!(outcome.removed && outcome.left.is_none(), "{outcome:?}");
+        assert!(!f.root.exists());
+        assert!(outcome.receipt.destination.is_file());
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(outcome.receipt.destination.with_file_name("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        let packed = manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["path"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let has = |p: &str| packed.iter().any(|m| m == p);
+        // Source and untracked notes go in; Git data, build output and
+        // private files stay out. Private files are kept beside the ZIP.
+        assert!(has("tracked.txt") && has("notes λ.txt") && has("Cargo.toml"));
+        assert!(!packed
+            .iter()
+            .any(|p| p.starts_with(".git") && p != ".gitignore"));
+        assert!(
+            !has(".env") && !packed.iter().any(|p| p.starts_with("target")),
+            "{packed:?}"
+        );
+        let private = outcome.private.as_ref().unwrap();
+        assert_eq!(
+            fs::read_to_string(private.join(".env")).unwrap(),
+            "SECRET=1"
+        );
+        assert!(outcome.omitted.iter().any(|o| o.path == ".git" && !o.keep));
+        assert!(outcome
+            .omitted
+            .iter()
+            .any(|o| o.path == "target" && !o.keep));
+        // Clean keeps ignored data such as logs; Deep clean leaves it out.
+        assert_eq!(
+            has("local.bin"),
+            mode == PreviewMode::Artifacts,
+            "{packed:?}"
+        );
+        assert!(f.cat.detail(&f.id).is_err());
+    }
+}
+
+/// Without deletion the project stays and secrets stay out of the ZIP.
+#[test]
+fn archive_without_deletion_keeps_the_folder() {
+    let f = Fixture::new();
+    fs::write(f.root.join(".env"), "SECRET=1").unwrap();
+    let outcome = f.cat.archive_project(&f.id, None, false, &|_| {}).unwrap();
+    assert!(!outcome.removed && outcome.cleaned.is_none());
+    assert!(f.root.join(".env").is_file() && f.root.join(LOCK).exists());
+    assert!(outcome.receipt.excluded.contains(&".env".to_string()));
+}
+
+/// PA-I72: what cannot be packed is left out and listed, not an error. A
+/// nested repository with nowhere to fetch from keeps the folder; a link is
+/// left out; a huge package folder never counts toward the file limit.
+#[test]
+fn archive_leaves_out_what_it_cannot_pack_and_explains() {
+    let f = Fixture::new();
+    // 120,000 installed package files: far past the ZIP's file limit.
+    let modules = f.root.join("web/node_modules/pkg");
+    fs::create_dir_all(&modules).unwrap();
+    fs::write(f.root.join("web/package.json"), "{}").unwrap();
+    for n in 0..120 {
+        let dir = modules.join(format!("d{n}"));
+        fs::create_dir(&dir).unwrap();
+        for m in 0..1000 {
+            fs::write(dir.join(format!("{m}.js")), "x").unwrap();
+        }
+    }
+    let outside = f.root.parent().unwrap().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(f.root.join("linked"))
+        .arg(&outside)
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let vendor = f.root.join("vendor/lib");
+    fs::create_dir_all(&vendor).unwrap();
+    git(&vendor, &["init", "-q"]);
+    fs::write(vendor.join("lib.c"), "int x;").unwrap();
+    // Its own commit, with no remote: the only copy of that history.
+    git(&vendor, &["add", "lib.c"]);
+    git(&vendor, &["commit", "-qm", "local"]);
+    let preview = f.cat.archive_preview(&f.id, &|_| {}).unwrap();
+    let reason = |p: &str| preview.omitted.iter().find(|o| o.path == p).cloned();
+    assert!(
+        reason("web/node_modules").is_some_and(|o| !o.keep),
+        "{preview:?}"
+    );
+    assert!(reason("linked").is_some_and(|o| !o.keep));
+    assert!(reason("vendor/lib/.git").is_some_and(|o| o.keep));
+    assert!(!preview.removable);
+    assert!(preview
+        .history
+        .as_deref()
+        .is_some_and(|h| h.contains("not pushed")));
+    let outcome = f
+        .cat
+        .archive_project(&f.id, Some(PreviewMode::Artifacts), true, &|_| {})
+        .unwrap();
+    assert!(!outcome.removed);
+    assert!(outcome
+        .kept
+        .as_deref()
+        .is_some_and(|k| k.contains("vendor/lib/.git")));
+    assert!(f.root.join("tracked.txt").is_file() && outside.exists());
+    assert!(outcome.receipt.destination.is_file());
 }

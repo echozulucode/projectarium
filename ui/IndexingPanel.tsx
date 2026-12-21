@@ -54,6 +54,7 @@ export function IndexingPanel({
   coverage,
   problems,
   counters,
+  pending,
 }: {
   percent: number;
   stage: string;
@@ -61,6 +62,8 @@ export function IndexingPanel({
   coverage: string;
   problems: Problem[];
   counters?: Counters;
+  /** Projects changed since their last check, waiting for the next scan. */
+  pending?: { count: number; busy: boolean; check: () => void };
 }) {
   const [open, setOpen] = useState(false);
   return (
@@ -68,7 +71,11 @@ export function IndexingPanel({
       <div className="indexing-head">
         <Ring percent={percent} problems={problems.length} />
         <div>
-          <b data-testid="indexing-stage">{stage}</b>
+          {/* Two lines are always reserved for the stage, so a longer
+              stage or larger text never moves the rows below. */}
+          <b data-testid="indexing-stage" title={stage}>
+            {stage}
+          </b>
           {/* A fixed number of lines keeps the side pane from resizing. */}
           {Array.from({ length: 4 }, (_, i) => (
             <small key={i} title={lines[i]}>
@@ -80,7 +87,33 @@ export function IndexingPanel({
           </small>
         </div>
       </div>
-      {problems.length > 0 && (
+      {/* The pending and problem rows keep their space while empty, so
+          background changes never move the locations below. */}
+      <div
+        className="indexing-pending"
+        data-testid={pending?.count ? "pending-row" : undefined}
+        style={{ visibility: pending?.count ? "visible" : "hidden" }}
+        aria-hidden={!pending?.count}
+      >
+        <small title="Changed since the last check. Saved results stay until the next scheduled scan.">
+          {pending?.count ?? 0} changed · next scan
+        </small>
+        <button
+          data-testid="check-pending"
+          disabled={!pending?.count || pending.busy}
+          title="Check changed projects now"
+          onClick={pending?.check}
+        >
+          Check now
+        </button>
+      </div>
+      {problems.length === 0 ? (
+        <div className="indexing-problems" aria-hidden style={{ visibility: "hidden" }}>
+          <summary>
+            <CircleAlert />0 problems
+          </summary>
+        </div>
+      ) : (
         <details
           className="indexing-problems"
           data-testid="indexing-problems"

@@ -132,7 +132,14 @@ fn tracked_immunity_and_artifacts() {
         assert_eq!(item(&v, "node_modules").bytes, Some(4));
         assert_eq!(item(&v, "node_modules").decision, "review");
         assert_eq!(item(&v, ".venv").decision, "review");
-        assert_eq!(item(&v, "unowned/target").decision, "blocked");
+        // PA-I72: a `target` without Cargo.toml is an ordinary folder:
+        // never blocked, and offered by Deep clean through its ignore rule.
+        assert!(!v.blockers.iter().any(|b| b.contains("unowned")), "{v:?}");
+        let unowned = v.items.iter().find(|i| i.path == "unowned/target");
+        match mode {
+            PreviewMode::Artifacts => assert!(unowned.is_none(), "{v:?}"),
+            PreviewMode::Squeaky => assert_eq!(unowned.unwrap().decision, "review"),
+        }
     }
     assert_eq!(before, fs::read(f.c.path.join(".git/index")).unwrap());
 }

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./ipc";
 import { FolderOpen, X } from "lucide-react";
 import { size } from "./SpaceReceipt";
 

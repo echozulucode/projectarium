@@ -24,16 +24,20 @@ Feature: Retire a redundant checkout without losing work
       | a damaged recovery archive        |
 
   Scenario: A confirmation cannot be reused
-    Given I reviewed one checkout for quarantine
-    When I submit the wrong confirmation phrase
-    Then the checkout stays in place
-    And even the correct phrase requires a new review
+    Given I retired one checkout
+    When the same confirmation is sent again
+    Then nothing else moves
 
-  Scenario: A confirmation expires
-    Given I reviewed one checkout for quarantine
-    When five minutes pass before I confirm
-    Then the checkout stays in place
-    And I must review the current evidence again
+  @wip
+  Scenario: Retiring a checkout needs no typed code
+    Given I reviewed one checkout for retirement
+    When I confirm with a single button
+    Then the checkout moves to recovery
+
+  Scenario: An old review is checked again
+    Given I reviewed one checkout and left the review open for a long time
+    When I confirm
+    Then the current evidence is checked before anything moves
 
   Scenario: A review becomes stale
     Given I reviewed a checkout for quarantine

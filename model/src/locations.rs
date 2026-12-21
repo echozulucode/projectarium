@@ -38,6 +38,11 @@ enum Scope {
     Content,
     Sync,
     Cleanup,
+    /// Content rules as Cleanup applies them inside a project: tool cache
+    /// names (`.yarn`, `.gradle`, ...) there are the project's own
+    /// regenerable data or package contents. The user's real caches are
+    /// still caught by profile and configured-location rules (PA-I72).
+    ProjectContent,
 }
 fn test(path: &Path, scope: Scope) -> bool {
     #[cfg(windows)]
@@ -144,7 +149,8 @@ mod win {
     impl Rules {
         fn matches(&self, path: &str, scope: Scope) -> bool {
             if matches!(scope, Scope::Cleanup) {
-                return self.matches(path, Scope::Content) || self.matches(path, Scope::Sync);
+                return self.matches(path, Scope::ProjectContent)
+                    || self.matches(path, Scope::Sync);
             }
             let Some((_, relative)) = path.split_once('/') else {
                 return true;
@@ -238,15 +244,19 @@ mod win {
                             | ".KUBE"
                             | ".CREDENTIALS"
                             | ".SECRETS"
-                            | ".PNPM-STORE"
-                            | ".NPM"
-                            | ".YARN"
-                            | ".RUSTUP"
-                            | ".NUGET"
-                            | ".GRADLE"
-                            | ".M2"
-                            | "CARGO_HOME"
                     )
+                    || !matches!(scope, Scope::ProjectContent)
+                        && matches!(
+                            component,
+                            ".PNPM-STORE"
+                                | ".NPM"
+                                | ".YARN"
+                                | ".RUSTUP"
+                                | ".NUGET"
+                                | ".GRADLE"
+                                | ".M2"
+                                | "CARGO_HOME"
+                        )
                     || matches!(scope, Scope::Discovery)
                         && matches!(
                             component,

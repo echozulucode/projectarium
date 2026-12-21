@@ -1,6 +1,7 @@
 //! On-demand evidence only. No item confers authority to act on a path.
 mod git;
 mod walk;
+pub use git::{git_dirs, GitDirs};
 use model::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,12 +9,16 @@ use std::{
 };
 use walk::Entry;
 pub use walk::{
-    dependency_folder, disposable, environment_marker, next_build, pnpm_modules, source_summary,
-    unity_package_cache,
+    dependency_folder, disposable, environment_marker, fetched_git, next_build, pnpm_modules,
+    refetchable, source_summary, tool_cache, unity_package_cache,
 };
 
 const LIMIT: usize = 100_000;
 const MAX_ITEMS: usize = 5_000;
+const LIMIT_REACHED: &str = "Report exceeds inspection limit. No partial recommendations.";
+/// Shown when Deep clean falls back to build output for a very large project.
+pub const DEEP_LIMIT: &str =
+    "More ignored files than one review can list. Only build output and environments are offered.";
 
 /// Repeat Git's decision without walking or opening the exclusively pinned
 /// file. The caller separately checks HEAD and index immunity.
@@ -23,6 +28,12 @@ pub fn recheck_local_rule(root: &Path, relative: &str, reviewed: &str) -> Res<()
         Some(rule) if rule.local && !rule.negative() && rule.describe() == reviewed => Ok(()),
         _ => Err("Repository ignore rule changed or no longer applies".into()),
     }
+}
+
+/// Project kinds Clean and Deep clean can work on. Bare repositories have
+/// no working files (PA-I72: worktrees, submodules and plain folders too).
+pub fn cleanable(kind: DiscoveryKind) -> bool {
+    !matches!(kind, DiscoveryKind::Bare)
 }
 
 pub fn inspect(c: &Candidate, mode: PreviewMode) -> Res<Inspection> {
@@ -35,11 +46,39 @@ pub fn inspect_with_sizes(
     mode: PreviewMode,
     sizes: &mut dyn FnMut(&str) -> Option<u64>,
 ) -> Res<Inspection> {
-    if !matches!(c.kind, DiscoveryKind::Git | DiscoveryKind::Nested) || identity(&c.path)? != c.id {
+    inspect_with_index(c, mode, sizes, None)
+}
+
+/// As `inspect_with_sizes`, taking the tracked set from `index` (raw
+/// `ls-files --stage -z` output) when the caller has just read it and will
+/// verify afterwards that the index is unchanged. Otherwise Git is asked.
+pub fn inspect_with_index(
+    c: &Candidate,
+    mode: PreviewMode,
+    sizes: &mut dyn FnMut(&str) -> Option<u64>,
+    index: Option<&[u8]>,
+) -> Res<Inspection> {
+    if !cleanable(c.kind) || identity(&c.path)? != c.id {
         return Err("Unsupported checkout or changed identity".into());
     }
-    match inspect_tree(&c.path, mode, sizes).and_then(bounded_report) {
+    match inspect_tree(&c.path, mode, sizes, index).and_then(bounded_report) {
         Ok(view) => Ok(view),
+        // Deep clean lists ignored files one by one. With more than one
+        // review can hold, it still offers what Clean offers (PA-I72).
+        Err(reason) if reason == LIMIT_REACHED && mode == PreviewMode::Squeaky => {
+            match inspect_tree(&c.path, PreviewMode::Artifacts, sizes, index)
+                .and_then(bounded_report)
+            {
+                Ok(mut view) => {
+                    view.blockers.push(DEEP_LIMIT.into());
+                    Ok(view)
+                }
+                Err(reason) => Ok(Inspection {
+                    items: vec![],
+                    blockers: vec![reason],
+                }),
+            }
+        }
         Err(reason) => Ok(Inspection {
             items: vec![],
             blockers: vec![reason],
@@ -55,7 +94,7 @@ fn bounded_report(view: Inspection) -> Res<Inspection> {
         .sum::<usize>()
         + view.blockers.iter().map(String::len).sum::<usize>();
     if view.items.len() > MAX_ITEMS || size > 2 * 1024 * 1024 {
-        return Err("Report exceeds inspection limit. No partial recommendations.".into());
+        return Err(LIMIT_REACHED.into());
     }
     Ok(view)
 }
@@ -79,7 +118,7 @@ fn context(tree: &BTreeMap<String, Entry>, path: &str) -> Option<(&'static str, 
 /// listing-only estimate includes tracked files and never grants cleanup
 /// permission.
 pub fn output_bytes(c: &Candidate, canceled: &dyn Fn() -> bool) -> Res<u64> {
-    if !matches!(c.kind, DiscoveryKind::Git | DiscoveryKind::Nested) || identity(&c.path)? != c.id {
+    if !cleanable(c.kind) || identity(&c.path)? != c.id {
         return Err("Unsupported or replaced project".into());
     }
     if SharedPaths::configured().contains(&c.path) {
@@ -161,16 +200,29 @@ fn inspect_tree(
     dir: &Path,
     mode: PreviewMode,
     sizes: &mut dyn FnMut(&str) -> Option<u64>,
+    index: Option<&[u8]>,
 ) -> Res<Inspection> {
     let tree = walk::walk(dir, sizes)?;
-    let tracked = git::tracked(dir)?;
+    // A folder project without Git has nothing tracked and no ignore
+    // rules: Clean offers its recognized build folders and environments,
+    // and Deep clean offers the same (PA-I72).
+    let has_git = git::git_dirs(dir)?.is_some();
+    let tracked = match index {
+        Some(listing) => git::tracked_from(listing)?,
+        None if has_git => git::tracked(dir)?,
+        None => BTreeSet::new(),
+    };
     let tracked_keys: BTreeSet<_> = tracked.iter().map(|p| project_path(p)).collect();
     let paths = tree
         .iter()
         .filter(|(_, e)| !matches!(e, Entry::Block(_)))
         .map(|(p, _)| p.as_str())
         .collect::<Vec<_>>();
-    let rules = git::rules(dir, &paths)?;
+    let rules = if has_git {
+        git::rules(dir, &paths)?
+    } else {
+        BTreeMap::new()
+    };
     let mut result = Inspection::default();
     let mut artifacts: BTreeMap<String, PreviewItem> = BTreeMap::new();
     let mut grouped = BTreeSet::new();
@@ -188,7 +240,7 @@ fn inspect_tree(
     let mut owners: BTreeMap<&str, &str> = BTreeMap::new();
     for (path, entry) in &tree {
         if result.items.len() + artifacts.len() > MAX_ITEMS {
-            return Err("Report exceeds inspection limit. No partial recommendations.".into());
+            return Err(LIMIT_REACHED.into());
         }
         let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
         let owner = owners.get(parent).copied();
@@ -218,6 +270,8 @@ fn inspect_tree(
                     reason
                 } else if walk::next_build(&dir.join(path)) {
                     "Next.js build output, including its cache, rebuilt by next build or next dev. Deletes all untracked package and cache files, including private-looking names. Stop a running dev server first."
+                } else if walk::tool_cache(&dir.join(path)) && !walk::environment_marker(&dir.join(path)) {
+                    "Tool cache (marked by its tool as a cache), recreated the next time the tool runs. Deleted as one folder."
                 } else if path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case("PackageCache")) {
                     "Unity package cache (Library/PackageCache), rebuilt by Unity from Packages/manifest.json. Deletes all untracked package and cache files, including private-looking names."
                 } else {
@@ -256,7 +310,10 @@ fn inspect_tree(
             continue;
         }
         if owner.is_none() && *entry == Entry::Directory {
-            if let Some((marker, valid)) = context(&tree, path) {
+            // A folder only named like build output (`target` without
+            // Cargo.toml, `node_modules` without a manifest) is an ordinary
+            // folder: Deep clean takes it by its ignore rule (PA-I72).
+            if let Some((marker, true)) = context(&tree, path) {
                 let mut item = PreviewItem {
                     path: path.clone(),
                     group: "artifact".into(),
@@ -265,9 +322,6 @@ fn inspect_tree(
                     rule: evidence.clone(),
                     bytes: Some(0),
                 };
-                if !valid {
-                    block(&mut item, &format!("Missing or unsafe {marker}"));
-                }
                 if tracked_keys.contains(&project_path(path)) {
                     block(&mut item, "Artifact root is itself tracked by Git");
                 }

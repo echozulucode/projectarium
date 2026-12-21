@@ -33,21 +33,9 @@ pub(super) fn split(
         return Err("Confirm the items the app couldn't verify".into());
     }
     let mut absent = vec![];
+    // Any accepted item that is already gone is done (PA-I72).
     for entry in entries {
-        if !entry.directory || !entry.recommended || entry.recycle {
-            continue;
-        }
-        let report = p.reports.get(&entry.checkout_id).ok_or(CHANGED)?;
-        // Require the original reviewed folder classification even when a
-        // restored display row has no process-local tree.
-        if !report.inspection.items.iter().any(|i| {
-            matches!(i.group.as_str(), "artifact" | "environment")
-                && i.decision == "review"
-                && report.path.join(&i.path) == entry.source
-        }) {
-            return Err(CHANGED.into());
-        }
-        if missing(cat, entry)? {
+        if missing(cat, entry).unwrap_or(false) {
             absent.push(entry.clone());
         }
     }
@@ -74,7 +62,7 @@ fn missing(cat: &Catalog, entry: &CleanupEntry) -> Res<bool> {
         return Err(CHANGED.into());
     }
     match fs::symlink_metadata(&entry.source) {
-        Ok(m) if m.is_dir() && !linked(&m) => Ok(false),
+        Ok(_) => Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             check_keep(parent)?;
             Ok(true)
@@ -84,14 +72,14 @@ fn missing(cat: &Catalog, entry: &CleanupEntry) -> Res<bool> {
 }
 
 pub(super) fn receipt(cat: &Catalog, mut entry: CleanupEntry) -> Res<ReceiptItem> {
-    if !entry.recommended || !entry.directory || entry.recycle || !missing(cat, &entry)? {
+    if !missing(cat, &entry)? {
         return Err(CHANGED.into());
     }
     entry.destination.clear();
     Ok(ReceiptItem {
         entry,
         status: "already_absent".into(),
-        message: "Folder was already absent. Nothing was removed.".into(),
+        message: "Already gone. Nothing to do.".into(),
         deleted_bytes: 0,
         reclaimed_bytes: 0,
     })
