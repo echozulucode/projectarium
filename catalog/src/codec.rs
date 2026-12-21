@@ -154,7 +154,10 @@ fn encode<W: Write + Seek>(
     let mut zip = ZipWriter::new(writer);
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
-        .unix_permissions(0o600);
+        .unix_permissions(0o600)
+        // Record the permissions above on every platform. The Windows
+        // default marks entries as DOS, which drops them.
+        .system(zip::System::Unix);
     zip.start_file(MANIFEST, options).map_err(err)?;
     for chunk in bytes.chunks(65536) {
         tick()?;
@@ -231,7 +234,7 @@ fn verify_layout(input: &mut File, raw: &[u8], files: &[&Member], tick: &Tick<'_
         };
         let mode = if directory { 0o040700 } else { 0o100600 };
         if entry.name_raw() != expected.as_bytes()
-            || entry.name() != expected
+            || entry.name().map_err(err)? != expected
             || entry.size() != size
             || entry.header_start() != offset
             || entry.is_dir() != directory
@@ -246,6 +249,7 @@ fn verify_layout(input: &mut File, raw: &[u8], files: &[&Member], tick: &Tick<'_
         headers.push((offset, expected));
         offset = entry
             .data_start()
+            .ok_or("Missing ZIP member data")?
             .checked_add(entry.compressed_size())
             .ok_or("Archive offset overflow")?;
     }
@@ -439,6 +443,39 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), DATA);
     }
 
+    // The same fixture packed by the ZIP library used up to 0.2.1 (4.6.1).
+    // Archives made before the upgrade must keep restoring.
+    const EARLIER: &[&str] = &[
+        "504b0304140000000800000021005853f11abb000000090100000d0000006d616e69666573742e6a736f6e5d8f",
+        "4d0ec2201085af6266e18a68712214ae625c509851126c0da546637a20cfe1c5c4953fbbc9bcef7dc9bbc385f2",
+        "18871eac14100358e0782d532610f54a3482dddde1eccab146ab432cf51f62265f867c035bf24402ba5b79838d",
+        "80f1e8365b555198c54f6ded1d3f1f8be5a2927f0e7669fc48247e591aa7b1f5a695ca91c38e43873238a39431",
+        "d46a64afd9b064d56087dbd6cb9aa0328c466b69344a98f702e8ead314a86edb413cf443a6b02aa733d4e8bdc7",
+        "f6534af30b504b0304140000000000000021000000000000000000000000000d00000070726f6a6563742f2e67",
+        "69742f504b0304140000080800000021009865125a0f0000000d0000001900000070726f6a6563742f2e676974",
+        "2f636166c3a9202620746573744bcbac28292d4a55c8cfcba9640000504b010214031400000008000000210058",
+        "53f11abb000000090100000d00000000000000000000008081000000006d616e69666573742e6a736f6e504b01",
+        "021403140000000000000021000000000000000000000000000d0000000000000000000000c041e60000007072",
+        "6f6a6563742f2e6769742f504b01021403140000080800000021009865125a0f0000000d000000190000000000",
+        "00000000000080811101000070726f6a6563742f2e6769742f636166c3a920262074657374504b050600000000",
+        "03000300bd000000570100000000",
+    ];
+    #[cfg(windows)]
+    #[test]
+    fn archives_from_earlier_versions_still_restore() {
+        let hex = EARLIER.concat();
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let mut zip = tempfile::tempfile().unwrap();
+        zip.write_all(&bytes).unwrap();
+        let m = manifest();
+        let dest = tempfile::tempdir().unwrap();
+        extract(&mut zip, dest.path(), &m, &|| Ok(())).unwrap();
+        assert_eq!(fs::read(dest.path().join(&m.files[1].path)).unwrap(), DATA);
+    }
+
     #[cfg(windows)]
     #[test]
     fn round_trip_and_forced_zip64() {
@@ -453,7 +490,10 @@ mod tests {
             let mut archive = ZipArchive::new(&mut zip).unwrap();
             let file = archive.by_index_raw(2).unwrap();
             assert_eq!(
-                file.data_start() - file.header_start() - 30 - file.name_raw().len() as u64,
+                file.data_start().unwrap()
+                    - file.header_start()
+                    - 30
+                    - file.name_raw().len() as u64,
                 if large { 20 } else { 0 }
             );
             drop(file);

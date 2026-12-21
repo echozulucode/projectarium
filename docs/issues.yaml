@@ -743,3 +743,13 @@ issues:
       - {timestamp: 2026-12-21T06:30:00Z, note: "Owner asked for a simpler flow and reported Archive refused for 'Alternate streams are protected'. Saved list shown at once, one live check at accept, already-gone items done, unoffered items reported alone, remeasure after the run (R6.23). Zone.Identifier and SmartScreen streams allowed (R6.24). 272 tests, Clippy and 9 walks pass."}
       - {timestamp: 2026-12-21T13:00:00Z, note: "Owner approved cleaning worktrees, submodules and plain folders, and defined Archive as clean, ZIP, delete folder. Done (R6.25, R6.26). 278 tests, Clippy and 13 walks pass. The next_action note about plain folders and submodules staying inventory only no longer holds."}
       - {timestamp: 2026-12-21T15:30:00Z, note: "Owner's archive of an old repository failed with 'Oversized, conflicting or unsafe member list'. Clean and Deep clean archives now leave out and list what cannot be packed instead of failing, keep .git and private files out of the ZIP (private files saved beside it), and keep the folder only when something left out would be lost (R6.27). Also both cleanup totals side by side (R6.28), card state marks and right-click Archive (R6.29). New test archive_leaves_out_what_it_cannot_pack_and_explains (120,000-file node_modules, junction, nested repo with its own commit). 279 tests, Clippy and 13 walks pass."}
+  - id: PA-I75
+    title: Verify hosted dependency alerts on the first release candidate
+    severity: critical
+    observed: GitHub reported three zip alerts including one critical and a medium glib alert on f75984f. The working ZIP update and desktop migration satisfy the four known version floors locally.
+    expected: Verify all four alert states after submission. Keep the separate chrono maintenance warning visible.
+    trace_link: desktop/tests/dependency_versions.rs
+    status: open
+    next_action: Review the tested candidate and compare Dependabot on the next authorized push. Recheck CI before any release.
+    history:
+      - {timestamp: 2026-12-21T21:27:00Z, note: "Local audit and lock comparison completed. No hosted closure inferred."}

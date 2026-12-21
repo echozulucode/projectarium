@@ -12,7 +12,7 @@ notify="8"
 tempfile="3"
 activity={path="../activity"}
 preview={path="../preview"}
-zip={version="=4.6.1",default-features=false,features=["deflate-flate2"]}
+zip={version="=9.10.0",default-features=false,features=["deflate-flate2"]}
 flate2="1"
 sha2="0.10"
 uuid={version="1",features=["v4"]}

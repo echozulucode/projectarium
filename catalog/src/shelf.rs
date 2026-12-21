@@ -170,7 +170,7 @@ pub fn list_zip(path: &Path) -> Res<Vec<ShelfFile>> {
             for i in 0..zip.len() {
                 let entry = zip.by_index_raw(i).map_err(err)?;
                 files.push(ShelfFile {
-                    path: entry.name().replace('\\', "/"),
+                    path: entry.name().map_err(err)?.replace('\\', "/"),
                     directory: entry.is_dir(),
                     bytes: entry.size(),
                     packed: entry.compressed_size(),
@@ -191,7 +191,7 @@ fn central<R: Read + Seek>(zip: &zip::ZipArchive<R>, path: &Path) -> Option<Vec<
     let count = zip.len();
     let start = zip.central_directory_start();
     let names: Vec<String> = (0..count)
-        .map(|i| zip.name_for_index(i).map(|n| n.replace('\\', "/")))
+        .map(|i| Some(zip.name_for_index(i)?.ok()?.replace('\\', "/")))
         .collect::<Option<_>>()?;
     let mut reader = File::open(path).ok()?;
     reader.seek(std::io::SeekFrom::Start(start)).ok()?;
@@ -701,7 +701,7 @@ mod tests {
         let quick = central(&zip, &path).expect("quick path");
         for (i, q) in quick.iter().enumerate() {
             let e = zip.by_index_raw(i).unwrap();
-            assert_eq!(q.path, e.name());
+            assert_eq!(q.path, e.name().unwrap());
             assert_eq!(q.bytes, e.size());
             assert_eq!(q.packed, e.compressed_size());
             assert_eq!(q.directory, e.is_dir());

@@ -120,3 +120,4 @@ lessons:
   - Save a blocked review outcome separately from reusable rows. A ranking that only saw apparent sizes put a tracked build folder near the top (PA-I68).
   - Sweep the owner's whole library read-only before calling a cleanup rule safe. Synthetic fixtures never had shallow clones, crashed-Git locks, unborn repositories with an empty FETCH_HEAD, tracked symlinks, certifi's cacert.pem or tool caches that ignore themselves, and each blocked real projects outright (PA-I72).
   - Write each block as a real risk or a false alarm before adding it. A guard that refuses anything unusual turns every tool's normal leftovers into a block the owner hits one project at a time (PA-I72).
+  - Compare the hosted revision, pending release edits and final locks separately. A manifest alert can match a lock advisory through its package and published alias. Verify Linux dependencies even when testing on Windows (PA-I75).

@@ -3,6 +3,8 @@ type: plan
 ---
 # Projectarium: find, reclaim, and archive development projects
 
+**0.3.0 dependency follow-up.** Keep the ZIP 9.10 migration and the paired Tauri 2.13 upgrade together. Before tagging, confirm both hosted CI jobs (PA-I74) and the four Dependabot dispositions (PA-I75) against the submitted candidate. Review the chrono maintenance warning separately. See [local evidence](status.md#030-dependency-review). Release and signing remain on hold.
+
 **Status:** M1–M5, PA-6.1 through PA-6.7, PA-7.1 through PA-7.5 and PA-8.1 through PA-8.9 are integrated on Windows. PA-8.1 follows the [UI/UX review](reviews/ui-ux/README.md): cleanup has no typed codes, one review for any selection size, and Deep clean (formerly Squeaky Clean) as the deeper scope. The last installer rehearsal predates the new views. Archiving preserves the original. Checkout quarantine requires a separate review. See [contract](contract.md) and [verification](status.md).
 **Main objective** (owner, 2026-12-19): reclaim space. Clean offers whole regenerable folders, including pnpm `node_modules` and Next.js build folders with links, in one review; caution protects user work, not generated folders. See [AGENTS.md](../AGENTS.md) and the [review hand-off](handoff.md).
 **Next step** is PA-8.10. Measure why background checks restart and how much work an unchanged checkout triggers. Queue changes for the next scan, update remaining cleanup estimates from receipts and stabilize both panes. Track confirmation overhead separately under PA-I58. See the [new session prompt](handoff.md). Signing remains on hold and permanent project deletion stays disabled.

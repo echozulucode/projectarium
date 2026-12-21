@@ -3,6 +3,20 @@ type: status
 ---
 # Projectarium status
 
+## 0.3.0 dependency review
+
+On December 21, 2026, a separate worktree reproduced the local first-release edits on top of f75984f. The existing release work had already upgraded zip from 4.6.1 to 9.10.0. The additional desktop changes move Tauri to 2.13.1, tauri-build to 2.8.1, rfd to 0.18.0 and the UI API to 2.13.0. The locked Linux tree resolves glib 0.22.11. The release version stays at 0.3.0.
+
+The [provider comparison](research.md#030-provider-comparison-21-december-2026) accounts for all four open dependency alerts. Using the same December 19 feeds, OSV-Scanner 2.8.0 reported six affected Rust packages on the hosted lock, three with the pending changes and one in the candidate. Cargo Audit 0.23.0 reported ten advisory entries, then zero, then zero. Warnings declined from three to one. The UI lock had zero OSV matches at all three stages. These offline checks skipped yanked status.
+
+Windows checks used Rust 1.97.0, Node 24.13.0 and just 1.60.0. `just audit` passed with zero npm vulnerabilities. Cargo Audit 0.22.0 warned about unmaintained chrono 0.4.45 in activity and an advisory for the unrelated registry crate named model. The locked model 0.3.0 is a local workspace package. No advisory suppression was added.
+
+`just check-version 0.3.0`, `just setup`, `just build`, `just test walk`, `just ui-check` and `just archive-check` passed on disposable Windows fixtures. The workspace passed 289 tests and ignored 12. Two new tests check every locked zip and glib version and the JS/Rust Tauri minor pairing. The Node space, continuity and potential suites passed 11 tests. After the separate archive scenario annotations arrived, formatting passed and `just trace` linked three of 277 scenarios to tests. The archive test edits changed only comments.
+
+The combined `just verify` invocation could not replace the running desktop executable during a concurrent archive walk. All constituent recipes passed separately. The remaining native, action, productivity, removal, triage, individual and relink checks passed in sequence. The ignored 1,000-project benchmark also passed when invoked separately.
+
+Windows and Linux hosted CI results, hosted alert closure and signing remain open. No release workflow or installer was run.
+
 M1–M5, PA-6.1 through PA-6.7, PA-7.1 through PA-7.5, [PA-8.1](#pa-81-cleanup-without-typed-codes) and the [indexing rework](#fast-first-list-and-background-indexing-2026-12-19) are integrated on Windows. Verified ZIP and restore are available for supported projects. See [run instructions](../README.md) and the latest fixture results below. Desktop file quarantine and whole-checkout quarantine each require separate confirmation. CLI and MCP remain read-only. See [PA-7.5](#pa-75-permanent-build-cleanup) and the [productivity review](#productivity-review-for-pa-7).
 
 ## M1 catalog
