@@ -693,6 +693,11 @@ async fn open_shelf_folder(cat: State<'_, Catalog>, id: Option<String>) -> Res<(
 }
 
 #[tauri::command]
+fn app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
 fn archive_location(cat: State<'_, Catalog>) -> std::path::PathBuf {
     cat.archive_location()
 }
@@ -775,6 +780,7 @@ fn main() {
             open_cleanup_folder,
             open_archive_folder,
             archive_location,
+            app_version,
             shelf,
             shelf_files,
             shelf_search,

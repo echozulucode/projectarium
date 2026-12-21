@@ -20,6 +20,7 @@ const HELP: &str = "projectarium commands (JSON output)
   verify-archive ARCHIVE_ID          check ZIP SHA-256 against saved receipt
   mcp --root ROOT_ID [--root ID...]  serve scoped local read-only tools over stdio
   forget ROOT_ID                     remove from catalog only
+  --version                          print the version
 
 Dates are inclusive local HEAD commit timestamps in Unix seconds.
 No command changes a project.";
@@ -32,6 +33,9 @@ fn run(mut args: VecDeque<String>) -> Res<String> {
     let command = args.pop_front().unwrap_or_default();
     if matches!(command.as_str(), "" | "--help" | "-h" | "help") {
         return Ok(HELP.into());
+    }
+    if matches!(command.as_str(), "--version" | "-V" | "version") {
+        return Ok(concat!("projectarium ", env!("CARGO_PKG_VERSION")).into());
     }
     if command == "mcp" {
         mcp::serve(args)?;

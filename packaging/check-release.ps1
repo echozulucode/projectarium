@@ -10,7 +10,7 @@ try {
     $pin = [IO.File]::OpenRead($copy)
     try {
         & "$PSScriptRoot/sign.ps1" -VerifyOnly -Path $copy
-        $child = Start-Process -FilePath $copy -WorkingDirectory $fixture.FullName -WindowStyle Hidden -PassThru -ArgumentList "/S /D=$install"
+        $child = Start-Process -FilePath $copy -WorkingDirectory $fixture.FullName -WindowStyle Hidden -PassThru -ArgumentList "/S /NOSHORTCUT /D=$install"
         if (!$child.WaitForExit(120000)) { $child.Kill(); $child.WaitForExit(); throw 'Verification setup timed out.' }
         if ($child.ExitCode) { throw 'Verification setup failed.' }
         foreach ($name in 'projectarium.exe','projectarium-desktop.exe','Uninstall.exe') {

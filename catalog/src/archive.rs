@@ -143,7 +143,15 @@ fn local_history(root: &Path) -> Option<String> {
     if !has_head {
         return None;
     }
-    let commits = count(&["rev-list", "--count", "--branches", "--not", "--remotes"]);
+    // HEAD too: commits made on a detached HEAD are on no branch.
+    let commits = count(&[
+        "rev-list",
+        "--count",
+        "HEAD",
+        "--branches",
+        "--not",
+        "--remotes",
+    ]);
     let stashes = discovery::plumbing(
         root,
         &["for-each-ref", "--format=%(objectname) %(refname)"],
@@ -290,6 +298,20 @@ fn publish(_: tempfile::TempDir, _: &Path) -> Res<()> {
     Err("Requires Windows NTFS".into())
 }
 
+/// Move a project folder in one step. A scan, indexer or antivirus may hold
+/// it for a moment, so wait up to about ten seconds before giving up.
+fn move_patiently(from: &Path, to: &Path, id: &str) -> Res<()> {
+    let mut moved = quarantine::move_checkout(from, to, id, &|| Ok(()));
+    for wait in [250, 500, 1000, 1500, 2000, 2500, 2500] {
+        if moved.is_ok() || !from.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        moved = quarantine::move_checkout(from, to, id, &|| Ok(()));
+    }
+    moved
+}
+
 fn verify_tree(root: &Path, manifest: &Manifest, tick: &dyn Fn() -> Res<()>) -> Res<()> {
     let (files, git) = source::inspect_tree(root, manifest.git.is_some(), tick, true)?;
     // An omitted secret that Git sees as untracked changes the status
@@ -306,7 +328,7 @@ impl Catalog {
     fn begin_archive(&self) -> Res<impl Sized> {
         let home = quarantine::lock_directory(&self.home)?;
         self.storage_check()?;
-        let guard = self.writer()?;
+        let guard = self.patient_writer(30)?;
         self.preservation.cancel.store(false, Ordering::Release);
         Ok((home, guard))
     }
@@ -615,13 +637,22 @@ impl Catalog {
             .parent()
             .ok_or("Missing archive")?
             .to_path_buf();
+        // Neither in the ZIP nor saved beside it: ignored files Deep clean
+        // left out. They go to the Recycle Bin, as they do in Deep clean.
+        let skipped: Vec<String> = outcome
+            .receipt
+            .excluded
+            .iter()
+            .filter(|p| !s.secrets.contains(p) && s.members.iter().any(|m| &m.path == *p))
+            .cloned()
+            .collect();
         self.save_private(&s, &bundle, &mut outcome, progress)?;
         progress("Deleting the project folder");
-        self.delete_smart(&s, &mut outcome)?;
+        self.delete_smart(&s, &skipped, &mut outcome)?;
         Ok(outcome)
     }
 
-    fn delete_smart(&self, s: &Smart, outcome: &mut ArchiveOutcome) -> Res<()> {
+    fn delete_smart(&self, s: &Smart, skipped: &[String], outcome: &mut ArchiveOutcome) -> Res<()> {
         self.delete_archived(
             &s.c,
             &|p: &Path| {
@@ -631,6 +662,7 @@ impl Catalog {
                         == s.members,
                 )
             },
+            skipped,
             outcome,
         )
     }
@@ -707,6 +739,7 @@ impl Catalog {
             self.delete_archived(
                 &c,
                 &|p: &Path| Ok(source::inventory(p, true, &|| self.checkpoint(), false)? == files),
+                &[],
                 &mut outcome,
             )?;
             return Ok(outcome);
@@ -722,18 +755,30 @@ impl Catalog {
         if packed != manifest.files || !s.removable() {
             return Err(changed.into());
         }
+        // Neither in the ZIP nor saved beside it: ignored files Deep clean
+        // left out. They go to the Recycle Bin, as they do in Deep clean.
+        let skipped: Vec<String> = outcome
+            .receipt
+            .excluded
+            .iter()
+            .filter(|p| !s.secrets.contains(p) && s.members.iter().any(|m| &m.path == *p))
+            .cloned()
+            .collect();
         self.save_private(&s, &bundle, &mut outcome, progress)?;
         progress("Deleting the project folder");
-        self.delete_smart(&s, &mut outcome)?;
+        self.delete_smart(&s, &skipped, &mut outcome)?;
         Ok(outcome)
     }
 
     /// Move the project folder aside in one step, compare it with what was
-    /// packed, then delete it; anything different is moved back.
+    /// packed, then delete it; anything different is moved back. `skipped`
+    /// names files left out of the ZIP that no tool recreates: they go to
+    /// the Recycle Bin first, and the folder is kept when they cannot.
     fn delete_archived(
         &self,
         c: &Candidate,
         same: &dyn Fn(&Path) -> Res<bool>,
+        skipped: &[String],
         outcome: &mut ArchiveOutcome,
     ) -> Res<()> {
         let source = c.path.clone();
@@ -745,16 +790,7 @@ impl Catalog {
         let aside = parent.join(format!(".{name}.archived-{}", &outcome.receipt.id[..8]));
         fs::create_dir(&aside).map_err(err)?;
         let holding = aside.join(name);
-        // A scan, indexer or antivirus may hold the folder for a moment.
-        let mut moved = quarantine::move_checkout(&source, &holding, &c.id, &|| Ok(()));
-        for wait in [250, 500, 1000, 1500, 2000, 2500, 2500] {
-            if moved.is_ok() || !source.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(wait));
-            moved = quarantine::move_checkout(&source, &holding, &c.id, &|| Ok(()));
-        }
-        if let Err(e) = moved {
+        if let Err(e) = move_patiently(&source, &holding, &c.id) {
             let _ = fs::remove_dir(&aside);
             let users = crate::holders::holders(&source);
             outcome.in_use = true;
@@ -771,14 +807,27 @@ impl Catalog {
             return Ok(());
         }
         if !same(&holding).unwrap_or(false) {
-            quarantine::move_checkout(&holding, &source, &c.id, &|| Ok(())).map_err(|_| {
+            move_patiently(&holding, &source, &c.id).map_err(|e| {
                 format!(
-                    "The project changed after packing and could not be put back. It is at {}. The ZIP was kept.",
+                    "The project changed after packing and could not be put back ({e}). It is at {}. The ZIP was kept.",
                     holding.display()
                 )
             })?;
             let _ = fs::remove_dir(&aside);
             outcome.kept = Some("The project changed while it was packed, so the folder was kept. Archive it again to include the changes.".into());
+            return Ok(());
+        }
+        if let Err(e) = self.recycle_skipped(&aside, &holding, name, skipped) {
+            move_patiently(&holding, &source, &c.id).map_err(|e| {
+                format!(
+                    "Files left out of the ZIP could not go to the Recycle Bin, and the project could not be put back ({e}). It is at {}. The ZIP was kept.",
+                    aside.display()
+                )
+            })?;
+            let _ = fs::remove_dir(&aside);
+            outcome.kept = Some(format!(
+                "The ZIP is saved, but the ignored files left out of it could not go to the Recycle Bin, so the project folder was kept ({e}). Archive it with Clean to put them in the ZIP."
+            ));
             return Ok(());
         }
         match fs::remove_dir_all(&aside) {
@@ -787,6 +836,39 @@ impl Catalog {
         }
         let _ = self.remove_missing_below(&source);
         Ok(())
+    }
+
+    /// Gather `skipped` from the set-aside project into one folder, so the
+    /// Recycle Bin shows a single item, and recycle it. On failure every
+    /// file is back in `holding`.
+    fn recycle_skipped(
+        &self,
+        aside: &Path,
+        holding: &Path,
+        name: &str,
+        skipped: &[String],
+    ) -> Res<()> {
+        if skipped.is_empty() {
+            return Ok(());
+        }
+        let bin = aside.join(format!("{name} (left out of the archive)"));
+        let mut moved: Vec<&String> = Vec::new();
+        let result = (|| {
+            for path in skipped {
+                let target = bin.join(path);
+                fs::create_dir_all(target.parent().ok_or("Missing folder")?).map_err(err)?;
+                fs::rename(holding.join(path), &target).map_err(err)?;
+                moved.push(path);
+            }
+            self.send_to_bin(&bin).map(|_| ())
+        })();
+        if result.is_err() {
+            for path in moved {
+                fs::rename(bin.join(path), holding.join(path)).map_err(err)?;
+            }
+            fs::remove_dir_all(&bin).map_err(err)?;
+        }
+        result
     }
 
     /// The exact copy: every file and Git history, through the review.
@@ -822,6 +904,7 @@ impl Catalog {
                 &|p: &Path| {
                     Ok(source::inventory(p, git, &|| self.checkpoint(), false)? == plan.files)
                 },
+                &[],
                 &mut outcome,
             )?;
         }

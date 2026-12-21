@@ -235,7 +235,7 @@ impl Catalog {
     }
     fn configure(&self, path: PathBuf, folders: bool, nested: bool, single: bool) -> Res<Root> {
         let (path, id) = self.selected_directory(path)?;
-        let _guard = self.writer()?;
+        let _guard = self.patient_writer(30)?;
         let mut roots = self.configured()?;
         if roots.iter().any(|r| r.path == path && r.id != id) {
             return Err("Root identity changed. Forget the old root first.".into());
@@ -280,7 +280,7 @@ impl Catalog {
         self.save(roots)
     }
     pub fn forget(&self, id: &str) -> Res<()> {
-        let _guard = self.writer()?;
+        let _guard = self.patient_writer(30)?;
         let mut roots = self.configured()?;
         let n = roots.len();
         roots.retain(|r| r.id != id);

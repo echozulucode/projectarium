@@ -1,4 +1,5 @@
 import { baselineHashes } from "./retained.mjs";
+import { version as candidate } from "./version.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
@@ -54,7 +55,6 @@ const interrupted = process.argv.includes("--interrupted");
 const retained = interrupted || process.argv.includes("--retained");
 const upgrade = retained || process.argv.includes("--upgrade");
 const baseline = retained ? "0.2.0" : "0.1.0";
-const candidate = "0.2.1";
 const unique = process.argv.includes("--unique");
 const emptyRoot = process.argv.includes("--empty-root");
 const removal = unique || upgrade || process.argv.includes("--removal");
@@ -86,7 +86,7 @@ function install(version, interrupt = false) {
   assert(installDir.startsWith(dir + "\\") && !installDir.includes('"'));
   // NSIS requires a final unquoted /D, even with spaces. Only argv[0] is quoted.
   const launch = () =>
-    execFileSync(setup, ["/S", "/D=" + installDir], {
+    execFileSync(setup, ["/S", "/NOSHORTCUT", "/D=" + installDir], {
       env,
       argv0: '"' + setup + '"',
       windowsVerbatimArguments: true,
@@ -1715,6 +1715,10 @@ async function desktop(rows, assessment, reopened = false) {
         }
         if (upgrade) {
           await press("review-cleanup");
+          // 0.2.0 asked which preview to open; later versions open the report.
+          await until(
+            "!!" + el("preview-report") + " || (" + el("preview-artifacts") + "?.click(), false)",
+          );
           await ready("preview-report");
           assert(
             (await evaluate(el("preview-report") + ".textContent")).includes(

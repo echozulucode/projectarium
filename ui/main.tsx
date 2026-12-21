@@ -1685,7 +1685,7 @@ function ArchiveChoices({
               "squeaky",
               "Deep clean",
               preview.ignored
-                ? `Also leaves out ${preview.ignored.toLocaleString()} ignored files such as logs (${size(preview.ignored_bytes)}).`
+                ? `Also leaves out ${preview.ignored.toLocaleString()} ignored files such as logs (${size(preview.ignored_bytes)}).${remove ? " They go to the Recycle Bin." : ""}`
                 : "Same as Clean for this project.",
             ],
             [

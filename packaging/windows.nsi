@@ -1,6 +1,7 @@
 ; Build with makensis /DVERSION=... /DBIN=... /DOUTPUT=... windows.nsi
-; A per-user, file-only install. Never register a service, write registry
-; keys, run the payload, download prerequisites or modify catalog data.
+; A per-user install. Never register a service, run the payload, download
+; prerequisites or touch catalog data. Outside the program folder it adds one
+; Start menu shortcut and one Installed apps entry; /NOSHORTCUT skips both.
 Unicode true
 RequestExecutionLevel user
 !include "FileFunc.nsh"
@@ -8,6 +9,8 @@ RequestExecutionLevel user
 !define DEFAULT "$LOCALAPPDATA\Programs\Projectarium"
 !define MARKER ".projectarium-install"
 !define STAGE "$INSTDIR\.projectarium-setup"
+!define SHORTCUT "$SMPROGRAMS\Projectarium.lnk"
+!define APPS "Software\Microsoft\Windows\CurrentVersion\Uninstall\Projectarium"
 
 Icon "..\desktop\icons\icon.ico"
 UninstallIcon "..\desktop\icons\icon.ico"
@@ -18,7 +21,7 @@ UninstallIcon "..\desktop\icons\icon.ico"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey /LANG=1033 "ProductName" "Projectarium"
 VIAddVersionKey /LANG=1033 "FileDescription" "Projectarium offline installer"
-VIAddVersionKey /LANG=1033 "LegalCopyright" "Projectarium contributors"
+VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright (c) 2026 Eric Zimmerman"
 VIAddVersionKey /LANG=1033 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=1033 "ProductVersion" "${VERSION}"
 Name "Projectarium ${VERSION}"
@@ -30,6 +33,7 @@ CRCCheck force
 AllowSkipFiles off
 ShowInstDetails show
 ShowUninstDetails show
+UninstallText "This removes the program. Your project list, archives and settings stay in $LOCALAPPDATA\com.echozed.projectarium. Archives may be the only copy of a project: move them somewhere safe before deleting that folder."
 Page directory
 Page instfiles
 UninstPage uninstConfirm
@@ -38,6 +42,7 @@ UninstPage instfiles
 Var Installed
 Var Owned
 Var Bundle
+Var Integrate
 
 ; Fail closed on files, reparse points and inaccessible components. Only
 ; missing components may be created, and only on a local fixed drive.
@@ -171,10 +176,7 @@ Function ${PREFIX}CheckOwnership
   FileClose $0
   StrLen $2 $Installed
   StrCmp $2 $1 0 invalid
-  StrCmpS $Installed "0.1.0" versionOK
-  StrCmpS $Installed "0.2.0" versionOK
-  StrCmpS $Installed "0.2.1" 0 invalid
-versionOK:
+  ; The marker check below ties this version to the installed files.
   StrCpy $Bundle "$INSTDIR"
   Call ${PREFIX}BundleCRC
   IfErrors invalid
@@ -233,6 +235,13 @@ clearStage:
 !macroend
 
 Function .onInit
+  StrCpy $Integrate 1
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/NOSHORTCUT" $1
+  IfErrors +2
+  StrCpy $Integrate 0
+  ClearErrors
   ; A missing or misparsed /D= must never silently target the default.
   IfSilent 0 done
   StrCmp $INSTDIR "${DEFAULT}" 0 done
@@ -326,6 +335,19 @@ complete:
   RMDir "${STAGE}"
   IfErrors failed
   SetErrorLevel 0
+  StrCmp $Integrate 1 0 done
+  ; The program is installed. A missing shortcut or entry is not a failure.
+  CreateShortCut "${SHORTCUT}" "$INSTDIR\projectarium-desktop.exe"
+  WriteRegStr HKCU "${APPS}" "DisplayName" "Projectarium"
+  WriteRegStr HKCU "${APPS}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${APPS}" "Publisher" "Eric Zimmerman"
+  WriteRegStr HKCU "${APPS}" "URLInfoAbout" "https://github.com/echozulucode/projectarium"
+  WriteRegStr HKCU "${APPS}" "DisplayIcon" "$INSTDIR\projectarium-desktop.exe"
+  WriteRegStr HKCU "${APPS}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${APPS}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegDWORD HKCU "${APPS}" "NoModify" 1
+  WriteRegDWORD HKCU "${APPS}" "NoRepair" 1
+  ClearErrors
   Goto done
 undoVersion:
   !insertmacro move "$INSTDIR\version.txt" "${STAGE}\version.txt" rollback
@@ -374,6 +396,21 @@ Section "Uninstall"
   IfErrors failed
   ; Leave any unrelated files in place. Never recurse.
   RMDir "$INSTDIR"
+  ; Only when they belong to this copy, not to another installation.
+  ReadRegStr $0 HKCU "${APPS}" "InstallLocation"
+  StrCmp $0 "$INSTDIR" 0 kept
+  DeleteRegKey HKCU "${APPS}"
+  ; The Start menu can hold a new shortcut open for a moment.
+  StrCpy $1 0
+shortcut:
+  ClearErrors
+  Delete "${SHORTCUT}"
+  IfErrors 0 kept
+  IntOp $1 $1 + 1
+  Sleep 250
+  IntCmp $1 20 0 shortcut 0
+kept:
+  ClearErrors
   SetErrorLevel 0
   Goto done
 failed:

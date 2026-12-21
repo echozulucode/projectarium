@@ -1,0 +1,76 @@
+name: Release
+
+# Pushing a v* tag builds the installer and attaches it to a draft release.
+# Nothing is public until someone publishes the draft. Run it by hand (Actions,
+# Release, Run workflow) for a dry run: same build, installer kept as a workflow
+# artifact, no release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Fails in seconds, before the long build, when the tag is wrong.
+      - name: The tag, version files and changelog agree
+        if: github.ref_type == 'tag'
+        run: node packaging/version.mjs --check $env:GITHUB_REF_NAME
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: extractions/setup-just@v4
+      - name: Use a long temporary path
+        run: |
+          $temp = New-Item -ItemType Directory -Force "$env:USERPROFILE\projectarium-temp"
+          "TEMP=$temp", "TMP=$temp" | Add-Content $env:GITHUB_ENV
+      - name: Install NSIS
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+          "${env:ProgramFiles(x86)}\NSIS" | Add-Content $env:GITHUB_PATH
+      - run: just setup
+      # A tag can point at a commit CI never saw: test exactly what ships.
+      - run: just test
+      - name: Build both installers and rehearse install, upgrade and uninstall
+        run: |
+          pwsh -NoProfile -File packaging/build.ps1 -Rehearse
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node verification/installer.mjs
+      - uses: actions/upload-artifact@v6
+        with:
+          name: projectarium-installer
+          path: |
+            target/packages/Projectarium-*-x64-setup.exe
+            target/packages/Projectarium-*-x64-setup.exe.sha256
+            !target/packages/Projectarium-0.1.0-*
+          if-no-files-found: error
+          retention-days: 14
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v6
+        with:
+          name: projectarium-installer
+          path: installer
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '$0 ~ "^## " { on = ($2 == v); next } on' CHANGELOG.md > notes.md
+          cat packaging/install-notes.md >> notes.md
+          gh release create "$GITHUB_REF_NAME" installer/* --draft --verify-tag \
+            --title "Projectarium $version" --notes-file notes.md

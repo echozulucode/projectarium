@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "activity"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "discovery",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "catalog"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "activity",
  "discovery",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "cli"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "catalog",
  "model",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "catalog",
  "model",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "discovery"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "model",
  "serde",
@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "index"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "model",
  "rusqlite",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "dunce",
  "serde",
@@ -2434,7 +2434,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
 name = "preview"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "discovery",
  "model",

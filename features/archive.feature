@@ -89,6 +89,24 @@ Feature: Archive a finished project
       Then the review explains the risk in plain words
       And it offers a way to continue safely
 
+    Scenario: Archive while a background check is running
+      Given Projectarium is checking projects in the background
+      When the developer archives a project
+      Then the archive waits for the check and completes
+
+    Scenario: Left-out files that cannot be recycled keep the folder
+      Given a project has ignored logs that will not be in the ZIP
+      And Windows cannot move them to the Recycle Bin
+      When the developer archives it after Deep clean
+      Then the project folder is kept with its logs
+      And the result says why the folder was kept
+
+    Scenario: A project that changes while it is packed stays where it was
+      Given a project is being archived
+      When one of its files changes before the folder is deleted
+      Then the project folder is back in its place with the change
+      And the result says why the folder was kept
+
   Rule: Archives stay findable and recoverable
 
     Scenario: An interrupted archive beside a completed one

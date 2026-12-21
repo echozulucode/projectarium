@@ -40,6 +40,16 @@ Feature: Windows upgrade
       | the command-line program has been replaced        |
       | the installer is older than the installed version |
 
+  Scenario: Find the installed app in Windows
+    When the developer installs Projectarium
+    Then Projectarium can be opened from the Start menu
+    And Windows lists its version under Installed apps
+
+  Scenario: Uninstalling one copy leaves another copy's Start menu entry
+    Given the developer has two installed copies of Projectarium
+    When the developer uninstalls the copy that Windows does not list
+    Then the Start menu entry still opens the other copy
+
   Scenario: Keep recovery data after uninstalling
     Given the developer has a saved library with archives
     When the developer uninstalls Projectarium

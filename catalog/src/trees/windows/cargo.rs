@@ -316,6 +316,13 @@ impl Layout {
         if has_lock {
             self.claim(&lock, 0)?;
         }
+        // Newer Cargo versions (seen in 1.97) add two more empty lock files.
+        for name in [".cargo-artifact-lock", ".cargo-build-lock"] {
+            let lock = format!("{profile}/{name}");
+            if self.pending.contains(&lock) {
+                self.claim(&lock, 0)?;
+            }
+        }
         let mut units = Units::default();
         let prefix = format!("{profile}/");
         let paths: Vec<_> = self

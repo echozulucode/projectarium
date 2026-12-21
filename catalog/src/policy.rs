@@ -192,9 +192,11 @@ fn identifier(s: &str) -> bool {
 
 fn cargo(root: &Path, relative: &str, parts: &[&str]) -> bool {
     match parts {
-        ["target", "debug" | "release", ".cargo-lock"] => regular(root, relative)
-            .and_then(|f| f.metadata().ok())
-            .is_some_and(|m| m.len() == 0),
+        ["target", "debug" | "release", ".cargo-lock" | ".cargo-artifact-lock" | ".cargo-build-lock"] => {
+            regular(root, relative)
+                .and_then(|f| f.metadata().ok())
+                .is_some_and(|m| m.len() == 0)
+        }
         // Arbitrary libraries and archives may be unique. Only the local
         // compiler-probe cache with its expected bounded schema qualifies.
         ["target", ".rustc_info.json"] => document(root, relative)

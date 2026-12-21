@@ -670,6 +670,7 @@ mod tests {
     use super::*;
     use notify::event::{ModifyKind, RemoveKind};
 
+    #[cfg(windows)]
     #[test]
     fn archive_aside_folders_are_not_new_projects() {
         assert!(super::archive_aside(Path::new(

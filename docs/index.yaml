@@ -12,6 +12,7 @@ docs:
   - {file: docs/lessons.yaml, type: lessons, status: active}
   - {file: docs/detections.md, type: requirements, status: active}
   - {file: docs/traceability.md, type: requirements, status: active}
+  - {file: docs/development.md, type: reference, status: active}
   - {file: docs/reviews/2026-12-gaps/space.md, type: review, status: active}
   - {file: docs/reviews/2026-12-gaps/safety.md, type: review, status: active}
   - {file: docs/reviews/2026-12-gaps/discovery.md, type: review, status: active}

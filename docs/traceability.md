@@ -42,7 +42,7 @@ The script (`verification/trace.mjs`) only reads files. It exits 1 when a marker
 
 ## State on 2026-12-21
 
-272 scenarios in 37 feature files, about 290 Rust tests and 30 walk flags. No test names a scenario, so the report starts at 0 traced. The link today is informal: work-package tags in features, `trace_link` in `docs/issues.yaml` and prose in `docs/plan.md` and `docs/status.md`.
+277 scenarios in 37 feature files, about 290 Rust tests and 30 walk flags. Three archive tests name their scenario; the rest are untraced. The link today is informal: work-package tags in features, `trace_link` in `docs/issues.yaml` and prose in `docs/plan.md` and `docs/status.md`.
 
 `--suggest` finds a confident name match for only some scenarios (for example `secret_files_stay_out_of_the_archive` for "Secrets stay out of the archive"), so seeding needs a reading pass per feature, not a bulk rename.
 

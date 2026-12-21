@@ -388,6 +388,8 @@ mod windows {
                             ".package-lock.json"
                                 | ".bin"
                                 | ".cargo-lock"
+                                | ".cargo-artifact-lock"
+                                | ".cargo-build-lock"
                                 | ".fingerprint"
                                 | ".rustc_info.json"
                                 | ".gitignore"

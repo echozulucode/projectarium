@@ -35,11 +35,15 @@ export function SettingsDialog({
   const [workers, setWorkers] = useState(value.workers);
   const [folder, setFolder] = useState("");
   const [error, setError] = useState("");
+  const [version, setVersion] = useState("");
   useEffect(() => {
     dialog.current?.showModal();
     invoke<string>("archive_location")
       .then(setFolder)
       .catch(() => setFolder("Location unavailable"));
+    invoke<string>("app_version")
+      .then(setVersion)
+      .catch(() => {});
   }, []);
   const draft = { months: Number(months), workers };
   return (
@@ -120,6 +124,11 @@ export function SettingsDialog({
           </p>
         </section>
         {error && <div role="alert">{error}</div>}
+        {version && (
+          <p>
+            <small data-testid="app-version">Projectarium {version}</small>
+          </p>
+        )}
         <div className="buttons">
           <button type="button" onClick={close}>
             Cancel

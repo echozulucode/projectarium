@@ -51,7 +51,7 @@ Borrow Assetarium/Iconarium’s browsing interaction, not asset-rendering machin
 
 ## 2. Discovery and indexing
 
-**Individual projects.** An explicit non-Git folder has its own catalog membership, even without project markers. Discover only the selected folder. Keep a parent scan root independent and deduplicate the results. Include artwork and document timestamps in bounded activity checks. Only the ordinary project metadata and root README enter search. See [individual folder usage](../README.md#include-one-folder-as-a-project).
+**Individual projects.** An explicit non-Git folder has its own catalog membership, even without project markers. Discover only the selected folder. Keep a parent scan root independent and deduplicate the results. Include artwork and document timestamps in bounded activity checks. Only the ordinary project metadata and root README enter search. See [individual folder usage](../README.md#use-it).
 
 **Explicit roots.** Persist opt-in base directories; reject drive/filesystem roots by default. Normalize paths, deduplicate overlaps without assuming every filesystem is case insensitive, and use physical identity where supported. Tag which roots include a checkout. Never follow directory symlinks or Windows junctions/reparse points during discovery. Handle unreadable/offline roots as unavailable, not empty; successful scans can reconcile stale entries, canceled or partial scans cannot. Preserve the last good catalog as stale. Always exclude Projectarium's cache, configured archive destination and scratch/quarantine staging.
 
@@ -97,7 +97,7 @@ M1 is the earliest useful release; M2 can ship as a preview with all destructive
 
 ## Research and local references
 
-- Existing Assetarium quick start and OKFarium README are local references for React/Tauri, local cache and browse/refresh interaction. The October 2026 Python cleanup tool is prior art for progress, manifests, and the tracked-descendant regression, not code to copy wholesale.
+- Two of the owner's earlier desktop apps are local references for React/Tauri, local cache and browse/refresh interaction. The October 2026 Python cleanup tool is prior art for progress, manifests, and the tracked-descendant regression, not code to copy wholesale.
 - [Git ignore scope and precedence](https://git-scm.com/docs/gitignore), [ignore rule provenance](https://git-scm.com/docs/git-check-ignore), [Git clean and nested-repo protections](https://git-scm.com/docs/git-clean), [NUL-safe porcelain status](https://git-scm.com/docs/git-status), [index vs untracked listings](https://git-scm.com/docs/git-ls-files).
 - [Git worktrees](https://git-scm.com/docs/git-worktree), [remote ref advertisements](https://git-scm.com/docs/git-ls-remote), [ancestry](https://git-scm.com/docs/git-merge-base), [limits of Git bundles](https://git-scm.com/docs/git-bundle). Bundles do not substitute for working-tree recovery.
 - [SQLite FTS5](https://www.sqlite.org/fts5.html), [Windows change notifications](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw), [Windows change journals](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journals), [SPDX list](https://spdx.org/licenses/), [Cargo build cache vs Cargo home](https://doc.rust-lang.org/cargo/reference/build-cache.html), [Cargo Home](https://doc.rust-lang.org/cargo/guide/cargo-home.html), [Tauri capabilities](https://v2.tauri.app/security/capabilities/).
@@ -197,7 +197,7 @@ PA-4.4 passed the Windows fixture and accuracy gates. New processes still resolv
 
 ## PA-5.1 · Recoverable removal of one redundant checkout
 
-[Contract](contract.md) · [Scenarios](../features/removal.feature) · [Recovery instructions](../README.md#retire-one-redundant-checkout)
+[Contract](contract.md) · [Scenarios](../features/removal.feature) · [Recovery instructions](../README.md#your-data)
 
 Require two independent local checkouts with matching origin, clean raw content, matching attached HEAD and branch/tag tips, and survivor history containing every source object. Test against disposable clones of a local bare repository, including tracking-only evidence and equivalent trees with different histories. Never assume an advertised remote can restore anything. Online verification remains outside this package.
 
@@ -207,7 +207,7 @@ PA-5.1 passed the Windows disposable fixture gate. PA-5.2 remains a separate Win
 
 ## PA-5.2 · Windows package and upgrade recovery
 
-[Installer scenarios](../features/windows_upgrade.feature) · [Install and recover](../README.md#install-or-upgrade-on-windows-x64)
+[Installer scenarios](../features/windows_upgrade.feature) · [Install and recover](../README.md#install)
 
 Package the desktop and CLI together using offline, per-user NSIS. Keep program files separate from all user state. Reject unrecognized directories, busy files, replaced executables and downgrades. Uninstall only known program files. No project purge, network operation, automatic update or release publication.
 
@@ -217,7 +217,7 @@ PA-5.3 covers signing, interruption testing and compatibility with a retained bu
 
 ## PA-5.3 · Release hardening
 
-[Acceptance scenarios](../features/release_hardening.feature) · [Release checks](../README.md#qualify-a-windows-candidate)
+[Acceptance scenarios](../features/release_hardening.feature) · [Release checks](development.md#qualify-a-windows-candidate)
 
 - Keep the retained 0.2.0 setup, verify its recorded hash and test the 0.2.1 candidate with the actual installed desktop and CLI.
 - Stop a fixture installer after moving one old file, publishing one new file and publishing the complete set before cleanup. Preserve every partial directory and require a new program directory. Restore from ZIP and recover a quarantined checkout across the interruption.
@@ -226,7 +226,7 @@ PA-5.3 covers signing, interruption testing and compatibility with a retained bu
 
 ## PA-6.1 · Review older projects and duplicate checkouts
 
-[Scenarios](../features/project_triage.feature) · [User guide](../README.md#review-older-projects-and-duplicates)
+[Scenarios](../features/project_triage.feature) · [User guide](../README.md#use-it)
 
 Group checked checkouts by their private origin fingerprint after search and root filters. Put possible changes first, then local work signals, then oldest known dates. Keep the total group size when narrowing to older copies. Distinguish age from possible changes and backup status. Scope group selection to visible members and clear it on filter changes. Keep observations in the inspector, all projects as the default and all execution gates unchanged.
 
@@ -234,7 +234,7 @@ Verify deterministic grouping and the Windows desktop using disposable repositor
 
 ## PA-6.2 · Persistent keepers and archive candidates
 
-[Scenarios](../features/keeper_review.feature) · [User guide](../README.md#designate-a-keeper)
+[Scenarios](../features/keeper_review.feature) · [User guide](../README.md#use-it)
 
 Confirm one independent keeper per supported origin in private storage. Exclude it from bulk selection and require it as the survivor at both retirement gates. Verify restart, replacement, clearance, stale approvals and tampering. Keep protection from file cleanup separate.
 

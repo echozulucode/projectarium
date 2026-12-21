@@ -110,7 +110,20 @@ package-signed: frontend
     pwsh -NoProfile -File packaging/build.ps1 -Signed
 
 qualification-kit:
-    pwsh -NoProfile -File packaging/qualification-kit.ps1 -Setup target/packages/Projectarium-0.2.1-x64-setup.exe
+    pwsh -NoProfile -File packaging/qualification-kit.ps1 -Setup "target/packages/Projectarium-$((Get-Content desktop/tauri.conf.json -Raw | ConvertFrom-Json).version)-x64-setup.exe"
+
+# Set the version everywhere, e.g. `just bump minor` or `just bump 0.4.0 --tag`.
+bump *ARGS:
+    node packaging/version.mjs {{ARGS}}
+
+# Verify the version files and changelog agree with a version or tag.
+check-version VERSION:
+    node packaging/version.mjs --check {{VERSION}}
+
+# Known vulnerabilities in the locked dependencies (needs cargo-audit).
+audit:
+    cargo audit
+    npm --prefix ui audit
 
 release-check: package
     pwsh -NoProfile -File verification/signing.ps1

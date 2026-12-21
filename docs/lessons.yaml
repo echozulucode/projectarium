@@ -120,4 +120,7 @@ lessons:
   - Save a blocked review outcome separately from reusable rows. A ranking that only saw apparent sizes put a tracked build folder near the top (PA-I68).
   - Sweep the owner's whole library read-only before calling a cleanup rule safe. Synthetic fixtures never had shallow clones, crashed-Git locks, unborn repositories with an empty FETCH_HEAD, tracked symlinks, certifi's cacert.pem or tool caches that ignore themselves, and each blocked real projects outright (PA-I72).
   - Write each block as a real risk or a false alarm before adding it. A guard that refuses anything unusual turns every tool's normal leftovers into a block the owner hits one project at a time (PA-I72).
+  - Build with the toolchain CI uses before trusting local results. Tests that inspect real tool output passed on the older local Rust and failed on the current one (PA-I73).
+  - Test the way back as well as the way forward. The undo after a failed archive had never run against a changed project and could not move the folder back (PA-I73).
+  - After any change to what an archive leaves out, account for each left-out file when the folder is deleted. It must be recreatable, saved beside the ZIP or in the Recycle Bin (PA-I73).
   - Compare the hosted revision, pending release edits and final locks separately. A manifest alert can match a lock advisory through its package and published alias. Verify Linux dependencies even when testing on Windows (PA-I75).

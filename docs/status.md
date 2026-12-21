@@ -192,7 +192,7 @@ Recoverable duplicate-checkout review authorized. Windows tests use disposable f
 
 ## PA-5.1 Recoverable checkout removal
 
-[Acceptance scenarios](../features/removal.feature) · [User and recovery guide](../README.md#retire-one-redundant-checkout)
+[Acceptance scenarios](../features/removal.feature) · [User and recovery guide](../README.md#your-data)
 
 - Git evidence requires an independent survivor. Every source object must be reachable from the survivor's own branches or tags. History fixtures rejected stash, detached HEAD, ignored and staged changes, tracking-only tips, unreachable objects and different commits with the same tree. A local throwaway bare repository seeded the independent clones. No transport or remote verification during review.
 - Windows quarantine uses one non-replacing directory rename. Protection includes configured roots, a subtree marker veto, an authenticated recovery journal, an intact catalog key and pinned backup files. A final membership check supplements content hashes. A directory handle alone cannot stop child writes. Quarantine keeps the bytes on disk.
@@ -209,7 +209,7 @@ Windows installer, installed preview and recovery across a version change. Use d
 
 ## PA-5.2 Windows installer and recovery
 
-Windows 11 build 26300, x64 MSVC release builds, NSIS 3.13. [Setup and recovery instructions](../README.md#install-or-upgrade-on-windows-x64). The baseline is synthetic. Both versions use this source and the same catalog schema. All test installs, browser profiles, catalogs and project inputs were disposable.
+Windows 11 build 26300, x64 MSVC release builds, NSIS 3.13. [Setup and recovery instructions](../README.md#install). The baseline is synthetic. Both versions use this source and the same catalog schema. All test installs, browser profiles, catalogs and project inputs were disposable.
 
 - Offline just test passed formatting, workspace Clippy and 118 Rust tests. All 11 checkout integration tests passed, including independent ZIP restore when the original key is missing and successful recovery when it returns.
 - The NSIS installer and uninstaller checks passed for a Unicode path with spaces, both binary hashes, occupied and unrelated targets, junction ancestor, altered executable, both executable locks, unknown files, upgrade, downgrade refusal and preservation of unrelated data during uninstall. The English native wizard installed both matching binaries in a separately verified disposable destination.
@@ -224,7 +224,7 @@ The original PA-5.2 setup checksum matches the recorded result. SignTool is inst
 
 ## PA-5.3 Release hardening
 
-**Local checks passed. Distribution remains blocked on PA-I15.** Windows 11 build 26300, x64 MSVC, Git 2.41.0.windows.1, NSIS 3.13. Only disposable data and installations were exercised. See [release checks](../README.md#qualify-a-windows-candidate).
+**Local checks passed. Distribution remains blocked on PA-I15.** Windows 11 build 26300, x64 MSVC, Git 2.41.0.windows.1, NSIS 3.13. Only disposable data and installations were exercised. See [release checks](development.md#qualify-a-windows-candidate).
 
 - Cargo offline just test passed formatting, Clippy and 118 Rust tests. Just release-check passed against the retained 0.2.0 installer identified above. Both WebView2 and CLI verified intact preferences, library IDs, key, receipts, quarantine and original file hashes, a separate ZIP restore and confirmed checkout recovery. The native wizard passed. The separate installer.mjs run also passed lock, replacement, unrelated data and uninstall checks.
 - Test-only setup processes exited abruptly during backup, publication and pre-cleanup. Each partial folder survived retry and uninstall refusal unchanged. A fresh directory worked in all cases. The mid-publication case also exercised recovery through the installed UI with real disposable Git clones. No physical power cut or filesystem fault was simulated.
@@ -238,7 +238,7 @@ Improve library navigation, age and duplicate comparison with current evidence. 
 
 ## PA-6.1 Older projects and duplicates
 
-The development desktop now has sidebar views with live counts. [Older projects and Duplicates](../README.md#review-older-projects-and-duplicates) use existing background observations. The right pane retains the ranked observations. Group selection, individual checkboxes and Select all use the existing bounded cleanup and individual archive reviews. No new filesystem commands. Permanent deletion stays disabled.
+The development desktop now has sidebar views with live counts. [Older projects and Duplicates](../README.md#use-it) use existing background observations. The right pane retains the ranked observations. Group selection, individual checkboxes and Select all use the existing bounded cleanup and individual archive reviews. No new filesystem commands. Permanent deletion stays disabled.
 
 Windows 11 build 26300, disposable fixtures only. TypeScript and Vite built successfully. Just triage-check passed five deterministic checks and a native WebView2 walkthrough at 1220 and 940 pixels wide. Nine Git projects across two roots included seven related checkouts in two groups, one changed copy, a singleton and one without a remote. Four dated dormant projects sorted by the later write or commit. Three older duplicate members remained in two groups. A two-member group entered cleanup review and the archive queue. Dismissing both left the trees unchanged. The extended node verification/walk.mjs --triage run also verified root and search scoping, deselection, grid and older-list comparison shortcuts, and unchanged source hashes.
 
@@ -724,7 +724,7 @@ About 17 GiB of the gain is one project's `target` growing between sweeps. Fixed
 
 ### PA-I72 follow-up · Fewer gates, independent apply
 
-The owner asked that very little block Clean or Deep clean, and that nothing after confirmation fail except a real risk. one-page-editor's run failed on its first item with "Boundary, contents or policy changed during apply" and skipped every other item: before each item the run re-inspected the whole project and compared the full report. Nothing in the project had changed. Now the project is inspected once per run and each item is checked on its own (R6.18). Pre-review gates narrowed: R6.19 to R6.22. A second read-only sweep found 28 GiB of generated folders still not offered by Clean (146 GiB before), mostly worktree, submodule and plain-folder projects that remain inventory only. one-page-editor's 180 GiB `target` was gone before the second sweep, so totals are not comparable to the first sweep; per-project gains: sesame-robot-emulator +10 GiB, cxx-qt +11 GiB, okfarium +3.8 GiB, engineering-library +0.7 GiB, wago-simulator +0.7 GiB. 271 workspace tests, Clippy, and eight walks passed. The app icon was regenerated from `assets/` with `cargo tauri icon`.
+The owner asked that very little block Clean or Deep clean, and that nothing after confirmation fail except a real risk. One project's run failed on its first item with "Boundary, contents or policy changed during apply" and skipped every other item: before each item the run re-inspected the whole project and compared the full report. Nothing in the project had changed. Now the project is inspected once per run and each item is checked on its own (R6.18). Pre-review gates narrowed: R6.19 to R6.22. A second read-only sweep found 28 GiB of generated folders still not offered by Clean (146 GiB before), mostly worktree, submodule and plain-folder projects that remain inventory only. One project's 180 GiB `target` was gone before the second sweep, so totals are not comparable to the first sweep; five projects gained between 0.7 and 11 GiB each. 271 workspace tests, Clippy, and eight walks passed. The app icon was regenerated from `assets/` with `cargo tauri icon`.
 
 ### PA-I72 · Simpler cleaning workflow
 
@@ -745,3 +745,13 @@ The owner's archive of an old repository failed with "Oversized, conflicting or 
 ### PA-I72 · Archive follow-ups (folder in use, batch dialog, fewer rechecks)
 
 Owner reports: an archive kept the folder with "being used by another process" while another archive deleted fine; "Project unavailable" after a successful archive; the batch queue was unpleasant; rechecks feel too frequent. Done: the move is retried for about ten seconds, then the programs holding files are named (Restart Manager) and "Delete folder" finishes once the folder still matches the ZIP (R6.30). The walk reproduced the error once right after the project's details were opened, so our own background checks can hold a folder briefly; the retry window covers them. The cause on the owner's project is not known; nothing was run on it. The list now moves to the next project when the selected one is gone. Batch archive is one two-pane dialog with per-project choices, sequential runs and per-item retry (R6.31). Rechecks: two self-caused triggers removed (R6.32); no measurement of the owner's running app was possible, as trigger counts live only in its memory. Ran: 282 workspace tests (new: folder in use then deleted; own cleanup marks settled; aside folder filter), Clippy, fmt, UI and app build into `target/pa82`, all 13 walks (the `--history` walk now drives the batch dialog: exact copy, skip, failure, retry). Next gate: the owner's use; if rechecks still feel frequent, the Indexing details counts at that moment.
+
+### Release preparation 0.3.0 (2026-12-21)
+
+The owner asked for a release review and for the good practices of the Iconarium release. Adopted: one workspace version with a script and a CI check, a pinned toolchain, a tag-driven workflow that ends in a draft release plus a dry run, a changelog, a license file, line-ending rules, a Start menu shortcut and an Installed apps entry. Not adopted: Tauri's NSIS bundle (its uninstaller offers to delete the data folder, which holds the archives) and the automatic updater (needs a signing key and network access).
+
+Fixed on the way (PA-I73): ignored files left out of a Deep clean archive are recycled before the folder is deleted; a project that changes while packing is put back; commits on a detached HEAD count as unpushed; newer Cargo lock files are recognized; user actions wait for background checks (R6.33); uninstall retries a shortcut Windows holds open. zip 9.10, rusqlite 0.44 and refreshed lock files leave no known vulnerability in `cargo audit` or `npm audit`; `cargo audit` still warns about unmaintained `chrono` and `proc-macro-error` and an unsound `glib` on Linux.
+
+Ran on Windows 11 build 26300 with Rust 1.97.0: fmt, Clippy with warnings denied, 287 workspace tests, the UI and app build into `target/pa81`, all 13 walks from CLAUDE.md and `--shelf`, the release build, the installer rehearsal, wizard, isolated first launch, three interrupted upgrades, and `--upgrade`, `--retained` (from the original 0.2.0 installer) and `--interrupted`. The first `--interrupted` runs failed about half the time with "Catalog busy" on restore; after R6.33 four in a row passed.
+
+Not verified: the GitHub workflows (PA-I74), a clean Windows machine, code signing, online-only archives in the Archive section and its save dialog. The desktop has one dark theme, so there is no light theme to check. Next gate: push, green CI, one dry run of the Release workflow, then the tag.

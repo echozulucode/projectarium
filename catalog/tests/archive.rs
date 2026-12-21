@@ -101,6 +101,10 @@ impl Fixture {
         fs::write(root.join(LOCK), []).unwrap();
         let before = tree(&root);
         let cat = Catalog::at(home.clone()).unwrap();
+        // Never the owner's Recycle Bin.
+        let bin = base.join("bin");
+        fs::create_dir(&bin).unwrap();
+        cat.simulate_recycle_bin(Some(bin));
         let id = cat.add(root.clone(), false, false).unwrap().id;
         cat.scan(None, false, &|_| {}).unwrap();
         Self {
@@ -564,8 +568,87 @@ fn archive_cleans_packs_and_deletes_the_project_folder() {
             mode == PreviewMode::Artifacts,
             "{packed:?}"
         );
+        // What Deep clean left out is recoverable, as one Recycle Bin item.
+        let binned: Vec<_> = fs::read_dir(f.home.with_file_name("bin"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        if mode == PreviewMode::Squeaky {
+            assert_eq!(binned.len(), 1, "{binned:?}");
+            assert_eq!(fs::read(binned[0].join("local.bin")).unwrap(), [0, 255, 19]);
+        } else {
+            assert!(binned.is_empty(), "{binned:?}");
+        }
         assert!(f.cat.detail(&f.id).is_err());
     }
+}
+
+/// Ignored files that are neither in the ZIP nor recyclable keep the folder:
+/// they would otherwise be lost for good.
+// scenario: archive.feature: Left-out files that cannot be recycled keep the folder
+#[test]
+fn archive_keeps_the_folder_when_left_out_files_cannot_be_recycled() {
+    let f = Fixture::new();
+    f.cat.simulate_recycle_bin(None);
+    let outcome = f
+        .cat
+        .archive_project(&f.id, Some(PreviewMode::Squeaky), true, &|_| {})
+        .unwrap();
+    assert!(!outcome.removed && outcome.left.is_none(), "{outcome:?}");
+    assert!(outcome
+        .kept
+        .as_deref()
+        .is_some_and(|k| k.contains("Recycle Bin")));
+    assert!(outcome.receipt.destination.is_file());
+    assert_eq!(tree(&f.root), f.before);
+}
+
+/// A file that appears while the ZIP is being made is not in it: the project
+/// goes back to its place, whole, and says why.
+// scenario: archive.feature: A project that changes while it is packed stays where it was
+#[test]
+fn archive_puts_a_project_changed_while_packing_back() {
+    let f = Fixture::new();
+    let late = f.root.join("late.txt");
+    let outcome = f
+        .cat
+        .archive_project(&f.id, Some(PreviewMode::Artifacts), true, &|step| {
+            if step.starts_with("Deleting") {
+                fs::write(&late, "new work").unwrap();
+            }
+        })
+        .unwrap();
+    assert!(!outcome.removed && outcome.left.is_none(), "{outcome:?}");
+    assert!(outcome
+        .kept
+        .as_deref()
+        .is_some_and(|k| k.contains("changed while it was packed")));
+    assert_eq!(fs::read_to_string(&late).unwrap(), "new work");
+    fs::remove_file(&late).unwrap();
+    assert_eq!(tree(&f.root), f.before);
+    let beside: Vec<_> = fs::read_dir(f.root.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.contains(".archived-"))
+        .collect();
+    assert!(beside.is_empty(), "{beside:?}");
+}
+
+/// A commit made on a detached HEAD is on no branch and still counts as
+/// history that exists only in this folder.
+#[test]
+fn archive_warns_about_commits_on_a_detached_head() {
+    let f = Fixture::new();
+    git(&f.root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&f.root, &["checkout", "-q", "--detach"]);
+    let preview = f.cat.archive_preview(&f.id, &|_| {}).unwrap();
+    assert!(preview.history.is_none(), "{:?}", preview.history);
+    git(&f.root, &["commit", "-qm", "detached"]);
+    let preview = f.cat.archive_preview(&f.id, &|_| {}).unwrap();
+    assert!(preview
+        .history
+        .as_deref()
+        .is_some_and(|h| h.contains("1 commit not pushed")));
 }
 
 /// Without deletion the project stays and secrets stay out of the ZIP.
@@ -664,4 +747,23 @@ fn archive_waits_for_a_folder_in_use_then_deletes_it() {
         .unwrap();
     assert!(again.removed, "{again:?}");
     assert!(!f.root.exists());
+}
+
+// scenario: archive.feature: Archive while a background check is running
+#[test]
+fn archive_waits_for_a_background_check_instead_of_failing() {
+    let f = Fixture::new();
+    let held = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(f.home.join("writer.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let check = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        drop(held);
+    });
+    f.cat.archive_preview(&f.id, &|_| ()).unwrap();
+    check.join().unwrap();
 }

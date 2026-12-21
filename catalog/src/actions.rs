@@ -989,7 +989,7 @@ impl Catalog {
         }
     }
 
-    fn send_to_bin(&self, source: &Path) -> Res<recycle::Outcome> {
+    pub(super) fn send_to_bin(&self, source: &Path) -> Res<recycle::Outcome> {
         let simulated = self
             .actions
             .2

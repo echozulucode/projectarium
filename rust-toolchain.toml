@@ -1,0 +1,7 @@
+# Pinned so CI lints with the compiler and Clippy the code was verified with. With `-D warnings`,
+# an unpinned toolchain turns each new Rust release into a surprise CI failure. To bump: change the
+# version, run `just test`, fix, commit.
+[toolchain]
+channel = "1.97.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

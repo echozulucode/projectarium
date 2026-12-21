@@ -4,3 +4,13 @@ resolver="2"
 [profile.dev]
 debug=0
 
+# One version for every crate. `just bump` keeps desktop/tauri.conf.json in step.
+[workspace.package]
+version="0.3.0"
+license="MIT"
+repository="https://github.com/echozulucode/projectarium"
+
+[profile.release]
+codegen-units=1
+lto="thin"
+strip="debuginfo"

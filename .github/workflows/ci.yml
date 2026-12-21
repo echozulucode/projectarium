@@ -1,0 +1,32 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: extractions/setup-just@v4
+      # The runner's TEMP is a short 8.3 path, which the path checks refuse.
+      - name: Use a long temporary path
+        shell: pwsh
+        run: |
+          $temp = New-Item -ItemType Directory -Force "$env:USERPROFILE\projectarium-temp"
+          "TEMP=$temp", "TMP=$temp" | Add-Content $env:GITHUB_ENV
+      - run: just setup
+      - run: just test walk
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: extractions/setup-just@v4
+      - run: just core

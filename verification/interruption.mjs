@@ -1,4 +1,5 @@
 import { baselineHashes } from "./retained.mjs";
+import { version as current } from "./version.mjs";
 // Windows only. Crash fixtures exit inside the real NSIS swap, bypassing rollback.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -18,7 +19,7 @@ const faultDir = fileURLToPath(new URL("../target/fault-fixtures/", import.meta.
 mkdirSync(faultDir, { recursive: true });
 const cached = join(process.env.LOCALAPPDATA, "tauri", "NSIS", "makensis.exe");
 const compiler = existsSync(cached) ? cached : "makensis.exe";
-const old = "0.2.0", current = "0.2.1";
+const old = "0.2.0";
 const setup = v => join(packages, "Projectarium-" + v + "-x64-setup.exe");
 const sha = file => createHash("sha256").update(readFileSync(file)).digest("hex");
 const binaries = ["projectarium.exe", "projectarium-desktop.exe"];
@@ -100,7 +101,7 @@ try {
   const catalog = snapshot(state);
   function run(exe, destination, status, uninstall = false) {
     // NSIS consumes the destination raw, last and unquoted, including spaces.
-    const result = spawnSync(exe, ["/S", (uninstall ? "_?=" : "/D=") + destination], {
+    const result = spawnSync(exe, ["/S", "/NOSHORTCUT", (uninstall ? "_?=" : "/D=") + destination], {
       cwd: fixture, env, argv0: '"' + exe + '"', windowsVerbatimArguments: true,
       windowsHide: true, timeout: 120_000, stdio: "ignore",
     });

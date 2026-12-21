@@ -4,7 +4,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Setup,
-    [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256,
+    [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -151,14 +152,14 @@ try {
     $gitVersion = Invoke-FixtureCommand $git '--version'
     if ($gitVersion -notmatch '^git version ') { throw 'Git for Windows is required.' }
     # NSIS consumes the rest of the command line after /D=. Leave it unquoted.
-    $null = Invoke-FixtureCommand $copy "/S /D=$install"
-    if ([IO.File]::ReadAllText((Join-Path $install 'version.txt')).Trim() -ne '0.2.1') {
+    $null = Invoke-FixtureCommand $copy "/S /NOSHORTCUT /D=$install"
+    if ([IO.File]::ReadAllText((Join-Path $install 'version.txt')).Trim() -ne $Version) {
         throw 'Unexpected installed version.'
     }
     $desktopExe = Join-Path $install 'projectarium-desktop.exe'
     $cli = Join-Path $install 'projectarium.exe'
-    $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($desktopExe)
-    if ("$($version.ProductMajorPart).$($version.ProductMinorPart).$($version.ProductBuildPart)" -ne '0.2.1') {
+    $product = [Diagnostics.FileVersionInfo]::GetVersionInfo($desktopExe)
+    if ("$($product.ProductMajorPart).$($product.ProductMinorPart).$($product.ProductBuildPart)" -ne $Version) {
         throw 'Unexpected desktop product version.'
     }
     if (Test-Path -LiteralPath $state) { throw 'Setup unexpectedly initialized the catalog.' }
@@ -204,7 +205,7 @@ try {
     }
 }
 [pscustomobject]@{
-    Version='0.2.1'; SHA256=$Sha256; Git=$gitVersion
+    Version=$Version; SHA256=$Sha256; Git=$gitVersion
     Windows=[Environment]::OSVersion.Version.ToString(); PowerShell=$PSVersionTable.PSVersion.ToString()
     EmptyDesktop=$true; EmptyCli=$true; IsolatedCatalog=$true; IsolatedWebView=$true; GracefulExit=$true
 }

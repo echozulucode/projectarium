@@ -123,12 +123,18 @@ impl Catalog {
     // A successful rename can trigger watcher reconciliation just before the
     // user requests recovery. Only retry lock acquisition, never a move.
     pub(super) fn removal_writer(&self) -> Res<File> {
+        self.patient_writer(5)
+    }
+
+    /// The writer for something the user asked for: a background check or
+    /// scan that holds it briefly must not turn into an error.
+    pub(super) fn patient_writer(&self, seconds: u64) -> Res<File> {
         let start = std::time::Instant::now();
         loop {
             match self.writer() {
                 Err(e)
                     if e.starts_with("Catalog busy.")
-                        && start.elapsed() < std::time::Duration::from_secs(5) =>
+                        && start.elapsed() < std::time::Duration::from_secs(seconds) =>
                 {
                     std::thread::sleep(std::time::Duration::from_millis(50))
                 }

@@ -393,6 +393,11 @@ mod nt {
             Self::build(parent, destination, false)
         }
         pub(super) fn build(parent: &Path, destination: bool, archive: bool) -> Res<Self> {
+            Self::sharing(parent, archive, destination.then_some(parent))
+        }
+        /// Pin `parent` and its ancestors. Only `receiving`, the folder a
+        /// rename puts something into, is opened with write sharing.
+        pub(super) fn sharing(parent: &Path, archive: bool, receiving: Option<&Path>) -> Res<Self> {
             if !parent.is_absolute()
                 || !matches!(parent.components().next(),Some(Component::Prefix(pre)) if matches!(pre.kind(),Prefix::Disk(_)))
             {
@@ -416,7 +421,7 @@ mod nt {
                 {
                     return Err("Ambiguous Windows directory component".into());
                 }
-                let handle = open(p, true, destination && p == parent, false)?;
+                let handle = open(p, true, receiving == Some(p), false)?;
                 if chain.handles.is_empty() {
                     let mut fs = [0u16; 32];
                     // SAFETY: optional output arguments are null, filesystem name has room for 32 code units.
@@ -667,11 +672,15 @@ mod nt {
     ) -> Res<()> {
         leaf(source)?;
         let name = leaf(destination)?;
-        let parents = Chain::lock(source.parent().ok_or("Missing checkout parent")?, false)?;
-        let target = Chain::lock(
-            destination.parent().ok_or("Missing destination parent")?,
-            true,
+        let receiving = destination.parent().ok_or("Missing destination parent")?;
+        // Moving a set-aside project back up into its own parent: that parent
+        // is also an ancestor of the source and must allow the rename.
+        let parents = Chain::sharing(
+            source.parent().ok_or("Missing checkout parent")?,
+            false,
+            Some(receiving),
         )?;
+        let target = Chain::lock(receiving, true)?;
         if parents.ids[0] != target.ids[0] {
             return Err("Checkout and destination must share a fixed NTFS volume".into());
         }

@@ -11,11 +11,11 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { version as newVersion } from "./version.mjs";
 
 assert.equal(process.platform, "win32", "The installer gate requires Windows");
 const packages = fileURLToPath(new URL("../target/packages/", import.meta.url));
 const oldVersion = "0.1.0";
-const newVersion = "0.2.1";
 const binaries = ["projectarium.exe", "projectarium-desktop.exe"];
 const setup = (v) => join(packages, "Projectarium-" + v + "-x64-setup.exe");
 const sha = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -58,10 +58,10 @@ function snapshot(dir) {
   });
 }
 
-function run(exe, args, success, label) {
+function run(exe, args, success, label, shortcuts = false) {
   // NSIS consumes the rest of the command line as its destination. Quote only
   // argv[0], keep /D= and _?= raw and last. No command shell or user arguments.
-  const result = spawnSync(exe, ["/S", args], {
+  const result = spawnSync(exe, ["/S", ...(shortcuts ? [] : ["/NOSHORTCUT"]), args], {
     cwd: fixture,
     env,
     argv0: '"' + exe + '"',
@@ -110,6 +110,52 @@ async function locked(file, action) {
     const [status] = await done;
     assert.equal(status, 0, "The fixture lock must close normally");
   }
+}
+
+// The Start menu shortcut and the Installed apps entry. These are the real
+// ones of this Windows user, so skip when Projectarium is installed here.
+function shortcuts() {
+  const ps = (script) => {
+    const r = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", script],
+      { encoding: "utf8", windowsHide: true });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const entry = () => JSON.parse(ps(`
+    $k = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Projectarium'
+    $l = Join-Path ([Environment]::GetFolderPath('Programs')) 'Projectarium.lnk'
+    $p = Get-ItemProperty -LiteralPath $k -ErrorAction Ignore
+    $target = if (Test-Path -LiteralPath $l) { (New-Object -ComObject WScript.Shell).CreateShortcut($l).TargetPath }
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+    @{ location = $p.InstallLocation; version = $p.DisplayVersion; uninstall = $p.UninstallString; target = $target } | ConvertTo-Json -Compress`));
+  const none = { location: null, version: null, uninstall: null, target: null };
+  const before = entry();
+  if (before.location || before.target) {
+    console.log("Skipped the shortcut check: Projectarium is installed for this user.");
+    return;
+  }
+  const first = join(fixture, "First copy"), second = join(fixture, "Second copy");
+  const uninstall = (dir) => {
+    const copy = join(scratch, "Uninstall-copy.exe");
+    copyFileSync(join(dir, "Uninstall.exe"), copy);
+    run(copy, "_?=" + dir, true, "Uninstall " + dir.split("\\").at(-1));
+  };
+  try {
+    run(setup(oldVersion), "/D=" + first, true, "Install with shortcuts", true);
+    run(setup(newVersion), "/D=" + first, true, "Upgrade with shortcuts", true);
+    const added = {
+      location: first, version: newVersion,
+      uninstall: '"' + join(first, "Uninstall.exe") + '"',
+      target: join(first, "projectarium-desktop.exe"),
+    };
+    assert.deepEqual(entry(), added);
+    run(setup(newVersion), "/D=" + second, true, "Second copy without shortcuts");
+    uninstall(second);
+    assert.deepEqual(entry(), added, "Another copy's shortcut and entry must stay");
+  } finally {
+    if (readdirSync(fixture).includes("First copy")) uninstall(first);
+  }
+  assert.deepEqual(entry(), none, "Uninstall leaves no shortcut or entry");
 }
 
 try {
@@ -184,6 +230,7 @@ try {
   assert.deepEqual(snapshot(install), expected, "Only the unrelated file should remain");
   preserved();
   assert.equal(readFileSync(unknown, "utf8"), "keep this file");
+  shortcuts();
   console.log("Both versioned payloads matched. Catalog and unrelated hashes unchanged.");
 } finally {
   // The only cleanup target is the newly allocated, private test directory.

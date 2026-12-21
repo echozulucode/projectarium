@@ -32,7 +32,8 @@ public static class WizardControls {
 }
 '@
 $packages = Join-Path $PSScriptRoot '../target/packages'
-$setup = Get-Item -LiteralPath "$packages/Projectarium-0.2.1-x64-setup.exe"
+$version = (Get-Content -LiteralPath "$PSScriptRoot/../desktop/tauri.conf.json" -Raw | ConvertFrom-Json).version
+$setup = Get-Item -LiteralPath "$packages/Projectarium-$version-x64-setup.exe"
 $expected = (Get-Content -LiteralPath "$($setup.FullName).sha256" -Raw).Split(' ')[0]
 if ((Get-FileHash -LiteralPath $setup.FullName).Hash -ne $expected) { throw 'Setup hash mismatch' }
 $fixture = [IO.Directory]::CreateTempSubdirectory('pa-wizard-')
@@ -50,12 +51,12 @@ function Invoke-SetupButton([string]$label) {
     throw "Could not verify destination or click $label"
 }
 try {
-    $child = Start-Process -FilePath $setup.FullName -ArgumentList "/D=$destination" -WorkingDirectory $fixture.FullName -PassThru -WindowStyle Hidden
+    $child = Start-Process -FilePath $setup.FullName -ArgumentList "/NOSHORTCUT /D=$destination" -WorkingDirectory $fixture.FullName -PassThru -WindowStyle Hidden
     Invoke-SetupButton Install
     Invoke-SetupButton Close
     if (!$child.WaitForExit(15000) -or $child.ExitCode -ne 0) { throw 'Setup did not finish successfully' }
     foreach ($name in 'projectarium.exe','projectarium-desktop.exe') {
-        if ((Get-FileHash -LiteralPath "$destination/$name").Hash -ne (Get-FileHash -LiteralPath "$packages/0.2.1/$name").Hash) {
+        if ((Get-FileHash -LiteralPath "$destination/$name").Hash -ne (Get-FileHash -LiteralPath "$packages/$version/$name").Hash) {
             throw 'Wizard payload mismatch'
         }
     }

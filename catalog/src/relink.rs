@@ -83,7 +83,7 @@ impl Catalog {
         if checked_directory(&self.home)? != self.home_id {
             return Err("Catalog storage changed.".into());
         }
-        let _guard = self.writer()?;
+        let _guard = self.patient_writer(30)?;
         let mut roots = self.configured()?;
         let (index, path) = self.relink_target(&roots, &plan.id, plan.path.clone())?;
         if roots[index].path != plan.previous || path != plan.path || Instant::now() >= expires {

@@ -743,6 +743,26 @@ issues:
       - {timestamp: 2026-12-21T06:30:00Z, note: "Owner asked for a simpler flow and reported Archive refused for 'Alternate streams are protected'. Saved list shown at once, one live check at accept, already-gone items done, unoffered items reported alone, remeasure after the run (R6.23). Zone.Identifier and SmartScreen streams allowed (R6.24). 272 tests, Clippy and 9 walks pass."}
       - {timestamp: 2026-12-21T13:00:00Z, note: "Owner approved cleaning worktrees, submodules and plain folders, and defined Archive as clean, ZIP, delete folder. Done (R6.25, R6.26). 278 tests, Clippy and 13 walks pass. The next_action note about plain folders and submodules staying inventory only no longer holds."}
       - {timestamp: 2026-12-21T15:30:00Z, note: "Owner's archive of an old repository failed with 'Oversized, conflicting or unsafe member list'. Clean and Deep clean archives now leave out and list what cannot be packed instead of failing, keep .git and private files out of the ZIP (private files saved beside it), and keep the folder only when something left out would be lost (R6.27). Also both cleanup totals side by side (R6.28), card state marks and right-click Archive (R6.29). New test archive_leaves_out_what_it_cannot_pack_and_explains (120,000-file node_modules, junction, nested repo with its own commit). 279 tests, Clippy and 13 walks pass."}
+  - id: PA-I73
+    title: Release review found archive data loss, a stranded folder and outdated dependencies
+    severity: high
+    observed: "Archive with Deep clean deleted ignored files that were neither in the ZIP nor saved beside it. A project that changed while packing could not be moved back and stayed under its temporary name. Commits on a detached HEAD were not counted as unpushed. Newer Cargo (1.97) writes two extra lock files that the strict target check refused. The zip crate had published advisories."
+    expected: Nothing the developer made disappears without the Recycle Bin or a copy, a failed archive leaves the project where it was, and current tools are recognized.
+    trace_link: catalog/tests/archive.rs
+    status: resolved
+    next_action: "Retain archive_keeps_the_folder_when_left_out_files_cannot_be_recycled, archive_puts_a_project_changed_while_packing_back, archive_warns_about_commits_on_a_detached_head and archives_from_earlier_versions_still_restore. Raise rust-toolchain.toml on purpose and run the Cargo layout tests with it."
+    history:
+      - {timestamp: 2026-12-21T20:00:00Z, note: "Found while preparing 0.3.0; fixed with the tests above. See the 0.3.0 section of docs/status.md for what ran."}
+  - id: PA-I74
+    title: GitHub checks had never passed on the current code
+    severity: medium
+    observed: "Runs on main stopped on a billing message. A rerun of an older commit failed on a Windows-only watcher test on Linux and on path checks that refuse the runner's short 8.3 TEMP folder."
+    expected: CI passes on main before a release tag.
+    trace_link: .github/workflows/ci.yml
+    status: open
+    next_action: Push, confirm both CI jobs pass, then run the Release workflow by hand once as a dry run.
+    history:
+      - {timestamp: 2026-12-21T20:00:00Z, note: "Workflow rewritten with a long TEMP path and the watcher test limited to Windows. Not proven until it runs on GitHub."}
   - id: PA-I75
     title: Verify hosted dependency alerts on the first release candidate
     severity: critical
