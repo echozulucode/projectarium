@@ -12,6 +12,8 @@ model= {path="../model"}
 catalog= {path="../catalog"}
 tauri= { version = "2.13.1", features = [] }
 rfd= {version="0.18",default-features=false,features= ["gtk3"] }
+[target.'cfg(windows)'.dependencies]
+tauri-plugin-updater = "=2.14.1"
 [build-dependencies]
 tauri-build= { version = "2.8.1", features = [] }
 [[bin]]

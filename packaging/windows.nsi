@@ -34,7 +34,9 @@ AllowSkipFiles off
 ShowInstDetails show
 ShowUninstDetails show
 UninstallText "This removes the program. Your project list, archives and settings stay in $LOCALAPPDATA\com.echozed.projectarium. Archives may be the only copy of a project: move them somewhere safe before deleting that folder."
-Page directory
+PageEx directory
+  PageCallbacks SkipUpdateDirectory
+PageExEnd
 Page instfiles
 UninstPage uninstConfirm
 UninstPage instfiles
@@ -43,6 +45,7 @@ Var Installed
 Var Owned
 Var Bundle
 Var Integrate
+Var IsUpdate
 
 ; Fail closed on files, reparse points and inaccessible components. Only
 ; missing components may be created, and only on a local fixed drive.
@@ -234,13 +237,29 @@ clearStage:
   Delete "${STAGE}\${FILE}"
 !macroend
 
+Function SkipUpdateDirectory
+  StrCmp $IsUpdate 1 0 +2
+  Abort
+FunctionEnd
+
 Function .onInit
+  StrCpy $IsUpdate 0
   StrCpy $Integrate 1
   ${GetParameters} $0
   ClearErrors
   ${GetOptions} $0 "/NOSHORTCUT" $1
   IfErrors +2
   StrCpy $Integrate 0
+  ClearErrors
+  ; Tauri supplies /UPDATE and an explicit /D= (last). Never create an
+  ; installation on this path: it must already contain our marker.
+  ${GetOptions} $0 "/UPDATE" $1
+  IfErrors notUpdate
+  StrCpy $IsUpdate 1
+  IfFileExists "$INSTDIR\${MARKER}" notUpdate
+  SetErrorLevel 2
+  Abort
+notUpdate:
   ClearErrors
   ; A missing or misparsed /D= must never silently target the default.
   IfSilent 0 done
@@ -254,6 +273,8 @@ Section "Projectarium"
   SetErrorLevel 2
   Call CheckDirectory
   IfErrors failed
+  StrCmp $IsUpdate 1 0 +2
+  IfFileExists "$INSTDIR\${MARKER}" 0 failed
   CreateDirectory "$INSTDIR"
   IfErrors failed
   Call CheckDirectory
@@ -281,7 +302,8 @@ more:
 endList:
   FindClose $0
   ClearErrors
-  StrCmp $Owned 0 stage
+  StrCmp $Owned 0 0 +2
+  StrCmp $IsUpdate 1 failed stage
   Call CheckOwnership
   IfErrors failed
   ${VersionCompare} "$Installed" "${VERSION}" $0

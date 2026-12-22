@@ -760,16 +760,19 @@ issues:
     expected: CI passes on main before a release tag.
     trace_link: .github/workflows/ci.yml
     status: open
-    next_action: Push, confirm both CI jobs pass, then run the Release workflow by hand once as a dry run.
+    next_action: Reproduce the Linux shelf and Windows archive tests in disposable runner environments. Require both jobs to pass before a release decision.
     history:
       - {timestamp: 2026-12-21T20:00:00Z, note: "Workflow rewritten with a long TEMP path and the watcher test limited to Windows. Not proven until it runs on GitHub."}
+      - {timestamp: 2026-12-21T23:22:00Z, note: "Run 50921267781 failed at 25c4725. Linux failed the shelf listing comparison. Windows reported invalid Git indexes in two archive fixtures. These failures differ from the earlier watcher and TEMP failures."}
   - id: PA-I75
     title: Verify hosted dependency alerts on the first release candidate
     severity: critical
     observed: GitHub reported three zip alerts including one critical and a medium glib alert on f75984f. The working ZIP update and desktop migration satisfy the four known version floors locally.
     expected: Verify all four alert states after submission. Keep the separate chrono maintenance warning visible.
     trace_link: desktop/tests/dependency_versions.rs
-    status: open
-    next_action: Review the tested candidate and compare Dependabot on the next authorized push. Recheck CI before any release.
+    status: resolved
+    resolution: All four Dependabot records were fixed and no open code alerts remained at the 25c4725 review.
+    next_action: Keep both dependency regression tests and track CI separately under PA-I74.
     history:
       - {timestamp: 2026-12-21T21:27:00Z, note: "Local audit and lock comparison completed. No hosted closure inferred."}
+      - {timestamp: 2026-12-21T23:22:00Z, note: "Provider states verified after both pushes. All three language analyses returned zero results. The chrono maintenance warning remains a separate review."}

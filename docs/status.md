@@ -15,7 +15,7 @@ Windows checks used Rust 1.97.0, Node 24.13.0 and just 1.60.0. `just audit` pass
 
 The combined `just verify` invocation could not replace the running desktop executable during a concurrent archive walk. All constituent recipes passed separately. The remaining native, action, productivity, removal, triage, individual and relink checks passed in sequence. The ignored 1,000-project benchmark also passed when invoked separately.
 
-Windows and Linux hosted CI results, hosted alert closure and signing remain open. No release workflow or installer was run.
+**[Hosted follow-up at 25c4725](research.md#hosted-checks-on-21-december-2026).** GitHub confirmed all four dependency alerts fixed and zero open code alerts. PA-I75 is resolved. PA-I74 blocks release. Linux failed a shelf listing assertion and Windows failed two archive fixtures with invalid Git indexes. Reproduce each failure and require both jobs to pass on the next candidate. Signing and release stay on hold.
 
 M1–M5, PA-6.1 through PA-6.7, PA-7.1 through PA-7.5, [PA-8.1](#pa-81-cleanup-without-typed-codes) and the [indexing rework](#fast-first-list-and-background-indexing-2026-12-19) are integrated on Windows. Verified ZIP and restore are available for supported projects. See [run instructions](../README.md) and the latest fixture results below. Desktop file quarantine and whole-checkout quarantine each require separate confirmation. CLI and MCP remain read-only. See [PA-7.5](#pa-75-permanent-build-cleanup) and the [productivity review](#productivity-review-for-pa-7).
 
@@ -755,3 +755,7 @@ Fixed on the way (PA-I73): ignored files left out of a Deep clean archive are re
 Ran on Windows 11 build 26300 with Rust 1.97.0: fmt, Clippy with warnings denied, 287 workspace tests, the UI and app build into `target/pa81`, all 13 walks from CLAUDE.md and `--shelf`, the release build, the installer rehearsal, wizard, isolated first launch, three interrupted upgrades, and `--upgrade`, `--retained` (from the original 0.2.0 installer) and `--interrupted`. The first `--interrupted` runs failed about half the time with "Catalog busy" on restore; after R6.33 four in a row passed.
 
 Not verified: the GitHub workflows (PA-I74), a clean Windows machine, code signing, online-only archives in the Archive section and its save dialog. The desktop has one dark theme, so there is no light theme to check. Next gate: push, green CI, one dry run of the Release workflow, then the tag.
+
+## Projectarium signed updater
+
+The Windows updater uses the existing custom installer and only checks from Settings. The release draft must include a matched signed installer and update manifest. See [updater release setup](../packaging/updater-release.md); public-key configuration, GitHub secret setup, and installed end-to-end upgrade are separate gates.

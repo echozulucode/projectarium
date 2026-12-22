@@ -36,6 +36,28 @@ export function SettingsDialog({
   const [folder, setFolder] = useState("");
   const [error, setError] = useState("");
   const [version, setVersion] = useState("");
+  const [update, setUpdate] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState("");
+  const [checking, setChecking] = useState(false);
+
+  async function updateAction() {
+    setChecking(true);
+    try {
+      if (update) {
+        setUpdateInfo("Downloading and verifying update. Close other Projectarium windows.");
+        await invoke("install_update", { version: update });
+      } else {
+        const next = await invoke<string | null>("check_update");
+        setUpdate(next);
+        setUpdateInfo(next ? "Projectarium will close for setup. Reopen it after setup finishes." : "Projectarium is up to date.");
+      }
+    } catch (error) {
+      setUpdate(null);
+      setUpdateInfo(String(error));
+    } finally {
+      setChecking(false);
+    }
+  }
   useEffect(() => {
     dialog.current?.showModal();
     invoke<string>("archive_location")
@@ -129,6 +151,13 @@ export function SettingsDialog({
             <small data-testid="app-version">Projectarium {version}</small>
           </p>
         )}
+        <section>
+          <h3>Updates</h3>
+          <button type="button" disabled={checking} onClick={() => void updateAction()}>
+            {update ? `Install ${update}` : "Check for updates"}
+          </button>
+          {updateInfo && <p role="status">{updateInfo}</p>}
+        </section>
         <div className="buttons">
           <button type="button" onClick={close}>
             Cancel

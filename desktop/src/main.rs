@@ -71,10 +71,15 @@ async fn clear_keeper(cat: State<'_, Catalog>, id: CheckoutId) -> Res<()> {
     blocking(move || cat.clear_keeper(&id)).await
 }
 
+static WORK_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 async fn blocking<T: Send + 'static>(task: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
-    tauri::async_runtime::spawn_blocking(task)
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = WORK_GATE.try_read().map_err(|_| "An update is starting.")?;
+        task()
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -731,7 +736,10 @@ async fn recover_checkout(cat: State<'_, Catalog>, id: String) -> Res<catalog::R
     blocking(move || cat.recover_checkout(&id)).await
 }
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .manage(SizeCheck::default())
         .setup(|app| {
             app.manage(Catalog::open().map_err(std::io::Error::other)?);
@@ -751,6 +759,8 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            check_update,
+            install_update,
             roots,
             keepers,
             set_keeper,
@@ -815,4 +825,74 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("Unable to start Projectarium");
+}
+
+#[cfg(windows)]
+fn projectarium_updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let config = app.config().plugins.0.get("updater");
+    if config
+        .and_then(|value| value.get("pubkey"))
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|key| key.starts_with("REPLACE_WITH_"))
+    {
+        return Err("Automatic updates are not configured for this build.".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let location = exe.parent().ok_or("Install location unavailable.")?;
+    if !location.join(".projectarium-install").is_file() {
+        return Err("Automatic updates require an installed copy of Projectarium.".into());
+    }
+    let mut install_directory = std::ffi::OsString::from("/D=");
+    install_directory.push(location);
+    app.updater_builder()
+        .installer_arg(install_directory)
+        .restart_after_install(false)
+        .build()
+        .map_err(|_| "Could not initialize the updater.".into())
+}
+
+#[tauri::command]
+async fn check_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        projectarium_updater(&app)?
+            .check()
+            .await
+            .map(|update| update.map(|update| update.version))
+            .map_err(|_| "Could not check for updates. Try again later.".into())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("Automatic updates are available on Windows only.".into())
+    }
+}
+
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle, version: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let update = projectarium_updater(&app)?
+            .check()
+            .await
+            .map_err(|_| "Could not check for updates. Try again later.")?
+            .filter(|update| update.version == version)
+            .ok_or("The update changed. Check again before installing.")?;
+        let bytes = update
+            .download(|_, _| {}, || {})
+            .await
+            .map_err(|_| "Could not download or verify the update.")?;
+        let _guard = WORK_GATE
+            .try_write()
+            .map_err(|_| "Projectarium is busy. Wait for active work and try again.")?;
+        update
+            .install(bytes)
+            .map_err(|_| "Could not start setup.".into())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, version);
+        Err("Automatic updates are available on Windows only.".into())
+    }
 }

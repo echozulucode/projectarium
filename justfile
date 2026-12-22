@@ -195,3 +195,10 @@ false-alarm-check:
 # Scenario-to-test traceability, read-only. See docs/traceability.md.
 trace *ARGS:
     node verification/trace.mjs {{ARGS}}
+
+
+updater-key:
+    pwsh -NoProfile -File packaging/updater-key.ps1
+
+updater-sign:
+    pwsh -NoProfile -File packaging/sign-updater.ps1
