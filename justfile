@@ -125,19 +125,11 @@ audit:
     cargo audit
     npm --prefix ui audit
 
-release-check: package
+release-check: test installer-check
     pwsh -NoProfile -File verification/signing.ps1
-    pwsh -NoProfile -File verification/wizard.ps1
-    pwsh -NoProfile -File verification/host-smoke.ps1
-    node verification/interruption.mjs
-    node verification/walk.mjs --retained
-    node verification/walk.mjs --interrupted
 
-installer-check: frontend
-    pwsh -NoProfile -File packaging/build.ps1 -Rehearse
-    node verification/installer.mjs
-    pwsh -NoProfile -File verification/wizard.ps1
-    node verification/walk.mjs --upgrade
+installer-check: package
+    pwsh -NoProfile -File verification/tauri-installer.ps1
 
 evidence:
     cargo test --locked -p activity -p preview -p catalog

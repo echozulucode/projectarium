@@ -1,0 +1,140 @@
+#Requires -Version 7.0
+[CmdletBinding()]
+param([string]$Baseline)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$root = Split-Path $PSScriptRoot
+$version = (Get-Content -LiteralPath "$root/desktop/tauri.conf.json" -Raw | ConvertFrom-Json).version
+$setup = "$root/target/packages/Projectarium-$version-x64-setup.exe"
+$expected = (Get-Content -LiteralPath "$setup.sha256" -Raw).Trim().Split(' ')[0]
+if ((Get-FileHash -LiteralPath $setup).Hash -ne $expected) { throw 'Candidate checksum mismatch.' }
+
+$arp = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Projectarium'
+$vendor = 'Software\Eric Zimmerman\Projectarium'
+foreach ($hive in 'CurrentUser','LocalMachine') {
+    foreach ($view in 'Registry32','Registry64') {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive,$view)
+        try {
+            foreach ($name in $arp,$vendor) {
+                $key = $base.OpenSubKey($name)
+                if ($key) { $key.Dispose(); throw "Projectarium install state exists ($hive/$view); use a fresh Windows user." }
+            }
+        } finally { $base.Dispose() }
+    }
+}
+$local = [Environment]::GetFolderPath('LocalApplicationData')
+$roaming = [Environment]::GetFolderPath('ApplicationData')
+$realPaths = @(
+    (Join-Path $local 'Programs/Projectarium'), (Join-Path $local 'Projectarium'),
+    (Join-Path ([Environment]::GetFolderPath('Programs')) 'Projectarium.lnk'),
+    (Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Projectarium.lnk')
+)
+if ($realPaths | Where-Object {Test-Path -LiteralPath $_}) { throw 'Projectarium files already exist. Use a fresh Windows user.' }
+$temp = [IO.Path]::GetTempPath()
+$fixture = (New-Item -ItemType Directory -Path (Join-Path $temp "pa-tauri-$([guid]::NewGuid())")).FullName
+$install = Join-Path $fixture 'Projectarium custom folder'
+$previousHome = $env:PROJECTARIUM_HOME
+$env:PROJECTARIUM_HOME = Join-Path $fixture 'catalog'
+$archive = Join-Path $env:PROJECTARIUM_HOME 'Archives/archive-canary.txt'
+$canaries = @()
+function Invoke-Setup([string]$Exe,[string]$CommandLine,[bool]$Success) {
+    $p = Start-Process -FilePath $Exe -ArgumentList $CommandLine -PassThru -WindowStyle Hidden
+    if (!$p.WaitForExit(120000)) { $p.Kill(); $p.WaitForExit(); throw 'Installer timed out.' }
+    if (($p.ExitCode -eq 0) -ne $Success) { throw "Unexpected setup exit $($p.ExitCode): $(Split-Path $Exe -Leaf)" }
+}
+function Assert-Installed([string]$Expected) {
+    foreach ($name in 'projectarium.exe','projectarium-desktop.exe','uninstall.exe','.projectarium-install') {
+        if (!(Test-Path -LiteralPath (Join-Path $install $name) -PathType Leaf)) { throw "Missing installed $name" }
+    }
+    $key = Get-ItemProperty -LiteralPath "HKCU:\$arp"
+    if ($key.DisplayVersion -ne $Expected -or $key.InstallLocation.Trim('"') -ne $install) {
+        throw 'Unexpected version or changed installation identity/location.'
+    }
+}
+function Assert-Canaries {
+    foreach ($file in @($archive) + $canaries) {
+        if ((Get-Content -LiteralPath $file -Raw) -ne 'archive must survive') { throw "Archive canary changed: $file" }
+    }
+}
+# scenario: windows_upgrade.feature: Protect an unrelated folder
+# scenario: windows_upgrade.feature: Find the installed app in Windows
+# scenario: windows_upgrade.feature: Update the released app in its existing folder
+# scenario: windows_upgrade.feature: Keep recovery data after uninstalling
+function Test-TauriInstaller {
+    if (!$Baseline) {
+        $Baseline = Join-Path $fixture 'Projectarium-0.3.0-x64-setup.exe'
+        Invoke-WebRequest -Uri 'https://github.com/echozulucode/projectarium/releases/download/v0.3.0/Projectarium-0.3.0-x64-setup.exe' -OutFile $Baseline
+    }
+    if ((Get-FileHash -LiteralPath $Baseline).Hash -ne '87e25649c3b228cb10ecbb2ced2557fec0b002a3a80bc4a8903945aeae6b97c7') {
+        throw 'Published 0.3.0 installer checksum mismatch.'
+    }
+    New-Item -ItemType Directory -Path (Split-Path $archive) | Out-Null
+    Set-Content -LiteralPath $archive -Value 'archive must survive' -NoNewline
+    $dataRoots = @((Join-Path $local 'com.echozed.projectarium'),(Join-Path $roaming 'com.echozed.projectarium'))
+    if (!($dataRoots | Where-Object {Test-Path -LiteralPath $_})) {
+        foreach ($dir in $dataRoots) {
+            $file = Join-Path $dir 'Archives/archive-canary.txt'
+            New-Item -ItemType Directory -Path (Split-Path $file) | Out-Null
+            Set-Content -LiteralPath $file -Value 'archive must survive' -NoNewline
+            $script:canaries += $file
+        }
+    } elseif ($env:GITHUB_ACTIONS -eq 'true') { throw 'CI requires clean application-data paths.' }
+
+    $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Projectarium.lnk'
+    function Assert-Shortcut {
+        if (!(Test-Path -LiteralPath $shortcut -PathType Leaf)) { throw 'Missing Start menu launcher.' }
+        if ((New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath -ne
+            (Join-Path $install 'projectarium-desktop.exe')) { throw 'Launcher does not point to the installed desktop.' }
+    }
+    $deleteOption = if ($canaries.Count) { '/DELETEAPPDATA ' } else { '' }
+    $collision = Join-Path $fixture 'unrelated folder'
+    New-Item -ItemType Directory -Path $collision | Out-Null
+    $unrelated = Join-Path $collision 'projectarium.exe'
+    Set-Content -LiteralPath $unrelated -Value 'unrelated user file' -NoNewline
+    Invoke-Setup $setup "/S /D=$collision" $false
+    if ((Get-Content -LiteralPath $unrelated -Raw) -ne 'unrelated user file') { throw 'Setup touched an unrelated file.' }
+    Invoke-Setup $setup "/S /UPDATE /D=$install" $false
+    Invoke-Setup $setup "/S /D=$install" $true
+    Assert-Installed $version
+    Assert-Shortcut
+    Invoke-Setup (Join-Path $install 'uninstall.exe') ("/S $deleteOption" + "_?=$install") $true
+    Assert-Canaries
+    Invoke-Setup $Baseline "/S /D=$install" $true
+    Assert-Installed '0.3.0'
+    Invoke-Setup $setup "/S /UPDATE /D=$install" $true
+    Assert-Installed $version
+    Assert-Shortcut
+    foreach ($name in 'projectarium.exe','projectarium-desktop.exe') {
+        if ((Get-FileHash -LiteralPath "$root/target/packages/$version/$name").Hash -ne
+            (Get-FileHash -LiteralPath (Join-Path $install $name)).Hash) { throw "Wrong installed $name." }
+    }
+    & (Join-Path $install 'projectarium.exe') --help | Out-Null
+    if ($LASTEXITCODE) { throw 'Installed CLI did not start.' }
+    Assert-Canaries
+    Invoke-Setup (Join-Path $install 'uninstall.exe') ("/S $deleteOption" + "_?=$install") $true
+    if (Test-Path -LiteralPath "HKCU:\$arp") { throw 'Stale Installed Apps entry after removal.' }
+    if (Test-Path -LiteralPath (Join-Path $install 'projectarium.exe')) { throw 'Installed CLI survived uninstall.' }
+    Assert-Canaries
+    Write-Host 'Tauri NSIS passed: fresh install, exact v0.3.0 /UPDATE migration, launchers, uninstall and archive retention.'
+}
+try { Test-TauriInstaller } finally {
+    $env:PROJECTARIUM_HOME = $previousHome
+    # Leave any incomplete registered install intact for diagnosis.
+    if (!(Test-Path -LiteralPath "HKCU:\$arp")) {
+        $resolved = (Resolve-Path -LiteralPath $fixture).Path
+        if (![IO.Path]::GetFileName($resolved).StartsWith('pa-tauri-') -or
+            (Split-Path $resolved) -ne $temp.TrimEnd('\')) { throw 'Unexpected fixture path.' }
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+        foreach ($file in $canaries) {
+            Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
+            $archiveDir = Split-Path $file
+            if ((Test-Path -LiteralPath $archiveDir) -and !(Get-ChildItem -LiteralPath $archiveDir -Force)) {
+                Remove-Item -LiteralPath $archiveDir
+            }
+            $dataDir = Split-Path $archiveDir
+            if ((Test-Path -LiteralPath $dataDir) -and !(Get-ChildItem -LiteralPath $dataDir -Force)) {
+                Remove-Item -LiteralPath $dataDir
+            }
+        }
+    } else { Write-Warning "Incomplete fixture retained: $fixture" }
+}

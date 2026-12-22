@@ -127,3 +127,4 @@ lessons:
   - A passing local Windows run and zero hosted security alerts can coexist with failed Linux and Windows CI. Compare fixture results on each hosted runner before approving a release (PA-I74 and PA-I75).
   - Compare the Git version and exact diagnostic output when hosted Git evidence differs. Accept documented benign variants only after independently validating the state, and parse serialized paths in their original format rather than the reader's OS format (PA-I74).
   - A Linux advisory lock can outlive its owner's file descriptor if another descriptor shares the open file description. Test scoped unlock with a deliberately retained duplicate and test real contention separately (PA-I74).
+  - When installer technology changes, verify migration from the exact previously published binary, not just a clean install or a rebuilt old fixture. Catalog preservation and updater trust are separate checks (PA-I76).

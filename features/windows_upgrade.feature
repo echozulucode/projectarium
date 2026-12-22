@@ -27,6 +27,7 @@ Feature: Windows upgrade
     When the developer attempts installation there
     Then installation stops without replacing the work
 
+  @legacy
   Scenario Outline: Leave the current installation intact
     Given the developer has installed Projectarium
     And <condition>
@@ -45,10 +46,18 @@ Feature: Windows upgrade
     Then Projectarium can be opened from the Start menu
     And Windows lists its version under Installed apps
 
+  @legacy
   Scenario: Uninstalling one copy leaves another copy's Start menu entry
     Given the developer has two installed copies of Projectarium
     When the developer uninstalls the copy that Windows does not list
     Then the Start menu entry still opens the other copy
+
+  Scenario: Update the released app in its existing folder
+    Given the developer installed the previous release in a custom folder
+    When the developer applies the update
+    Then the new desktop and command line replace their earlier versions
+    And the Windows launcher keeps opening the same installation
+    And the saved archives are unchanged
 
   Scenario: Keep recovery data after uninstalling
     Given the developer has a saved library with archives

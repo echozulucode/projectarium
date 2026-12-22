@@ -152,9 +152,11 @@ try {
     $gitVersion = Invoke-FixtureCommand $git '--version'
     if ($gitVersion -notmatch '^git version ') { throw 'Git for Windows is required.' }
     # NSIS consumes the rest of the command line after /D=. Leave it unquoted.
-    $null = Invoke-FixtureCommand $copy "/S /NOSHORTCUT /D=$install"
-    if ([IO.File]::ReadAllText((Join-Path $install 'version.txt')).Trim() -ne $Version) {
-        throw 'Unexpected installed version.'
+    $arp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Projectarium'
+    if (Test-Path -LiteralPath $arp) { throw 'A real Projectarium install exists. Use a fresh disposable Windows session.' }
+    $null = Invoke-FixtureCommand $copy "/S /D=$install"
+    if (!(Test-Path -LiteralPath (Join-Path $install '.projectarium-install') -PathType Leaf)) {
+        throw 'Missing Projectarium install marker.'
     }
     $desktopExe = Join-Path $install 'projectarium-desktop.exe'
     $cli = Join-Path $install 'projectarium.exe'
@@ -185,6 +187,11 @@ try {
     } finally {
         if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
         $app.Dispose()
+    }
+    $null = Invoke-FixtureCommand (Join-Path $install 'uninstall.exe') ("/S _?=$install")
+    if (Test-Path -LiteralPath ($arp.Replace('$','$'))) { throw 'The test installer left a registered entry.' }
+    if (!(Test-Path -LiteralPath (Join-Path $state 'catalog.sqlite') -PathType Leaf)) {
+        throw 'Uninstall did not preserve the catalog.'
     }
 } finally {
     # The root was newly created here. Never remove another installation or an

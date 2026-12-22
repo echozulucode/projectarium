@@ -759,8 +759,9 @@ issues:
     observed: "Runs on main stopped on a billing message. A rerun of an older commit failed on a Windows-only watcher test on Linux and on path checks that refuse the runner's short 8.3 TEMP folder."
     expected: CI passes on main before a release tag.
     trace_link: .github/workflows/ci.yml
-    status: open
-    next_action: Run both hosted jobs with the Git notice, portable receipt-name, and writer-lock lifetime fixes. Require both to pass before a release decision.
+    status: resolved
+    resolution: GitHub CI run 50943288870 passed on released commit 3992538.
+    next_action: Keep the Windows and portable gates on the same candidate revision.
     history:
       - {timestamp: 2026-12-21T20:00:00Z, note: "Workflow rewritten with a long TEMP path and the watcher test limited to Windows. Not proven until it runs on GitHub."}
       - {timestamp: 2026-12-21T23:22:00Z, note: "Run 50921267781 failed at 25c4725. Linux failed the shelf listing comparison. Windows reported invalid Git indexes in two archive fixtures. These failures differ from the earlier watcher and TEMP failures."}
@@ -777,3 +778,13 @@ issues:
     history:
       - {timestamp: 2026-12-21T21:27:00Z, note: "Local audit and lock comparison completed. No hosted closure inferred."}
       - {timestamp: 2026-12-21T23:22:00Z, note: "Provider states verified after both pushes. All three language analyses returned zero results. The chrono maintenance warning remains a separate review."}
+  - id: PA-I76
+    title: Qualify the standard Tauri NSIS migration from the first public release
+    severity: high
+    observed: v0.3.0 shipped with a custom NSIS installer. Fresh-install checks and historical fixtures do not prove a signed in-app migration from the published v0.3.0 or preservation at a custom install path.
+    expected: Standard Tauri NSIS releases upgrade the actual v0.3.0 at the same path without changing catalogs, archives, settings, or CLI availability. Unsupported destinations fail without overwriting user files.
+    trace_link: packaging/updater-release.md
+    status: open
+    next_action: Compare published v0.3.0 with the v0.3.1 candidate on disposable Windows fixtures; test manual and signed in-app upgrades and verify the exact release assets.
+    history:
+      - {timestamp: 2026-12-22T03:31:00Z, note: "Owner requested the standard Tauri installer and a refreshed README for v0.3.1. Documentation checks are not migration qualification."}

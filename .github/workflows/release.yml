@@ -31,20 +31,16 @@ jobs:
         run: |
           $temp = New-Item -ItemType Directory -Force "$env:USERPROFILE\projectarium-temp"
           "TEMP=$temp", "TMP=$temp" | Add-Content $env:GITHUB_ENV
-      - name: Install NSIS
-        run: |
-          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
-          "${env:ProgramFiles(x86)}\NSIS" | Add-Content $env:GITHUB_PATH
       - run: just setup
-      # A tag can point at a commit CI never saw: test exactly what ships.
+      # Test exactly the revision that ships.
       - run: just test
-      - name: Build both installers and rehearse install, upgrade and uninstall
-        run: |
-          pwsh -NoProfile -File packaging/build.ps1 -Rehearse
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node verification/installer.mjs
-      - name: Install the pinned Tauri signing CLI
+      - name: Install the pinned Tauri packaging and signing CLI
         run: npm install --prefix "$env:RUNNER_TEMP/projectarium-tauri" --ignore-scripts --no-audit --no-fund @tauri-apps/cli@2.12.5
+      - name: Build standard Tauri NSIS installer and rehearse the released upgrade
+        run: |
+          pwsh -NoProfile -File packaging/build.ps1 -Cli "$env:RUNNER_TEMP/projectarium-tauri/node_modules/@tauri-apps/cli/tauri.js"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File verification/tauri-installer.ps1
       - name: Sign the verified installer and write the updater manifest
         env:
           TAURI_PROJECTARIUM_KEY: ${{ secrets.TAURI_PROJECTARIUM_KEY }}
@@ -59,7 +55,6 @@ jobs:
             target/packages/Projectarium-*-x64-setup.exe.sha256
             target/packages/Projectarium-*-x64-setup.exe.sig
             target/packages/latest.json
-            !target/packages/Projectarium-0.1.0-*
           if-no-files-found: error
           retention-days: 14
 

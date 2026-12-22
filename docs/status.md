@@ -3,6 +3,14 @@ type: status
 ---
 # Projectarium status
 
+## 0.3.1 release preparation
+
+v0.3.0 was published from 3992538. [CI](https://github.com/echozulucode/projectarium/actions/runs/50943288870), [CodeQL](https://github.com/echozulucode/projectarium/actions/runs/50943288385) and the [release build](https://github.com/echozulucode/projectarium/actions/runs/50955688371) passed on that revision. PA-I74 is resolved.
+
+For the v0.3.1 candidate, checked the workspace and Tauri version agreement; corrected the README's outdated updater instructions; and inspected three native WebView2 screenshots made with synthetic projects, paths and archive content. Fresh disposable Windows cleanup and archive browser walks passed. The catalog uses the earlier synthetic catalog capture; attempts to refresh it under the triage and output-size walks hit a PowerShell timeout during WebView teardown. These are documentation/UI checks against the existing app build, not proof of the new packaging.
+
+The installer switches from a custom NSIS build to Tauri's standard NSIS bundle. Before release, qualify the migration from the actual publicly released v0.3.0 installer, including the current signing identity, exact asset/manifest and checksum, and preservation of a synthetic catalog and archive at default and custom install paths. No v0.3.1 commit, tag, or release has been made.
+
 ## 0.3.0 dependency review
 
 On December 21, 2026, a separate worktree reproduced the local first-release edits on top of f75984f. The existing release work had already upgraded zip from 4.6.1 to 9.10.0. The additional desktop changes move Tauri to 2.13.1, tauri-build to 2.8.1, rfd to 0.18.0 and the UI API to 2.13.0. The locked Linux tree resolves glib 0.22.11. The release version stays at 0.3.0.

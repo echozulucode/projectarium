@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+Windows packaging and documentation improvements.
+
+- Switched Windows packaging to the standard Tauri NSIS installer.
+- Clarified installation, updates, and where to get help.
+- Added screenshots showing the project catalog, cleanup review, and archive browser.
+
 ## 0.3.0
 
 First public release.

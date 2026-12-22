@@ -6,7 +6,7 @@
 //   #[test]
 //   fn secret_files_stay_out_of_the_archive() { ... }
 //
-// The same marker works in verification/*.mjs above a walk function or step.
+// The same marker works in verification/*.mjs and *.ps1 above a named walk function or step.
 // One test may carry several markers; one scenario may be proved by several tests.
 //
 // node verification/trace.mjs            summary, untraced scenarios, broken markers
@@ -63,7 +63,7 @@ for (const path of files(join(root, 'features'), (p) => p.endsWith('.feature')))
 const MARKER = /\bscenario:\s*([\w.-]+\.feature):\s*(.+?)\s*(?:\*\/)?$/i;
 const sources = [
   ...files(root, (p) => p.endsWith('.rs')),
-  ...files(join(root, 'verification'), (p) => p.endsWith('.mjs') && !p.endsWith('trace.mjs')),
+  ...files(join(root, 'verification'), (p) => (p.endsWith('.mjs') || p.endsWith('.ps1')) && !p.endsWith('trace.mjs')),
 ];
 const tests = []; // { name, where }
 const dangling = [];
