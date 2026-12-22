@@ -49,6 +49,23 @@ function Invoke-Setup([string]$Exe,[string]$CommandLine,[bool]$Success,[string]$
     }
     Write-Host "$Phase passed (exit $($p.ExitCode))"
 }
+function Get-NsisDesktopHash([string]$Path) {
+    # Tauri 2.12.5 patches the bundle type in the desktop executable while
+    # building NSIS and restores the original Rust output afterwards.
+    # Predict exactly that one ASCII marker replacement; all other bytes
+    # still have to match the installed executable.
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $original = "__TAURI_BUNDLE_TYPE_VAR_UNK"
+    $replacement = "__TAURI_BUNDLE_TYPE_VAR_NSS"
+    $text = [Text.Encoding]::ASCII.GetString($bytes)
+    $offset = $text.IndexOf($original, [StringComparison]::Ordinal)
+    if ($offset -lt 0 -or $text.LastIndexOf($original, [StringComparison]::Ordinal) -ne $offset -or
+        $text.Contains($replacement)) {
+        throw "Unexpected Tauri bundle marker layout: verify the pinned bundler before updating this check."
+    }
+    [Array]::Copy([Text.Encoding]::ASCII.GetBytes($replacement), 0, $bytes, $offset, $replacement.Length)
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+}
 function Assert-Installed([string]$Expected) {
     foreach ($name in 'projectarium.exe','projectarium-desktop.exe','uninstall.exe','.projectarium-install') {
         if (!(Test-Path -LiteralPath (Join-Path $install $name) -PathType Leaf)) { throw "Missing installed $name" }
@@ -130,8 +147,16 @@ function Test-TauriInstaller {
     Assert-Installed $version
     Assert-Shortcut
     foreach ($name in 'projectarium.exe','projectarium-desktop.exe') {
-        if ((Get-FileHash -LiteralPath "$root/target/packages/$version/$name").Hash -ne
-            (Get-FileHash -LiteralPath (Join-Path $install $name)).Hash) { throw "Wrong installed $name." }
+        $build = "$root/target/packages/$version/$name"
+        $expectedHash = if ($name -eq "projectarium-desktop.exe") {
+            Get-NsisDesktopHash $build
+        } else {
+            (Get-FileHash -LiteralPath $build).Hash
+        }
+        $installedHash = (Get-FileHash -LiteralPath (Join-Path $install $name)).Hash
+        if ($expectedHash -ne $installedHash) {
+            throw "Wrong installed $name. Expected $expectedHash; observed $installedHash."
+        }
     }
     & (Join-Path $install 'projectarium.exe') --help | Out-Null
     if ($LASTEXITCODE) { throw 'Installed CLI did not start.' }

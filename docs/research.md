@@ -32,3 +32,7 @@ The disposable NTFS probe queried the volume with FILE_TRAVERSE and used FSCTL_R
 ## 22 December 2026 — Tauri migration fixture
 
 [Release run 50967670503](https://github.com/echozulucode/projectarium/actions/runs/50967670503) passed tests and built the installer; the baseline v0.3.0 setup returned 2. The [pinned Tauri CLI 2.12.5 NSIS source](https://raw.githubusercontent.com/tauri-apps/tauri/tauri-cli-v2.12.5/crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi) notes at its reinstall cleanup that an uninstaller launched in place via _?= cannot delete itself. The stock uninstall section attempts to delete that executable. The old Projectarium installer refuses a directory with leftover files unless its entire ownership marker validates. This explains a likely fixture contamination mechanism; no listing was captured on the failed hosted runner, so the exact leftover is not confirmed.
+
+## 22 December 2026 — NSIS bundle binary identity
+
+[Release run 51069800982](https://github.com/echozulucode/projectarium/actions/runs/51069800982) completed both installations and the upgrade, then failed at desktop hash comparison. The [pinned Tauri bundler source](https://raw.githubusercontent.com/tauri-apps/tauri/tauri-cli-v2.12.5/crates/tauri-bundler/src/bundle.rs) specifies the unique UNK-to-NSS marker patch and restores the original compiler output after bundling. Extracted local candidate executable and compiler output were each 19,774,464 bytes; only the three expected marker bytes differed. CLI was identical. No installer execution on the owner account.
