@@ -122,13 +122,13 @@ impl Catalog {
 
     // A successful rename can trigger watcher reconciliation just before the
     // user requests recovery. Only retry lock acquisition, never a move.
-    pub(super) fn removal_writer(&self) -> Res<File> {
+    pub(super) fn removal_writer(&self) -> Res<WriterGuard> {
         self.patient_writer(5)
     }
 
     /// The writer for something the user asked for: a background check or
     /// scan that holds it briefly must not turn into an error.
-    pub(super) fn patient_writer(&self, seconds: u64) -> Res<File> {
+    pub(super) fn patient_writer(&self, seconds: u64) -> Res<WriterGuard> {
         let start = std::time::Instant::now();
         loop {
             match self.writer() {

@@ -760,10 +760,11 @@ issues:
     expected: CI passes on main before a release tag.
     trace_link: .github/workflows/ci.yml
     status: open
-    next_action: Run both hosted jobs on a revision containing the local Windows Git notice and portable receipt-name fixes. Require both to pass before a release decision.
+    next_action: Run both hosted jobs with the Git notice, portable receipt-name, and writer-lock lifetime fixes. Require both to pass before a release decision.
     history:
       - {timestamp: 2026-12-21T20:00:00Z, note: "Workflow rewritten with a long TEMP path and the watcher test limited to Windows. Not proven until it runs on GitHub."}
       - {timestamp: 2026-12-21T23:22:00Z, note: "Run 50921267781 failed at 25c4725. Linux failed the shelf listing comparison. Windows reported invalid Git indexes in two archive fixtures. These failures differ from the earlier watcher and TEMP failures."}
+      - {timestamp: 2026-12-22T01:15:29Z, note: "Run 50937798289 passed Windows but the portable suite hit a transient writer lock on an initial scan. Reproduced the error in a parallel WSL suite and covered the retained file descriptor deterministically. The local scoped unlock passed the regression and 20 parallel indexing runs."}
   - id: PA-I75
     title: Verify hosted dependency alerts on the first release candidate
     severity: critical

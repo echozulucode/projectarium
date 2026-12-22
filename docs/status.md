@@ -25,6 +25,10 @@ GitHub CI run 50932570546 at b284ac5 failed two Windows archive tests and the po
 
 The portable shelf failure came from applying host path rules to a Windows source path stored in a receipt. The shelf now derives the display name using that path's separators. The source path and restore behavior are unchanged. Both previously failing Windows cases also passed on Git 2.41. The complete Windows `just test walk` gate passed with Git 2.56, including formatting, Clippy, workspace tests, and the CLI walkthrough. The Linux shelf fixture and the complete portable test selection passed on Ubuntu WSL (Rust 1.97.0, Git 2.34.1). Both hosted jobs still need to pass on the corrected commit before release.
 
+### PA-I74: Linux catalog writer lock
+
+GitHub CI run 50937798289 at 7cd325f passed Windows but failed the portable job before the cache assertions: the first scan immediately after registering its root got a catalog-writer contention error. A parallel Ubuntu WSL run of the indexing tests reproduced the same error in a different fixture. A deterministic Linux test reproduced the mechanism by keeping a duplicate of the lock descriptor open when the writer finished. The writer now explicitly unlocks on scope exit rather than relying on closing the descriptor. Real concurrent writers remain blocked; no retry, sleep, or test serialization was added. The duplicate-descriptor regression and 20 consecutive parallel Linux indexing runs passed. The full portable test selection passed on Ubuntu WSL; formatting, catalog Clippy, all 22 archive tests and all 7 indexing tests passed on Windows with Git 2.56. Hosted CI still needs to pass on the updated revision.
+
 ## M1 catalog
 
 ### PA-1.1 package check

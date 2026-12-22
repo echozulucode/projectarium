@@ -126,3 +126,4 @@ lessons:
   - Compare the hosted revision, pending release edits and final locks separately. A manifest alert can match a lock advisory through its package and published alias. Verify Linux dependencies even when testing on Windows (PA-I75).
   - A passing local Windows run and zero hosted security alerts can coexist with failed Linux and Windows CI. Compare fixture results on each hosted runner before approving a release (PA-I74 and PA-I75).
   - Compare the Git version and exact diagnostic output when hosted Git evidence differs. Accept documented benign variants only after independently validating the state, and parse serialized paths in their original format rather than the reader's OS format (PA-I74).
+  - A Linux advisory lock can outlive its owner's file descriptor if another descriptor shares the open file description. Test scoped unlock with a deliberately retained duplicate and test real contention separately (PA-I74).

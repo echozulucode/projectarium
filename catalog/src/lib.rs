@@ -59,6 +59,42 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+// Closing the descriptor alone can leave a Linux flock held until a
+// concurrent child closes its inherited descriptor during exec.
+struct WriterGuard(File);
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn writer_scope_releases_before_an_inherited_descriptor_closes() {
+    let tmp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let catalog = Catalog::at(tmp.path().join("state")).unwrap();
+    let guard = catalog.writer().unwrap();
+    // Like a concurrent fork, another descriptor keeps this open-file
+    // description alive after the original descriptor closes.
+    let inherited = guard.0.try_clone().unwrap();
+    assert!(
+        catalog.writer().is_err(),
+        "a live writer must block contenders"
+    );
+    drop(guard);
+    let next = catalog
+        .writer()
+        .expect("a finished writer must release the lock");
+    drop(inherited);
+    assert!(
+        catalog.writer().is_err(),
+        "the next writer still owns the lock"
+    );
+    drop(next);
+    assert!(catalog.writer().is_ok());
+}
+
 fn checked_directory(path: &Path) -> Res<String> {
     if !path.is_absolute() || path.parent().is_none() || path.to_str().is_none() {
         return Err("Select a local directory below a filesystem root".into());
@@ -146,7 +182,7 @@ impl Catalog {
         }
         Ok(cat)
     }
-    fn writer(&self) -> Res<File> {
+    fn writer(&self) -> Res<WriterGuard> {
         let file = File::options()
             .create(true)
             .truncate(false)
@@ -155,7 +191,7 @@ impl Catalog {
             .map_err(err)?;
         file.try_lock()
             .map_err(|_| "Catalog busy. Retry after refresh.".to_string())?;
-        Ok(file)
+        Ok(WriterGuard(file))
     }
     /// Cleanup review and execution. Separate from the index writer so a
     /// scan, a watcher refresh or a background check never makes Clean fail
