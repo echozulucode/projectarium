@@ -37,10 +37,17 @@ $previousHome = $env:PROJECTARIUM_HOME
 $env:PROJECTARIUM_HOME = Join-Path $fixture 'catalog'
 $archive = Join-Path $env:PROJECTARIUM_HOME 'Archives/archive-canary.txt'
 $canaries = @()
-function Invoke-Setup([string]$Exe,[string]$CommandLine,[bool]$Success) {
+function Invoke-Setup([string]$Exe,[string]$CommandLine,[bool]$Success,[string]$Phase) {
+    Write-Host "Rehearsal: $Phase"
     $p = Start-Process -FilePath $Exe -ArgumentList $CommandLine -PassThru -WindowStyle Hidden
     if (!$p.WaitForExit(120000)) { $p.Kill(); $p.WaitForExit(); throw 'Installer timed out.' }
-    if (($p.ExitCode -eq 0) -ne $Success) { throw "Unexpected setup exit $($p.ExitCode): $(Split-Path $Exe -Leaf)" }
+    if (($p.ExitCode -eq 0) -ne $Success) {
+        $members = if (Test-Path -LiteralPath $install) {
+            (Get-ChildItem -LiteralPath $install -Force | Select-Object -ExpandProperty Name) -join ", "
+        } else { "(destination absent)" }
+        throw "$Phase failed: $(Split-Path $Exe -Leaf) exited $($p.ExitCode); fixture members: $members"
+    }
+    Write-Host "$Phase passed (exit $($p.ExitCode))"
 }
 function Assert-Installed([string]$Expected) {
     foreach ($name in 'projectarium.exe','projectarium-desktop.exe','uninstall.exe','.projectarium-install') {
@@ -87,21 +94,39 @@ function Test-TauriInstaller {
             (Join-Path $install 'projectarium-desktop.exe')) { throw 'Launcher does not point to the installed desktop.' }
     }
     $deleteOption = if ($canaries.Count) { '/DELETEAPPDATA ' } else { '' }
+    # NSIS cannot delete its own executable when started from the installed
+    # directory with _?=. Run a copy outside that folder, as NSIS does when
+    # invoked normally, but wait synchronously for the actual uninstall.
+    function Uninstall-Fixture([string]$Phase) {
+        $copy = Join-Path $fixture "uninstall-$([guid]::NewGuid()).exe"
+        Copy-Item -LiteralPath (Join-Path $install "uninstall.exe") -Destination $copy
+        Invoke-Setup $copy ("/S $deleteOption" + "_?=$install") $true $Phase
+        if (Test-Path -LiteralPath "HKCU:\$arp") { throw "$Phase left the Installed Apps entry." }
+        if ((Test-Path -LiteralPath $install) -and (Get-ChildItem -LiteralPath $install -Force)) {
+            $remaining = (Get-ChildItem -LiteralPath $install -Force | Select-Object -ExpandProperty Name) -join ", "
+            throw "$Phase left program files: $remaining"
+        }
+        if (Test-Path -LiteralPath $shortcut) { throw "$Phase left the Start menu launcher." }
+        Assert-Canaries
+    }
     $collision = Join-Path $fixture 'unrelated folder'
     New-Item -ItemType Directory -Path $collision | Out-Null
     $unrelated = Join-Path $collision 'projectarium.exe'
     Set-Content -LiteralPath $unrelated -Value 'unrelated user file' -NoNewline
-    Invoke-Setup $setup "/S /D=$collision" $false
+    Invoke-Setup $setup "/S /D=$collision" $false "Refuse unrelated destination"
     if ((Get-Content -LiteralPath $unrelated -Raw) -ne 'unrelated user file') { throw 'Setup touched an unrelated file.' }
-    Invoke-Setup $setup "/S /UPDATE /D=$install" $false
-    Invoke-Setup $setup "/S /D=$install" $true
+    Invoke-Setup $setup "/S /UPDATE /D=$install" $false "Refuse update without installed baseline"
+    Invoke-Setup $setup "/S /D=$install" $true "Fresh Tauri install"
     Assert-Installed $version
     Assert-Shortcut
-    Invoke-Setup (Join-Path $install 'uninstall.exe') ("/S $deleteOption" + "_?=$install") $true
-    Assert-Canaries
-    Invoke-Setup $Baseline "/S /D=$install" $true
+    Uninstall-Fixture "Fresh Tauri uninstall"
+    # The released legacy setup only accepts its own complete install or an
+    # empty target. Qualify that transition in an independent fresh folder.
+    $install = Join-Path $fixture "Legacy custom folder"
+    if (Test-Path -LiteralPath $install) { throw "Legacy test destination was not fresh." }
+    Invoke-Setup $Baseline "/S /D=$install" $true "Install exact released 0.3.0 baseline"
     Assert-Installed '0.3.0'
-    Invoke-Setup $setup "/S /UPDATE /D=$install" $true
+    Invoke-Setup $setup "/S /UPDATE /D=$install" $true "Upgrade released 0.3.0 at custom path"
     Assert-Installed $version
     Assert-Shortcut
     foreach ($name in 'projectarium.exe','projectarium-desktop.exe') {
@@ -111,10 +136,7 @@ function Test-TauriInstaller {
     & (Join-Path $install 'projectarium.exe') --help | Out-Null
     if ($LASTEXITCODE) { throw 'Installed CLI did not start.' }
     Assert-Canaries
-    Invoke-Setup (Join-Path $install 'uninstall.exe') ("/S $deleteOption" + "_?=$install") $true
-    if (Test-Path -LiteralPath "HKCU:\$arp") { throw 'Stale Installed Apps entry after removal.' }
-    if (Test-Path -LiteralPath (Join-Path $install 'projectarium.exe')) { throw 'Installed CLI survived uninstall.' }
-    Assert-Canaries
+    Uninstall-Fixture "Uninstall upgraded Tauri installation"
     Write-Host 'Tauri NSIS passed: fresh install, exact v0.3.0 /UPDATE migration, launchers, uninstall and archive retention.'
 }
 try { Test-TauriInstaller } finally {

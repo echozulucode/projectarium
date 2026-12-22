@@ -788,3 +788,4 @@ issues:
     next_action: Compare published v0.3.0 with the v0.3.1 candidate on disposable Windows fixtures; test manual and signed in-app upgrades and verify the exact release assets.
     history:
       - {timestamp: 2026-12-22T03:31:00Z, note: "Owner requested the standard Tauri installer and a refreshed README for v0.3.1. Documentation checks are not migration qualification."}
+      - {timestamp: 2026-12-22T12:03:00Z, note: "Run 50967670503 on d3f9a9a passed just test and built v0.3.1, but the released v0.3.0 installer returned 2 before migration. Likely residual in-place uninstaller from the preceding fresh-install phase; original log lacked folder evidence. Run a copy outside the install folder, assert complete removal, and use a separate fresh legacy destination. Hosted qualification remains open."}
