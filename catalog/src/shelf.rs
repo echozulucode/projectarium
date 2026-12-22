@@ -296,6 +296,51 @@ struct Found {
     meta: fs::Metadata,
 }
 
+// A receipt can have been written on another OS. Use its Windows path
+// separators only for an absolute drive or UNC path; native names are unchanged.
+fn receipt_source_name(path: &Path) -> Option<String> {
+    let value = path.to_string_lossy();
+    let bytes = value.as_bytes();
+    if bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'/' | b'\\'))
+    {
+        return receipt_windows_leaf(&value[3..]);
+    }
+    if let Some(unc) = value.strip_prefix(r"\\") {
+        let mut parts = unc.split(['/', '\\']).filter(|part| !part.is_empty());
+        parts.next()?;
+        parts.next()?;
+        return parts
+            .rfind(|part| *part != ".")
+            .filter(|part| *part != "..")
+            .map(str::to_owned);
+    }
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+fn receipt_windows_leaf(path: &str) -> Option<String> {
+    path.rsplit(['/', '\\'])
+        .find(|part| !part.is_empty() && *part != ".")
+        .filter(|part| *part != "..")
+        .map(str::to_owned)
+}
+
+#[test]
+fn receipt_source_name_is_portable() {
+    for (source, expected) in [
+        (r"C:\code\fixture-crate", Some("fixture-crate")),
+        ("C:/code/fixture-crate/", Some("fixture-crate")),
+        (r"\\server\share\work\demo", Some("demo")),
+        (r"\\server\share", None),
+        (r"C:\", None),
+        ("/home/user/native-project", Some("native-project")),
+    ] {
+        assert_eq!(receipt_source_name(Path::new(source)).as_deref(), expected);
+    }
+}
+
 impl Catalog {
     fn shelf_cache(&self) -> PathBuf {
         self.home.join("ArchiveIndex")
@@ -460,9 +505,8 @@ impl Catalog {
                 .map(|r| r.source)
         });
         let name = source
-            .as_ref()
-            .and_then(|s| s.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
+            .as_deref()
+            .and_then(receipt_source_name)
             .unwrap_or_else(|| {
                 let file = f.relative.rsplit('/').next().unwrap_or(&f.relative);
                 file[..file.len() - 4].to_string()

@@ -760,7 +760,7 @@ issues:
     expected: CI passes on main before a release tag.
     trace_link: .github/workflows/ci.yml
     status: open
-    next_action: Reproduce the Linux shelf and Windows archive tests in disposable runner environments. Require both jobs to pass before a release decision.
+    next_action: Run both hosted jobs on a revision containing the local Windows Git notice and portable receipt-name fixes. Require both to pass before a release decision.
     history:
       - {timestamp: 2026-12-21T20:00:00Z, note: "Workflow rewritten with a long TEMP path and the watcher test limited to Windows. Not proven until it runs on GitHub."}
       - {timestamp: 2026-12-21T23:22:00Z, note: "Run 50921267781 failed at 25c4725. Linux failed the shelf listing comparison. Windows reported invalid Git indexes in two archive fixtures. These failures differ from the earlier watcher and TEMP failures."}

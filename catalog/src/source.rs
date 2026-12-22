@@ -253,7 +253,7 @@ fn historical_attributes(root: &Path, objects: &str, tick: &dyn Fn() -> Res<()>)
             .to_ascii_lowercase();
         match leaf.as_str() {
             ".gitmodules" | ".lfsconfig" => {
-                return Err("Historical submodule or LFS metadata".into())
+                return Err("Historical submodule or LFS metadata".into());
             }
             ".gitattributes" => {
                 if !matches!(id.len(), 40 | 64)
@@ -340,7 +340,7 @@ fn evidence(root: &Path, files: &[Member], tick: &dyn Fn() -> Res<()>) -> Res<St
     }
     let refs = run(&["for-each-ref", "--format=%(objectname) %(refname)"])?;
     let unborn = refs.is_empty() && policy::initial(root);
-    let (head, tree, expected_notices) = if unborn {
+    let (head, tree, initial_branch) = if unborn {
         let head = run(&["symbolic-ref", "--quiet", "HEAD"])?;
         let branch = head
             .strip_prefix("refs/heads/")
@@ -349,10 +349,8 @@ fn evidence(root: &Path, files: &[Member], tick: &dyn Fn() -> Res<()>) -> Res<St
         if entries[".git/HEAD"].sha256 != format!("{:x}", Sha256::digest(format!("ref: {head}"))) {
             return Err("Initial Git branch changed".into());
         }
-        let notices = format!(
-            "notice: HEAD points to an unborn branch ({branch})\nnotice: No default references\n"
-        );
-        (head, String::new(), notices)
+        let branch = branch.to_owned();
+        (head, String::new(), Some(branch))
     } else {
         if entries.get(".git/index").is_none_or(|m| m.directory) {
             return Err("Invalid Git index".into());
@@ -363,7 +361,7 @@ fn evidence(root: &Path, files: &[Member], tick: &dyn Fn() -> Res<()>) -> Res<St
             &run(&["rev-list", "--objects", "--all", "HEAD", "--"])?,
             tick,
         )?;
-        (head, run(&["ls-tree", "-rz", "HEAD", "--"])?, String::new())
+        (head, run(&["ls-tree", "-rz", "HEAD", "--"])?, None)
     };
     let index = run(&["ls-files", "--stage", "-z"])?;
     if unborn && !index.is_empty() {
@@ -421,7 +419,7 @@ fn evidence(root: &Path, files: &[Member], tick: &dyn Fn() -> Res<()>) -> Res<St
     )?;
     if !fsck.status.success()
         || !fsck.stdout.is_empty()
-        || fsck.stderr != expected_notices.as_bytes()
+        || !policy::fsck_notices_match(&fsck.stderr, initial_branch.as_deref())
     {
         return Err("Incomplete Git object graph".into());
     }

@@ -125,3 +125,4 @@ lessons:
   - After any change to what an archive leaves out, account for each left-out file when the folder is deleted. It must be recreatable, saved beside the ZIP or in the Recycle Bin (PA-I73).
   - Compare the hosted revision, pending release edits and final locks separately. A manifest alert can match a lock advisory through its package and published alias. Verify Linux dependencies even when testing on Windows (PA-I75).
   - A passing local Windows run and zero hosted security alerts can coexist with failed Linux and Windows CI. Compare fixture results on each hosted runner before approving a release (PA-I74 and PA-I75).
+  - Compare the Git version and exact diagnostic output when hosted Git evidence differs. Accept documented benign variants only after independently validating the state, and parse serialized paths in their original format rather than the reader's OS format (PA-I74).

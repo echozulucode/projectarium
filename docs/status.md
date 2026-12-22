@@ -19,6 +19,12 @@ The combined `just verify` invocation could not replace the running desktop exec
 
 M1–M5, PA-6.1 through PA-6.7, PA-7.1 through PA-7.5, [PA-8.1](#pa-81-cleanup-without-typed-codes) and the [indexing rework](#fast-first-list-and-background-indexing-2026-12-19) are integrated on Windows. Verified ZIP and restore are available for supported projects. See [run instructions](../README.md) and the latest fixture results below. Desktop file quarantine and whole-checkout quarantine each require separate confirmation. CLI and MCP remain read-only. See [PA-7.5](#pa-75-permanent-build-cleanup) and the [productivity review](#productivity-review-for-pa-7).
 
+### PA-I74: Windows Git and portable shelf regressions
+
+GitHub CI run 50932570546 at b284ac5 failed two Windows archive tests and the portable shelf test. In a disposable repo, Git 2.41 printed both benign unborn-branch notices; Git 2.56 printed only the no-default-references notice. The latter reproduced the invalid-index error locally before the fix. The shared check accepts either exact notice form only after validating that the checkout has no commits; a nonzero status, unexpected output, or object/index validation failure still blocks the archive. Both failed tests and all 22 archive tests passed with Git 2.56 after the fix.
+
+The portable shelf failure came from applying host path rules to a Windows source path stored in a receipt. The shelf now derives the display name using that path's separators. The source path and restore behavior are unchanged. Both previously failing Windows cases also passed on Git 2.41. The complete Windows `just test walk` gate passed with Git 2.56, including formatting, Clippy, workspace tests, and the CLI walkthrough. The Linux shelf fixture and the complete portable test selection passed on Ubuntu WSL (Rust 1.97.0, Git 2.34.1). Both hosted jobs still need to pass on the corrected commit before release.
+
 ## M1 catalog
 
 ### PA-1.1 package check

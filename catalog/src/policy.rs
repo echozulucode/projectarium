@@ -349,6 +349,38 @@ fn scratch(root: &Path, item: &PreviewItem, items: &BTreeMap<&str, &PreviewItem>
     (item.bytes == Some(size)).then_some(())
 }
 
+// Git 2.56 omits the unborn-HEAD notice. Callers must independently establish
+// the branch, require a successful fsck with empty stdout, and reject all
+// other diagnostics, including warnings following either known notice.
+pub(super) fn fsck_notices_match(stderr: &[u8], unborn_branch: Option<&str>) -> bool {
+    let Some(branch) = unborn_branch else {
+        return stderr.is_empty();
+    };
+    let no_refs = b"notice: No default references\n";
+    stderr == no_refs
+        || stderr
+            == format!("notice: HEAD points to an unborn branch ({branch})\nnotice: No default references\n")
+                .as_bytes()
+}
+
+#[test]
+fn fsck_accepts_only_known_notices_for_a_verified_unborn_branch() {
+    let legacy =
+        b"notice: HEAD points to an unborn branch (topic/new)\nnotice: No default references\n";
+    let current = b"notice: No default references\n";
+    assert!(fsck_notices_match(legacy, Some("topic/new")));
+    assert!(fsck_notices_match(current, Some("topic/new")));
+    assert!(!fsck_notices_match(legacy, Some("different")));
+    assert!(!fsck_notices_match(b"", Some("topic/new")));
+    assert!(fsck_notices_match(b"", None));
+    assert!(!fsck_notices_match(current, None));
+    for accepted in [legacy.as_slice(), current.as_slice()] {
+        let mut warning = accepted.to_vec();
+        warning.extend_from_slice(b"warning: unexpected Git state\n");
+        assert!(!fsck_notices_match(&warning, Some("topic/new")));
+    }
+}
+
 // A symbolic initial branch can contain staged work. Every object must be
 // a regular blob, and every staged blob must exist; a commit or tree means
 // history the review cannot see. An empty rev-parse alone can also mean
@@ -485,11 +517,10 @@ pub(super) fn unborn(root: &Path, stray_blobs: bool) -> bool {
             None,
         )
         .ok()?;
-        let notices = format!(
-            "notice: HEAD points to an unborn branch ({name})\nnotice: No default references\n"
-        );
-        (out.status.success() && out.stdout.is_empty() && out.stderr == notices.as_bytes())
-            .then_some(())
+        (out.status.success()
+            && out.stdout.is_empty()
+            && fsck_notices_match(&out.stderr, Some(name)))
+        .then_some(())
     };
     verify().is_some()
 }
