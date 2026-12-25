@@ -109,7 +109,7 @@ impl Catalog {
         self.storage_check()?;
         let receipt = self.receipt(id, &mut vec![])?;
         let base = receipt.destination.parent().ok_or("Missing archive")?;
-        let mut file = source::open_file(base, "project.zip")?;
+        let mut file = source::open_file(base, &archive::zip_in(base, &receipt)?)?;
         Ok(archive::digest(&mut file, &|| Ok(()))? == receipt.sha256)
     }
 }

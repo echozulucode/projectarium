@@ -34,7 +34,7 @@ pub struct ShelfArchive {
     pub name: String,
     /// The path below the archive folder, as the owner sees it.
     pub relative: String,
-    /// Projectarium made it (an `archive-<id>/project.zip` bundle).
+    /// Projectarium made it (an `archive-<id>/` bundle with its receipt).
     pub bundle: bool,
     /// Where the project was, from the bundle receipt.
     pub source: Option<PathBuf>,
@@ -110,6 +110,8 @@ struct SavedList {
 #[derive(Deserialize)]
 struct BundleReceipt {
     source: PathBuf,
+    #[serde(default)]
+    destination: PathBuf,
 }
 
 type Lists = HashMap<PathBuf, (u64, i64, Arc<Vec<ShelfFile>>)>;
@@ -392,7 +394,9 @@ impl Catalog {
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
                     .collect::<Vec<_>>()
                     .join("/");
-                let bundle = (name == "project.zip"
+                // A bundle's ZIP: `project.zip` before PA-I72, named by
+                // project and date after; the receipt beside it marks it.
+                let bundle = ((name == "project.zip" || dir.join("receipt.json").is_file())
                     && dir
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -414,15 +418,24 @@ impl Catalog {
             if !name.starts_with("archive-") {
                 continue;
             }
-            let path = entry.path().join("project.zip");
+            // `project.zip`, or the dated name the receipt records.
+            let file = fs::read(entry.path().join("receipt.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<BundleReceipt>(&raw).ok())
+                .and_then(|r| {
+                    let n = r.destination.file_name()?.to_str()?.to_string();
+                    is_zip(&n).then_some(n)
+                })
+                .unwrap_or_else(|| "project.zip".into());
+            let path = entry.path().join(&file);
             match (
                 fs::symlink_metadata(entry.path()),
                 fs::symlink_metadata(&path),
             ) {
                 (Ok(d), Ok(meta)) if d.is_dir() && !linked(&d) && meta.is_file() => {
                     found.push(Found {
-                        id: format!("{name}/project.zip"),
-                        relative: format!("{name}/project.zip"),
+                        id: format!("{name}/{file}"),
+                        relative: format!("{name}/{file}"),
                         bundle: Some(entry.path()),
                         path,
                         meta,

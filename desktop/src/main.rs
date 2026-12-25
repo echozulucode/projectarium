@@ -743,6 +743,9 @@ fn main() {
         .manage(SizeCheck::default())
         .setup(|app| {
             app.manage(Catalog::open().map_err(std::io::Error::other)?);
+            // PA-I73: archives made before PA-I72 take the dated ZIP name.
+            // One that cannot be renamed now keeps working and is retried.
+            let _ = app.state::<Catalog>().migrate_archive_names();
             let mut window =
                 tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?;
             // Keep Tauri's own directory creation inside the isolated profile

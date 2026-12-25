@@ -263,6 +263,108 @@ pub(super) fn save(path: &Path, data: &impl Serialize) -> Res<()> {
     serde_json::to_writer(&mut file, data).map_err(err)?;
     file.sync_all().map_err(err)
 }
+/// The ZIP's file name, `YYYYMMDD-<project>.zip` (owner's choice): the local
+/// date and the project's folder name, so a
+/// ZIP moved out to long-term storage still says what it holds (PA-I72).
+/// Characters Windows does not allow become `-`; reserved names and empty
+/// names get a safe stand-in.
+pub fn zip_name(project: &Path, date: &str) -> String {
+    let raw = project
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut name: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    name = name.trim().trim_end_matches(['.', ' ']).to_string();
+    if name.chars().count() > 80 {
+        name = name
+            .chars()
+            .take(80)
+            .collect::<String>()
+            .trim_end_matches(['.', ' '])
+            .to_string();
+    }
+    let base = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((base.starts_with("COM") || base.starts_with("LPT"))
+            && base.len() == 4
+            && base.as_bytes()[3].is_ascii_digit());
+    if name.is_empty() || name.starts_with('.') && name.trim_start_matches('.').is_empty() {
+        name = "project".into();
+    } else if reserved {
+        name.push_str("-project");
+    }
+    format!("{date}-{name}.zip")
+}
+
+/// Today's local date, `YYYYMMDD`.
+pub(crate) fn local_date() -> String {
+    local_date_at(now().unwrap_or(0))
+}
+
+/// The local date of a Unix time, `YYYYMMDD`: the day an archive was made.
+pub(crate) fn local_date_at(secs: i64) -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::{FILETIME, SYSTEMTIME},
+            System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+        };
+        let ticks = (secs.max(0) as u64 + 11_644_473_600) * 10_000_000;
+        let ft = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        // SAFETY: both calls only fill the plain structs they are given.
+        let local = unsafe {
+            let mut utc: SYSTEMTIME = std::mem::zeroed();
+            let mut local: SYSTEMTIME = std::mem::zeroed();
+            (FileTimeToSystemTime(&ft, &mut utc) != 0
+                && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0)
+                .then_some(local)
+        };
+        if let Some(t) = local {
+            return format!("{:04}{:02}{:02}", t.wYear, t.wMonth, t.wDay);
+        }
+    }
+    let days = secs.div_euclid(86_400);
+    // Civil date from days since 1970-01-01 (UTC).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}")
+}
+
+/// The ZIP's file name inside its bundle, from the receipt: `project.zip`
+/// for archives made before PA-I72, `YYYYMMDD-<project>.zip` after.
+pub(crate) fn zip_in(base: &Path, r: &ArchiveReceipt) -> Res<String> {
+    let name = r
+        .destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| {
+            n.to_ascii_lowercase().ends_with(".zip")
+                && !n.contains(['/', '\\', ':'])
+                && r.destination.parent() == Some(base)
+        })
+        .ok_or("Archive location changed")?;
+    Ok(name.to_string())
+}
+
 pub(super) fn load<T: serde::de::DeserializeOwned>(base: &Path, name: &str) -> Res<T> {
     let f = source::open_file(base, name)?;
     if f.metadata().map_err(err)?.len() > 64 * 1024 * 1024 {
@@ -341,6 +443,30 @@ impl Catalog {
         } else {
             Ok(())
         }
+    }
+    /// `YYYYMMDD-<project>.zip`, with `-2`, `-3`… when another archive in the
+    /// archive folder already uses that name, so ZIPs moved out together
+    /// never collide.
+    fn unique_zip_name(&self, project: &Path, date: &str) -> String {
+        let first = zip_name(project, date);
+        let location = self.archive_location();
+        let taken = |name: &str| {
+            location.join(name).exists()
+                || fs::read_dir(&location).is_ok_and(|items| {
+                    items.flatten().any(|e| {
+                        e.file_name().to_string_lossy().starts_with("archive-")
+                            && e.path().join(name).exists()
+                    })
+                })
+        };
+        if !taken(&first) {
+            return first;
+        }
+        let stem = first.trim_end_matches(".zip");
+        (2..)
+            .map(|n| format!("{stem}-{n}.zip"))
+            .find(|n| !taken(n))
+            .unwrap_or(first)
     }
     pub fn archive_location(&self) -> PathBuf {
         self.home.join("Archives")
@@ -463,7 +589,7 @@ impl Catalog {
             destination: self
                 .archive_location()
                 .join(format!("archive-{id}"))
-                .join("project.zip"),
+                .join(self.unique_zip_name(&c.path, &local_date())),
             id,
             source: c.path,
             files,
@@ -578,7 +704,7 @@ impl Catalog {
             let destination = self
                 .archive_location()
                 .join(format!("archive-{id}"))
-                .join("project.zip");
+                .join(self.unique_zip_name(&s.c.path, &local_date()));
             let recheck = || {
                 let (members, _) =
                     source::archive_inventory(&s.c.path, &s.generated, &s.tracked, &|| {
@@ -1078,6 +1204,12 @@ impl Catalog {
         }
         let name = format!("archive-{id}");
         let out = location.join(&name);
+        let zip_file = destination
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| n.ends_with(".zip") && destination.parent() == Some(out.as_path()))
+            .ok_or("Invalid archive name")?
+            .to_string();
         if present(&out)? || present(&self.home.join(&name))? {
             return Err("Archive already exists".into());
         }
@@ -1087,7 +1219,7 @@ impl Catalog {
             .map_err(err)?;
         let tick = || self.checkpoint();
         let _stage_lock = quarantine::lock_directory(stage.path())?;
-        let path = stage.path().join("project.zip");
+        let path = stage.path().join(&zip_file);
         let mut zip = File::options()
             .read(true)
             .write(true)
@@ -1098,7 +1230,7 @@ impl Catalog {
         tick()?;
         codec::pack(source, &mut zip, &manifest, &tick)?;
         drop(zip);
-        let mut zip = source::open_file(stage.path(), "project.zip")?;
+        let mut zip = source::open_file(stage.path(), &zip_file)?;
         let sha256 = digest(&mut zip, &tick)?;
         let bytes = zip.metadata().map_err(err)?.len();
         progress("Extracting and verifying ZIP");
@@ -1142,10 +1274,13 @@ impl Catalog {
         let base = self.existing_bundle(id)?;
         let _lock = quarantine::lock_directory(&base)?;
         let mut r: ArchiveReceipt = load(&base, "receipt.json")?;
-        if r.id != id || r.destination != base.join("project.zip") {
+        if r.id != id {
             return Err("Invalid archive receipt".into());
         }
-        let zip = source::open_file(&base, "project.zip")?;
+        let zip = source::open_file(
+            &base,
+            &zip_in(&base, &r).map_err(|_| "Invalid archive receipt")?,
+        )?;
         if zip.metadata().map_err(err)?.len() != r.bytes {
             return Err("Archive size changed".into());
         }
@@ -1177,7 +1312,7 @@ impl Catalog {
         let base = self.existing_bundle(id)?;
         let _bundle = quarantine::lock_directory(&base)?;
         let receipt = self.receipt(id, &mut vec![])?;
-        let mut zip = source::open_file(&base, "project.zip")?;
+        let mut zip = source::open_file(&base, &zip_in(&base, &receipt)?)?;
         let actual = checked_directory(&base)?;
         if receipt
             .bundle_id
@@ -1214,7 +1349,7 @@ impl Catalog {
                     .filter(|s| valid_id(s))
                 {
                     match self.receipt(id, &mut incomplete) {
-                        Ok(r) if r.destination == entry.path().join("project.zip") => {
+                        Ok(r) if r.destination.parent() == Some(entry.path().as_path()) => {
                             receipts.push(r)
                         }
                         _ => incomplete.push(entry.path()),
@@ -1233,19 +1368,94 @@ impl Catalog {
             incomplete,
         })
     }
+    /// Renames ZIPs made before PA-I72 from `project.zip` to
+    /// `YYYYMMDD-<project>.zip`, dated the day each was archived, so they
+    /// can be moved to long-term storage like new ones. Runs at startup; a
+    /// bundle that cannot be renamed now keeps working under its old name
+    /// and is tried again next time. Returns the renamed ZIPs.
+    pub fn migrate_archive_names(&self) -> Res<Vec<PathBuf>> {
+        let _home = quarantine::lock_directory(&self.home)?;
+        self.storage_check()?;
+        let _guard = self.patient_writer(30)?;
+        let storage = self.archive_storage()?;
+        let location = self.archive_location();
+        let roots = std::iter::once(&self.home).chain(storage.as_ref().map(|_| &location));
+        let mut renamed = vec![];
+        for root in roots {
+            for item in fs::read_dir(root).map_err(err)? {
+                let entry = item.map_err(err)?;
+                if let Some(id) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("archive-"))
+                    .filter(|s| valid_id(s))
+                {
+                    if let Ok(Some(zip)) = self.rename_bundle_zip(id) {
+                        renamed.push(zip);
+                    }
+                }
+            }
+        }
+        Ok(renamed)
+    }
+
+    // The receipt is replaced first, then the ZIP renamed. If the app stops
+    // in between, the next run finds the receipt's name missing and
+    // `project.zip` of the recorded size, and finishes the rename.
+    fn rename_bundle_zip(&self, id: &str) -> Res<Option<PathBuf>> {
+        let base = self.existing_bundle(id)?;
+        let _lock = quarantine::lock_directory(&base)?;
+        let r: ArchiveReceipt = load(&base, "receipt.json")?;
+        if r.id != id {
+            return Err("Invalid archive receipt".into());
+        }
+        let name = zip_in(&base, &r)?;
+        let old = base.join("project.zip");
+        let recorded = |p: &Path| {
+            fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !linked(&m) && m.len() == r.bytes)
+        };
+        let move_zip = |to: &Path| -> Res<()> {
+            if present(to)? {
+                return Err("Archive name taken".into());
+            }
+            fs::rename(&old, to).map_err(err)
+        };
+        if name != "project.zip" {
+            let zip = base.join(&name);
+            if !present(&zip)? && recorded(&old) {
+                move_zip(&zip)?;
+                return Ok(Some(zip));
+            }
+            return Ok(None);
+        }
+        if !recorded(&old) {
+            return Err("Archive size changed".into());
+        }
+        let zip = base.join(self.unique_zip_name(&r.source, &local_date_at(r.finished)));
+        let updated = ArchiveReceipt {
+            destination: zip.clone(),
+            ..r
+        };
+        let pending = base.join("receipt.json.renaming");
+        if present(&pending)? {
+            fs::remove_file(&pending).map_err(err)?;
+        }
+        save(&pending, &updated)?;
+        fs::rename(&pending, base.join("receipt.json")).map_err(err)?;
+        move_zip(&zip)?;
+        Ok(Some(zip))
+    }
     pub fn restore_archive(&self, id: &str, progress: &dyn Fn(&str)) -> Res<ArchiveReceipt> {
         let _guard = self.begin_archive()?;
         let base = self.existing_bundle(id)?;
         let _lock = quarantine::lock_directory(&base)?;
         let mut receipt = self.receipt(id, &mut Vec::new())?;
-        if receipt.destination != base.join("project.zip") {
-            return Err("Archive location changed".into());
-        }
+        let zip_file = zip_in(&base, &receipt)?;
         let manifest: Manifest = load(&base, "manifest.json")?;
         if manifest.id != id || manifest.version != 1 || manifest.excluded != receipt.excluded {
             return Err("Inconsistent archive metadata".into());
         }
-        let mut zip = source::open_file(&base, "project.zip")?;
+        let mut zip = source::open_file(&base, &zip_file)?;
         let tick = || self.checkpoint();
         progress("Verifying saved ZIP");
         if zip.metadata().map_err(err)?.len() != receipt.bytes
@@ -1309,11 +1519,11 @@ impl Catalog {
             || manifest.files != files
             || git.is_none()
             || &manifest.git != git
-            || base.join("project.zip") != r.destination
+            || zip_in(&base, r).is_err()
         {
             return Err("A complete matching ZIP is required. Archive the current checkout with no omissions.".into());
         }
-        let mut zip = source::open_file(&base, "project.zip")?;
+        let mut zip = source::open_file(&base, &zip_in(&base, r)?)?;
         let tick = || Ok(());
         if zip.metadata().map_err(err)?.len() != r.bytes || digest(&mut zip, &tick)? != r.sha256 {
             return Err("Recovery ZIP checksum mismatch".into());

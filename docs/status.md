@@ -779,3 +779,11 @@ Not verified: the GitHub workflows (PA-I74), a clean Windows machine, code signi
 ## Projectarium signed updater
 
 The Windows updater uses the existing custom installer and only checks from Settings. The release draft must include a matched signed installer and update manifest. See [updater release setup](../packaging/updater-release.md); public-key configuration, GitHub secret setup, and installed end-to-end upgrade are separate gates.
+
+### PA-I72 · Archive ZIP names (owner request 2026-12-22)
+
+The owner wants archive ZIPs named for long-term storage, as `YYYYMMDD-<project>.zip` (for example `20261222-projectarium.zip`), on the outer ZIP. New archives use that name inside their `archive-<id>` folder (R6.33); the receipt records it, and every reader (restore, verify, Remove Redundant Checkout, the Archive section) now takes the name from the receipt instead of assuming `project.zip`, so earlier archives keep working. Ran: 292 workspace tests (new: naming rules, a same-day second archive named `-2`; the legacy `project.zip` test and the Archive section test cover both layouts), Clippy, fmt, UI and app build into `target/pa81`, all 13 walks. Not in 0.3.1; ships in the next release. Moving only the ZIP leaves the bundle's `private/` files and receipt in the archive folder.
+
+### PA-I72 · Renaming earlier archives (owner request 2026-12-23)
+
+The owner asked to rename the archives already on this PC to the new names. The app now does it once at startup (R6.34), dating each ZIP by when it was archived, not by today; ZIP bytes, manifest and checksum are untouched, so verify and restore still pass. A read-only listing of the owner's archive folder found six bundles, all `project.zip`; nothing was renamed by hand. 0.3.1 looks for `project.zip`, so after the rename it lists those archives as incomplete in history and cannot restore them, while its Archive section still shows and searches them as plain ZIPs. Ran: 293 workspace tests (new `older_archives_take_the_dated_name_once`: two same-day archives, a rename stopped halfway, an already-new one, then verify, restore, the Archive section and a second run), Clippy, UI and app build into `target/pa81`, all 13 walks. Not verified: the rename on the owner's own archives, which happens when they first start the new build.

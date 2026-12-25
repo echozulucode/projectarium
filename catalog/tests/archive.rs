@@ -207,7 +207,8 @@ fn archive_navigation_checks_bundle_identity_and_zip_bytes() {
     let saved = folder.with_extension("saved");
     fs::rename(folder, &saved).unwrap();
     fs::create_dir(folder).unwrap();
-    for file in ["project.zip", "manifest.json", "receipt.json"] {
+    let zip_file = r.destination.file_name().unwrap();
+    for file in [zip_file, "manifest.json".as_ref(), "receipt.json".as_ref()] {
         fs::copy(saved.join(file), folder.join(file)).unwrap();
     }
     assert!(open().is_err());
@@ -396,13 +397,13 @@ fn legacy_catalog_remains_readable_without_creating_or_moving_bundles() {
     let name = format!("archive-{}", old.id);
     let legacy = home.join(&name);
     fs::create_dir(&legacy).unwrap();
-    for file in ["manifest.json", "project.zip"] {
-        fs::copy(
-            old.destination.parent().unwrap().join(file),
-            legacy.join(file),
-        )
-        .unwrap();
-    }
+    // Before PA-I72 every bundle's ZIP was `project.zip`.
+    fs::copy(
+        old.destination.parent().unwrap().join("manifest.json"),
+        legacy.join("manifest.json"),
+    )
+    .unwrap();
+    fs::copy(&old.destination, legacy.join("project.zip")).unwrap();
     old.destination = legacy.join("project.zip");
     old.bundle_id = None;
     fs::write(
@@ -429,11 +430,12 @@ fn legacy_catalog_remains_readable_without_creating_or_moving_bundles() {
     cat.scan(None, false, &|_| {}).unwrap();
     let next = cat.archive_plan(&id, &|_| {}).unwrap();
     let new = cat.archive_apply(&next.id, vec![], &|_| {}).unwrap();
+    // PA-I72: the ZIP carries the project's name and the date.
     assert_eq!(
         new.destination,
         cat.archive_location()
             .join(format!("archive-{}", new.id))
-            .join("project.zip")
+            .join(catalog::zip_name(&root, &new_date(&new.destination)))
     );
     let reopened = Catalog::at(home).unwrap();
     assert_eq!(reopened.archives().unwrap().len(), 2);
@@ -766,4 +768,145 @@ fn archive_waits_for_a_background_check_instead_of_failing() {
     });
     f.cat.archive_preview(&f.id, &|_| ()).unwrap();
     check.join().unwrap();
+}
+
+/// The date part of a `YYYYMMDD-<project>.zip` name.
+fn new_date(zip: &Path) -> String {
+    zip.file_name().unwrap().to_string_lossy()[..8].to_string()
+}
+
+/// PA-I72: ZIPs are named for long-term storage, `YYYYMMDD-<project>.zip`:
+/// safe for Windows, and unique when one project is archived twice on the
+/// same day.
+#[test]
+fn zips_are_named_by_date_and_project() {
+    let d = "20261222";
+    assert_eq!(
+        catalog::zip_name(Path::new(r"C:\p\projectarium"), d),
+        "20261222-projectarium.zip"
+    );
+    assert_eq!(
+        catalog::zip_name(Path::new(r"C:\p\my app"), d),
+        "20261222-my app.zip"
+    );
+    assert_eq!(
+        catalog::zip_name(Path::new(r"C:\p\a:b?c."), d),
+        "20261222-a-b-c.zip"
+    );
+    assert_eq!(
+        catalog::zip_name(Path::new(r"C:\p\CON"), d),
+        "20261222-CON-project.zip"
+    );
+    assert_eq!(
+        catalog::zip_name(Path::new(r"C:\"), d),
+        "20261222-project.zip"
+    );
+    let f = Fixture::new();
+    let first = f
+        .cat
+        .archive_project(&f.id, Some(PreviewMode::Artifacts), false, &|_| {})
+        .unwrap();
+    let second = f
+        .cat
+        .archive_project(&f.id, Some(PreviewMode::Artifacts), false, &|_| {})
+        .unwrap();
+    let a = first
+        .receipt
+        .destination
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let b = second
+        .receipt
+        .destination
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let project = f.root.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(a[..8].bytes().all(|c| c.is_ascii_digit()), "{a}");
+    assert_eq!(&a[8..], format!("-{project}.zip"));
+    assert_eq!(b, a.replace(".zip", "-2.zip"));
+    assert!(f.cat.verify_archive(&second.receipt.id).unwrap());
+    assert_eq!(f.cat.archives().unwrap().len(), 2);
+}
+
+/// Turns a bundle back into the layout made before PA-I72: `project.zip`,
+/// archived at `finished`, with the receipt naming `receipt_zip`.
+fn as_before_dated_names(destination: &Path, finished: i64, receipt_zip: &str) {
+    let base = destination.parent().unwrap();
+    fs::rename(destination, base.join("project.zip")).unwrap();
+    let path = base.join("receipt.json");
+    let mut r: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    r["destination"] = serde_json::json!(base.join(receipt_zip));
+    r["finished"] = serde_json::json!(finished);
+    fs::write(&path, serde_json::to_vec(&r).unwrap()).unwrap();
+}
+
+/// PA-I73: archives made before PA-I72 are renamed once to
+/// `YYYYMMDD-<project>.zip`, dated the day they were archived, and still
+/// list, verify, restore and show in the Archive section.
+#[test]
+fn older_archives_take_the_dated_name_once() {
+    let f = Fixture::new();
+    let made: Vec<_> = (0..4)
+        .map(|_| {
+            f.cat
+                .archive_project(&f.id, Some(PreviewMode::Artifacts), false, &|_| {})
+                .unwrap()
+                .receipt
+        })
+        .collect();
+    // Noon UTC on 2025-12-22: the same local day in nearly every time zone.
+    let noon = 1_766_404_800;
+    as_before_dated_names(&made[0].destination, noon, "project.zip");
+    as_before_dated_names(&made[1].destination, noon, "project.zip");
+    // Stopped after the receipt was updated, before the ZIP was renamed.
+    as_before_dated_names(&made[2].destination, noon, "20251221-stopped.zip");
+    let untouched = made[3].destination.clone();
+    assert!(f.cat.archives().unwrap().len() < 4);
+
+    let mut renamed = f.cat.migrate_archive_names().unwrap();
+    renamed.sort();
+    assert_eq!(renamed.len(), 3, "{renamed:?}");
+    let project = catalog::zip_name(&f.root, "20251222");
+    let names: Vec<_> = renamed
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "20251221-stopped.zip".to_string(),
+            project.replace(".zip", "-2.zip"),
+            project.clone(),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+    );
+    for r in &made {
+        let base = f.cat.archive_location().join(format!("archive-{}", r.id));
+        assert!(!base.join("project.zip").exists());
+        assert!(!base.join("receipt.json.renaming").exists());
+        assert!(f.cat.verify_archive(&r.id).unwrap());
+    }
+    assert!(untouched.is_file());
+    let listed = f.cat.archives().unwrap();
+    assert_eq!(listed.len(), 4);
+    assert!(listed.iter().all(|r| r.destination.is_file()));
+    let shelf = f.cat.shelf().unwrap();
+    assert_eq!(shelf.archives.iter().filter(|a| a.bundle).count(), 4);
+    assert!(shelf
+        .archives
+        .iter()
+        .any(|a| a.relative.ends_with(&format!("/{project}"))));
+    let restored = f.cat.restore_archive(&made[0].id, &|_| {}).unwrap();
+    assert!(restored.restored[0].is_dir());
+    // A second run finds nothing left to rename.
+    assert!(f.cat.migrate_archive_names().unwrap().is_empty());
 }

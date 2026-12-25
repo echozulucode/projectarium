@@ -55,8 +55,9 @@ fn lists_searches_previews_and_extracts_dropped_zips() {
     fs::write(archives.join("broken.zip"), "not really a zip").unwrap();
     // A bundle Projectarium made is named after its project.
     let bundle = archives.join("archive-0b7e8f2c-4d1a-4c9e-9a51-3f2b6c7d8e90");
+    // Since PA-I72 its ZIP is named YYYYMMDD-<project>.zip.
     make_zip(
-        &bundle.join("project.zip"),
+        &bundle.join("20261222-fixture-crate.zip"),
         &[("lib.rs", b"fn main() {}\n")],
     );
     fs::write(

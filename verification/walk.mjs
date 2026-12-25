@@ -142,7 +142,9 @@ function durableState() {
     key: fileHash(join(home, "origin.key")),
     roots: fileHash(join(home, "roots.json")),
     journal: fileHash(join(checkout, "receipt.json")),
-    zip: fileHash(join(bundle, "project.zip")),
+    zip: fileHash(
+      join(bundle, readdirSync(bundle).find((n) => n.endsWith(".zip"))),
+    ),
     receipt: fileHash(join(bundle, "receipt.json")),
     manifest: fileHash(join(bundle, "manifest.json")),
     quarantine: treeHash(join(checkout, "project")),
@@ -1743,7 +1745,7 @@ async function desktop(rows, assessment, reopened = false) {
         );
         assert(
           rows.every((row) => text.includes(row.candidate.path)) &&
-            text.includes("project.zip"),
+            /\d{8}-[^\\/]+\.zip/.test(text),
         );
         await filter("[data-testid=removal-confirm]", "wrong phrase");
         assert(await evaluate(el("removal-apply") + ".disabled"));
