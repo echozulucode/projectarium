@@ -6,7 +6,7 @@ debug=0
 
 # One version for every crate. `just bump` keeps desktop/tauri.conf.json in step.
 [workspace.package]
-version="0.3.1"
+version="0.3.2"
 license="MIT"
 repository="https://github.com/echozulucode/projectarium"
 

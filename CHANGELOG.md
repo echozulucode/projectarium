@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2
+
+Archive ZIPs named for long-term storage.
+
+- Archive ZIPs are now named by date and project, for example `20261222-projectarium.zip`, so a ZIP moved to other storage still says what it holds. A second archive of the same project on the same day gets `-2`.
+- Archives made by earlier versions are renamed once when the app starts, dated the day each was archived. Their contents are unchanged and they still verify and restore.
+
 ## 0.3.1
 
 Windows packaging and documentation improvements.
