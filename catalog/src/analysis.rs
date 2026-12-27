@@ -36,7 +36,14 @@ pub(super) struct Session {
     /// until the watcher reports a change in it (or 15 minutes pass), so
     /// startup, checks and sizes do not each list the whole project again.
     stamps: Mutex<std::collections::HashMap<String, (Instant, String)>>,
+    /// One listing per project at a time: a caller that finds a listing
+    /// of the same project under way waits for it and takes its stamp,
+    /// rather than listing the tree a second time (PA-I77).
+    listing: Mutex<std::collections::HashMap<String, std::sync::Arc<Mutex<()>>>>,
     pub(super) watching: std::sync::atomic::AtomicBool,
+    /// Work the user started and is waiting for (a review, a cleanup).
+    /// Background checks pause between projects while it runs (PA-I77).
+    pub(super) foreground: std::sync::atomic::AtomicUsize,
     triggers: Mutex<TriggerMetrics>,
 }
 
@@ -351,7 +358,45 @@ impl Catalog {
     }
 }
 
+/// Marks work the user is waiting for until dropped; see
+/// [`Catalog::foreground`].
+pub struct Foreground(std::sync::Arc<Session>);
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        self.0
+            .foreground
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl Catalog {
+    /// Work the user started (a review, a cleanup) runs ahead of
+    /// background checks while the returned guard lives.
+    pub fn foreground(&self) -> Foreground {
+        self.analysis
+            .foreground
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Foreground(self.analysis.clone())
+    }
+
+    /// Background work calls this between projects: it waits while
+    /// user-started work runs, at most two minutes, so the disk serves the
+    /// user first. Never call it from inside foreground work.
+    pub fn yield_to_foreground(&self) {
+        let start = Instant::now();
+        while self
+            .analysis
+            .foreground
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+            && start.elapsed() < std::time::Duration::from_secs(120)
+            && !self.cancel.load(std::sync::atomic::Ordering::Acquire)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     fn stamp_now(&self, c: &Candidate) -> Res<String> {
         use std::sync::atomic::Ordering;
         if self.analysis.watching.load(Ordering::Relaxed) {
@@ -375,10 +420,34 @@ impl Catalog {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
     fn stamp_fresh(&self, c: &Candidate) -> Res<String> {
+        let asked = Instant::now();
+        let turn = self
+            .analysis
+            .listing
+            .lock()
+            .map(|mut l| l.entry(c.id.clone()).or_default().clone())
+            .ok();
+        let _turn = turn
+            .as_ref()
+            .map(|t| t.lock().unwrap_or_else(|e| e.into_inner()));
+        // A listing that started after this call was made saw every change
+        // this caller could have seen: share it.
+        if let Ok(stamps) = self.analysis.stamps.lock() {
+            if let Some((at, s)) = stamps.get(&c.id) {
+                if *at > asked {
+                    let s = s.clone();
+                    drop(stamps);
+                    self.trigger(|t| t.stamps_cached += 1);
+                    return Ok(s);
+                }
+            }
+        }
         self.trigger(|t| t.stamps_fresh += 1);
+        let started = Instant::now();
         let s = stamp(c)?;
         if let Ok(mut stamps) = self.analysis.stamps.lock() {
-            stamps.insert(c.id.clone(), (Instant::now(), s.clone()));
+            // Dated when the listing began: a change after that may be missed.
+            stamps.insert(c.id.clone(), (started, s.clone()));
         }
         Ok(s)
     }

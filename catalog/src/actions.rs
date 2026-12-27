@@ -97,6 +97,33 @@ struct Pending {
     tracked_folders: BTreeMap<CheckoutId, (PathBuf, String)>,
 }
 
+/// A confirmed cleanup waiting to run: the review it was accepted from,
+/// bound to a live check. Opaque outside the catalog (R6.36).
+pub struct AcceptedCleanup(Pending);
+impl AcceptedCleanup {
+    pub fn operation_id(&self) -> &str {
+        &self.0.plan.operation_id
+    }
+    pub fn mode(&self) -> PreviewMode {
+        self.0.plan.mode
+    }
+    /// The projects it touches, with their folders.
+    pub fn projects(&self) -> Vec<(CheckoutId, PathBuf)> {
+        self.0
+            .reports
+            .iter()
+            .map(|(id, r)| (id.clone(), r.path.clone()))
+            .collect()
+    }
+    /// Bytes the accepted items held when reviewed.
+    pub fn bytes(&self) -> u64 {
+        self.0.plan.entries.iter().map(|e| e.bytes).sum()
+    }
+    pub fn items(&self) -> usize {
+        self.0.plan.entries.len() + self.0.absent.len()
+    }
+}
+
 #[derive(Clone)]
 struct Choice {
     relative: String,
@@ -876,6 +903,20 @@ impl Catalog {
         risky: Vec<String>,
         progress: impl Fn(usize, usize, &str),
     ) -> Res<ActionReceipt> {
+        let accepted = self.accept_cleanup(operation_id, selected, risky)?;
+        self.run_cleanup(accepted, progress)
+    }
+
+    /// The first half of `confirm_cleanup`: bind the accepted items to a
+    /// live check and take the review out of the dialog's slot, so another
+    /// review can open at once while this one waits in the queue (R6.36).
+    /// Nothing is deleted.
+    pub fn accept_cleanup(
+        &self,
+        operation_id: String,
+        selected: Vec<String>,
+        risky: Vec<String>,
+    ) -> Res<AcceptedCleanup> {
         self.activate(&operation_id)?;
         let absent = {
             let slot = self.actions.0.lock().map_err(|_| "Review unavailable")?;
@@ -905,7 +946,7 @@ impl Catalog {
             p.directory = self.home.join(format!("cleanup-{}", p.plan.operation_id));
             p.deleting = true;
             p.absent = absent;
-            return self.execute_cleanup(p, progress);
+            return Ok(AcceptedCleanup(p));
         }
         let _ = risky;
         let (operation_id, selected, risky, unavailable, original) = self
@@ -927,7 +968,7 @@ impl Catalog {
             p.deleting = true;
             p.absent = absent;
             p.unavailable = unavailable;
-            return self.execute_cleanup(p, progress);
+            return Ok(AcceptedCleanup(p));
         }
         let _guard = self.action_lock()?;
         let mut pending = {
@@ -963,7 +1004,17 @@ impl Catalog {
         }
         pending.absent = absent;
         pending.unavailable = unavailable;
-        self.execute_cleanup(pending, progress)
+        Ok(AcceptedCleanup(pending))
+    }
+
+    /// The second half: delete what was accepted. Runs while other reviews
+    /// open and close; runs never overlap, across processes too.
+    pub fn run_cleanup(
+        &self,
+        accepted: AcceptedCleanup,
+        progress: impl Fn(usize, usize, &str),
+    ) -> Res<ActionReceipt> {
+        self.execute_cleanup(accepted.0, progress)
     }
 
     /// Test seam: age the current draft past its window, as if the dialog
@@ -1245,6 +1296,7 @@ impl Catalog {
         p: Pending,
         progress: impl Fn(usize, usize, &str),
     ) -> Res<ActionReceipt> {
+        let _run = self.run_lock()?;
         let mut ids: Vec<String> = p.reports.keys().cloned().collect();
         for entry in &p.absent {
             if !p.reports.contains_key(&entry.checkout_id) {

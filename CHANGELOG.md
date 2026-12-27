@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+Faster, more responsive cleanup and update notifications.
+
+- Clean recognized disposable folders much faster using pinned file handles and parallel subtrees, including read-only package files. Protected files and unsupported streams remain blocked.
+- Confirm a cleanup and return to the catalog immediately. The background queue shows progress, reclaimed space, and receipts, and runs one cleanup at a time.
+- Prioritize interactive review and cleanup over background checks. Reuse concurrent project listings and parallelize large tree summaries.
+- Check for updates quietly after startup. The update notice includes release notes and download progress; confirmed cleanups finish before setup begins.
+- Retain the standard Windows current-user installer, existing catalog and archives.
+
 ## 0.3.2
 
 Archive ZIPs named for long-term storage.

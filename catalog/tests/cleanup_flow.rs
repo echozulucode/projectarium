@@ -1673,3 +1673,116 @@ fn project_files(path: &Path) {
     .unwrap();
     fs::write(path.join("node_modules/demo/index.js"), "export default 1").unwrap();
 }
+
+/// R6.36: a confirmed cleanup is accepted at once and runs later, so the
+/// next project's review can open while it waits.
+#[test]
+fn an_accepted_cleanup_waits_while_the_next_review_opens() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let root = temp.path().join("work");
+    let (first, second) = (root.join("first"), root.join("second"));
+    project(&first, false);
+    project(&second, false);
+    let cat = catalog(temp.path(), &root);
+    let first_id = identity(&first).unwrap();
+    let plan = cat
+        .cleanup_options(vec![first_id.clone()], PreviewMode::Artifacts)
+        .unwrap();
+    let chosen = ids(&plan, |_| true);
+    let accepted = cat
+        .accept_cleanup(plan.operation_id, chosen, vec![])
+        .unwrap();
+    assert_eq!(accepted.projects()[0].0, first_id);
+    assert!(accepted.items() > 0);
+    // Nothing is deleted on acceptance.
+    assert!(first.join("node_modules").exists());
+    let next = cat
+        .cleanup_options(vec![identity(&second).unwrap()], PreviewMode::Artifacts)
+        .unwrap();
+    assert!(!next.entries.is_empty());
+    let receipt = cat.run_cleanup(accepted, |_, _, _| {}).unwrap();
+    assert!(
+        receipt.items.iter().all(|i| i.status == "deleted"),
+        "{receipt:?}"
+    );
+    assert!(!first.join("node_modules").exists());
+    assert!(second.join("node_modules").exists());
+}
+
+/// R6.35: read-only files inside a disposable folder do not stop it.
+#[test]
+fn read_only_files_inside_a_disposable_folder_are_deleted_with_it() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let root = temp.path().join("work");
+    let path = root.join("studio");
+    project(&path, false);
+    let file = path.join("node_modules/demo/index.js");
+    let mut perms = fs::metadata(&file).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&file, perms).unwrap();
+    let cat = catalog(temp.path(), &root);
+    let plan = cat
+        .cleanup_options(vec![identity(&path).unwrap()], PreviewMode::Artifacts)
+        .unwrap();
+    let chosen = ids(&plan, |e| e.source.ends_with("node_modules"));
+    assert_eq!(chosen.len(), 1, "{plan:?}");
+    let receipt = cat
+        .confirm_cleanup(plan.operation_id, chosen, vec![], |_, _, _| {})
+        .unwrap();
+    assert_eq!(receipt.items[0].status, "deleted", "{receipt:?}");
+    assert!(!path.join("node_modules").exists());
+}
+
+/// PA-I77: background checks wait while a review the user started runs,
+/// and go on as soon as it ends.
+#[test]
+fn background_checks_wait_for_work_the_user_started() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let cat = Catalog::at(temp.path().join("state")).unwrap();
+    let start = std::time::Instant::now();
+    cat.yield_to_foreground();
+    assert!(start.elapsed() < std::time::Duration::from_millis(50));
+    let review = cat.foreground();
+    let background = cat.clone();
+    let waited = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        background.yield_to_foreground();
+        start.elapsed()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    drop(review);
+    let waited = waited.join().unwrap();
+    assert!(
+        waited >= std::time::Duration::from_millis(250),
+        "{waited:?}"
+    );
+    assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
+}
+
+// R6.35: metadata-only pinning must not drop the original alternate-stream
+// refusal, and must leave the entire disposable folder unchanged.
+#[test]
+fn disposable_folder_with_named_stream_is_not_deleted() {
+    let temp = tempfile::tempdir_in(model::fixture_base()).unwrap();
+    let root = temp.path().join("work");
+    let path = root.join("studio");
+    project(&path, false);
+    let stream = path.join("node_modules/demo/index.js:private");
+    fs::write(&stream, "private work").unwrap();
+    let cat = catalog(temp.path(), &root);
+    let plan = cat
+        .cleanup_options(vec![identity(&path).unwrap()], PreviewMode::Artifacts)
+        .unwrap();
+    let chosen = ids(&plan, |e| e.source.ends_with("node_modules"));
+    if !chosen.is_empty() {
+        let receipt = cat
+            .confirm_cleanup(plan.operation_id, chosen, vec![], |_, _, _| {})
+            .unwrap();
+        assert!(
+            receipt.items.iter().all(|i| i.status != "deleted"),
+            "{receipt:?}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&stream).unwrap(), "private work");
+    assert!(path.join("node_modules/demo/package.json").is_file());
+}

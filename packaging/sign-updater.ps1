@@ -33,8 +33,13 @@ try {
     if ($LASTEXITCODE) { throw 'Tauri installer signing failed.' }
     $signature = (Get-Content -LiteralPath "$setup.sig" -Raw).Trim()
     if (!$signature) { throw 'Installer signature is empty.' }
+    # The notice reads the updater's body, not the GitHub release body.
+    $changelog = Get-Content -LiteralPath "$root/CHANGELOG.md" -Raw
+    $section = [regex]::Match($changelog, "(?ms)^## $([regex]::Escape($version))\s*\r?\n(.*?)(?=^## |\z)")
+    if (!$section.Success -or !$section.Groups[1].Value.Trim()) { throw 'Release notes missing.' }
     @{
         version = $version
+        notes = $section.Groups[1].Value.Trim()
         platforms = @{
             'windows-x86_64' = @{
                 signature = $signature

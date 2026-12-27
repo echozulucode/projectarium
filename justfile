@@ -42,6 +42,10 @@ native-check: build
 benchmark:
     cargo test --locked -p catalog --test benchmark -- --ignored --nocapture
 
+# Time Clean on a synthetic 40,000-file node_modules against a plain delete (R6.35).
+cleanup-speed:
+    cargo test --locked --offline --target-dir target/pa81t -p catalog --release --test cleanup_speed -- --ignored --nocapture
+
 # Time discovery and background checks on a disposable synthetic tree.
 index-bench: build
     node verification/index-bench.mjs --index
@@ -173,6 +177,7 @@ desktop-stability: frontend
     $env:PA_FIXTURE_BIN='target/pa81/debug'; node verification/walk.mjs --space-filter
     $env:PA_FIXTURE_BIN='target/pa81/debug'; node verification/walk.mjs --context-menu
     $env:PA_FIXTURE_BIN='target/pa81/debug'; node verification/walk.mjs --schedule
+    $env:PA_FIXTURE_BIN='target/pa81/debug'; node verification/walk.mjs --update-notice
 
 # PA-I72: read-only sweep of the owner's configured roots through a throwaway
 # catalog; prints space offered and every block by reason. Takes about an hour

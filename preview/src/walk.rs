@@ -746,20 +746,75 @@ pub fn output_bytes(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<u64> {
 /// A summary of a project's own files for change detection: file count,
 /// total size and newest modification time, from directory listings only.
 /// Output folders, environments, `.git` and nested repositories are left
-/// out, so a build does not count as activity.
+/// out, so a build does not count as activity. Large trees are listed by
+/// several threads; the summary is the same in any order.
 pub fn source_summary(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<String> {
-    let mut compiler_bytes = None::<u64>;
-    let (mut files, mut bytes, mut newest, mut dirs) = (0u64, 0u64, 0u128, 0u64);
+    let mut tally = Tally::default();
     let mut pending = vec![(dir.to_path_buf(), 0usize)];
-    while let Some((next, depth)) = pending.pop() {
+    // Small projects in one thread; a big tree's remaining folders shared.
+    while tally.dirs < 256 {
+        let Some((next, depth)) = pending.pop() else {
+            break;
+        };
         if canceled() {
             return Err("Change check canceled".into());
         }
-        let Ok(list) = fs::read_dir(&next) else {
-            continue;
+        tally.visit(&next, depth, &mut pending)?;
+    }
+    if !pending.is_empty() {
+        tally = shared_summary(tally, pending, canceled)?;
+    }
+    // The catalog shares this stamp between activity and output estimates.
+    // Preserve existing stamps for projects without compiler units.
+    let Tally {
+        files,
+        bytes,
+        newest,
+        compiler_bytes,
+        ..
+    } = tally;
+    let mut stamp = format!("{files}:{bytes}:{newest}");
+    if let Some(total) = compiler_bytes {
+        stamp.push_str(&format!(":compiler={total}"));
+    }
+    Ok(stamp)
+}
+
+const SUMMARY_DIRS: u64 = 200_000;
+
+#[derive(Default)]
+struct Tally {
+    files: u64,
+    bytes: u64,
+    newest: u128,
+    dirs: u64,
+    compiler_bytes: Option<u64>,
+}
+
+impl Tally {
+    fn merge(&mut self, other: Tally) {
+        self.files += other.files;
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.newest = self.newest.max(other.newest);
+        self.dirs += other.dirs;
+        if let Some(total) = other.compiler_bytes {
+            let sum = self.compiler_bytes.get_or_insert(0);
+            *sum = sum.saturating_add(total);
+        }
+    }
+
+    /// List one folder: count its files and queue its source folders.
+    fn visit(
+        &mut self,
+        next: &Path,
+        depth: usize,
+        pending: &mut Vec<(std::path::PathBuf, usize)>,
+    ) -> Res<()> {
+        let Ok(list) = fs::read_dir(next) else {
+            return Ok(());
         };
-        dirs += 1;
-        if dirs > 200_000 {
+        self.dirs += 1;
+        if self.dirs > SUMMARY_DIRS {
             return Err("Project too large for a change check".into());
         }
         for entry in list.flatten() {
@@ -782,7 +837,7 @@ pub fn source_summary(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<String> {
                     .and_then(|m| m.modified().ok())
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(time, |d| d.as_millis());
-                newest = newest.max(time);
+                self.newest = self.newest.max(time);
                 // Startup compares the directory itself. Dependencies and
                 // build caches are never source, even without a manifest.
                 let name = entry.file_name();
@@ -804,24 +859,124 @@ pub fn source_summary(dir: &Path, canceled: &dyn Fn() -> bool) -> Res<String> {
                     match classify(&path, &entry.file_name().to_string_lossy()) {
                         Kind::Plain => pending.push((path, depth + 1)),
                         Kind::Compiler(total) => {
-                            let sum = compiler_bytes.get_or_insert(0);
+                            let sum = self.compiler_bytes.get_or_insert(0);
                             *sum = sum.saturating_add(total);
                         }
                         Kind::Skip | Kind::Output => {}
                     }
                 }
             } else {
-                files += 1;
-                bytes = bytes.saturating_add(m.len());
-                newest = newest.max(time);
+                self.files += 1;
+                self.bytes = self.bytes.saturating_add(m.len());
+                self.newest = self.newest.max(time);
             }
         }
+        Ok(())
     }
-    // The catalog shares this stamp between activity and output estimates.
-    // Preserve existing stamps for projects without compiler units.
-    let mut stamp = format!("{files}:{bytes}:{newest}");
-    if let Some(total) = compiler_bytes {
-        stamp.push_str(&format!(":compiler={total}"));
+}
+
+/// The rest of a big tree, listed by a few threads that share one stack of
+/// folders. Every count is a sum or a maximum, so the order does not matter.
+/// `canceled` is asked from the calling thread only.
+fn shared_summary(
+    first: Tally,
+    pending: Vec<(std::path::PathBuf, usize)>,
+    canceled: &dyn Fn() -> bool,
+) -> Res<Tally> {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Condvar, Mutex,
+    };
+    struct Work {
+        stack: Vec<(std::path::PathBuf, usize)>,
+        busy: usize,
     }
-    Ok(stamp)
+    let threads = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(1, 4);
+    let work = Mutex::new(Work {
+        stack: pending,
+        busy: 0,
+    });
+    let ready = Condvar::new();
+    let dirs = AtomicU64::new(first.dirs);
+    let stop = AtomicBool::new(false);
+    let failure = Mutex::new(None::<String>);
+    let total = Mutex::new(first);
+    let fail = |e: String| {
+        failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(e);
+        stop.store(true, Ordering::Relaxed);
+        ready.notify_all();
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                let mut mine = Tally::default();
+                let mut children = vec![];
+                loop {
+                    let next = {
+                        let mut w = work.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if stop.load(Ordering::Relaxed) {
+                                break None;
+                            }
+                            if let Some(next) = w.stack.pop() {
+                                w.busy += 1;
+                                break Some(next);
+                            }
+                            if w.busy == 0 {
+                                break None;
+                            }
+                            w = ready.wait(w).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some((next, depth)) = next else {
+                        ready.notify_all();
+                        break;
+                    };
+                    let before = mine.dirs;
+                    let result = mine.visit(&next, depth, &mut children);
+                    let added = mine.dirs - before;
+                    let seen = dirs.fetch_add(added, Ordering::Relaxed) + added;
+                    match result {
+                        Err(e) => fail(e),
+                        Ok(()) if seen > SUMMARY_DIRS => {
+                            fail("Project too large for a change check".into())
+                        }
+                        Ok(()) => {}
+                    }
+                    let mut w = work.lock().unwrap_or_else(|e| e.into_inner());
+                    w.stack.append(&mut children);
+                    w.busy -= 1;
+                    drop(w);
+                    ready.notify_all();
+                }
+                total.lock().unwrap_or_else(|e| e.into_inner()).merge(mine);
+            });
+        }
+        // Watch for cancellation while the workers list folders.
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            {
+                let w = work.lock().unwrap_or_else(|e| e.into_inner());
+                if w.stack.is_empty() && w.busy == 0 {
+                    break;
+                }
+            }
+            if canceled() {
+                fail("Change check canceled".into());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    if let Some(e) = failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(e);
+    }
+    Ok(total.into_inner().unwrap_or_else(|e| e.into_inner()))
 }

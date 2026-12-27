@@ -1,6 +1,6 @@
 use std::path::Path;
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct SpaceSample {
     pub drive: String,
     pub free: u64,

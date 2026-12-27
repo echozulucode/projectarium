@@ -1,6 +1,6 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param([string]$Baseline)
+param([string]$Baseline, [string]$CurrentBaseline)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = Split-Path $PSScriptRoot
@@ -92,6 +92,13 @@ function Test-TauriInstaller {
     if ((Get-FileHash -LiteralPath $Baseline).Hash -ne '87e25649c3b228cb10ecbb2ced2557fec0b002a3a80bc4a8903945aeae6b97c7') {
         throw 'Published 0.3.0 installer checksum mismatch.'
     }
+    if (!$CurrentBaseline) {
+        $CurrentBaseline = Join-Path $fixture 'Projectarium-0.3.2-x64-setup.exe'
+        Invoke-WebRequest -Uri 'https://github.com/echozulucode/projectarium/releases/download/v0.3.2/Projectarium-0.3.2-x64-setup.exe' -OutFile $CurrentBaseline
+    }
+    if ((Get-FileHash -LiteralPath $CurrentBaseline).Hash -ne '0974d68c2c99e53b00601e78164995ea7bc710cd44581e07f9b0e3f2a652ee2e') {
+        throw 'Published 0.3.2 installer checksum mismatch.'
+    }
     New-Item -ItemType Directory -Path (Split-Path $archive) | Out-Null
     Set-Content -LiteralPath $archive -Value 'archive must survive' -NoNewline
     $dataRoots = @((Join-Path $local 'com.echozed.projectarium'),(Join-Path $roaming 'com.echozed.projectarium'))
@@ -162,7 +169,24 @@ function Test-TauriInstaller {
     if ($LASTEXITCODE) { throw 'Installed CLI did not start.' }
     Assert-Canaries
     Uninstall-Fixture "Uninstall upgraded Tauri installation"
-    Write-Host 'Tauri NSIS passed: fresh install, exact v0.3.0 /UPDATE migration, launchers, uninstall and archive retention.'
+    $install = Join-Path $fixture "Released 0.3.2 custom folder"
+    Invoke-Setup $CurrentBaseline "/S /D=$install" $true "Install exact released 0.3.2 baseline"
+    Assert-Installed '0.3.2'
+    Invoke-Setup $setup "/P /UPDATE /D=$install" $true "Passive upgrade of exact released 0.3.2"
+    Assert-Installed $version
+    Assert-Shortcut
+    foreach ($name in 'projectarium.exe','projectarium-desktop.exe') {
+        $build = "$root/target/packages/$version/$name"
+        $expectedHash = if ($name -eq "projectarium-desktop.exe") {
+            Get-NsisDesktopHash $build
+        } else {
+            (Get-FileHash -LiteralPath $build).Hash
+        }
+        if ((Get-FileHash -LiteralPath (Join-Path $install $name)).Hash -ne $expectedHash) { throw "Wrong upgraded $name" }
+    }
+    Assert-Canaries
+    Uninstall-Fixture "Uninstall passive-upgraded installation"
+    Write-Host 'Tauri NSIS passed: fresh install, exact v0.3.0 and v0.3.2 upgrades, launchers, uninstall and archive retention.'
 }
 try { Test-TauriInstaller } finally {
     $env:PROJECTARIUM_HOME = $previousHome

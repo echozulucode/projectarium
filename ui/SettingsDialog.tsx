@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "./ipc";
 import { Archive, Clock, Gauge } from "lucide-react";
+import { checkForUpdate, installUpdate, useUpdate } from "./updates";
 
 type Preferences = { months: number; workers: number };
 const key = "projectarium.preferences.v1";
@@ -36,28 +37,7 @@ export function SettingsDialog({
   const [folder, setFolder] = useState("");
   const [error, setError] = useState("");
   const [version, setVersion] = useState("");
-  const [update, setUpdate] = useState<string | null>(null);
-  const [updateInfo, setUpdateInfo] = useState("");
-  const [checking, setChecking] = useState(false);
-
-  async function updateAction() {
-    setChecking(true);
-    try {
-      if (update) {
-        setUpdateInfo("Downloading and verifying update. Close other Projectarium windows.");
-        await invoke("install_update", { version: update });
-      } else {
-        const next = await invoke<string | null>("check_update");
-        setUpdate(next);
-        setUpdateInfo(next ? "Projectarium will close for setup. Reopen it after setup finishes." : "Projectarium is up to date.");
-      }
-    } catch (error) {
-      setUpdate(null);
-      setUpdateInfo(String(error));
-    } finally {
-      setChecking(false);
-    }
-  }
+  const update = useUpdate();
   useEffect(() => {
     dialog.current?.showModal();
     invoke<string>("archive_location")
@@ -153,10 +133,32 @@ export function SettingsDialog({
         )}
         <section>
           <h3>Updates</h3>
-          <button type="button" disabled={checking} onClick={() => void updateAction()}>
-            {update ? `Install ${update}` : "Check for updates"}
-          </button>
-          {updateInfo && <p role="status">{updateInfo}</p>}
+          {update.kind === "available" ? (
+            <button type="button" onClick={() => void installUpdate(update.update)}>
+              Install {update.update.version}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={update.kind === "checking" || update.kind === "installing"}
+              onClick={() => void checkForUpdate()}
+            >
+              Check for updates
+            </button>
+          )}
+          {update.kind !== "idle" && (
+            <p role="status">
+              {update.kind === "checking"
+                ? "Checking…"
+                : update.kind === "current"
+                  ? "Projectarium is up to date."
+                  : update.kind === "available"
+                    ? "Cleanups you started finish first, then setup runs and Projectarium reopens."
+                    : update.kind === "installing"
+                      ? update.status + (update.percent !== undefined ? ` · ${update.percent}%` : "")
+                      : update.message}
+            </p>
+          )}
         </section>
         <div className="buttons">
           <button type="button" onClick={close}>

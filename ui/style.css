@@ -1401,11 +1401,116 @@ dialog.report.cleanup:has([data-testid="cleanup-success"][open]) {
 .cleanup-evidence h3.cleanup-group:first-of-type {
   margin-top: 12px;
 }
-.cleanup-notice {
+/* Bottom-right corner: the cleanup queue, then a receipt notice. */
+.corner {
   position: fixed;
   right: 18px;
   bottom: 18px;
   z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(420px, calc(100vw - 36px));
+  pointer-events: none;
+}
+.corner > * {
+  pointer-events: auto;
+}
+.cleanup-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raised);
+  box-shadow: 0 10px 30px #0008;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+.update-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 8px 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raised);
+  box-shadow: 0 10px 30px #0008;
+}
+.update-notice > section {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.update-notice small {
+  color: var(--muted);
+}
+.update-notice .update-error {
+  color: #e78d93;
+}
+.update-notice progress {
+  width: 100%;
+  height: 4px;
+  margin-top: 4px;
+}
+.update-notice details {
+  font-size: 12px;
+  margin-top: 4px;
+}
+.update-notes {
+  white-space: pre-wrap;
+  max-height: 30vh;
+  overflow-y: auto;
+  margin: 4px 0 0;
+}
+.update-notice > button:not(.primary) {
+  background: transparent;
+  border: none;
+  padding: 2px;
+  color: var(--muted);
+}
+.queue-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+}
+.queue-row > div {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.queue-row strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queue-row small {
+  color: var(--muted);
+}
+.queue-row[data-state="done"] small { color: #62c9ae; }
+.queue-row[data-state="failed"] small { color: #e78d93; }
+.queue-row progress {
+  width: 100%;
+  height: 4px;
+  margin-top: 3px;
+}
+.queue-row button,
+.queue-clear {
+  background: transparent;
+  border: none;
+  padding: 2px 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.queue-clear {
+  align-self: flex-end;
+}
+.cleanup-notice {
   display: flex;
   align-items: flex-start;
   gap: 10px;
@@ -1695,6 +1800,7 @@ aside .indexing-pending button {
 /* Card state (PA-I72): a thin band on the tile for the most important
    state, and small marks with hover labels instead of sentences. */
 .card[data-state] .tile { box-shadow: inset 4px 0 0 var(--band); }
+.card[data-state="cleaning"] { --band: #b48cff; }
 .card[data-state="changes"] { --band: #f0b24a; }
 .card[data-state="pending"] { --band: #7aa2ff; }
 .card[data-state="recent"] { --band: #62c9ae; }

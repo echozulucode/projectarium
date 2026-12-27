@@ -148,7 +148,9 @@ fn environment_tree(root: &Path, relative: &str, draft: bool) -> Res<Tree> {
                 "Private settings, credentials or a database are inside this folder".into(),
             );
         }
-        if locations::protected_for_cleanup(&path) {
+        // A protected location is a folder; a file is beneath one only if
+        // one of its folders is, and those are each checked here.
+        if m.is_dir() && locations::protected_for_cleanup(&path) {
             return Err("Protected location inside the folder".into());
         }
         if path
@@ -664,43 +666,133 @@ mod windows {
         quarantine::dispose(top).map(|_| ())
     }
 
-    /// Walk once for preflight and again for removal. Bind every decision to
-    /// metadata on the handle used for disposal, including links. A directory
-    /// handle denies replacement throughout recursion.
-    fn visit_unit(dir: &Path, members: &Members, mut removal: Option<&mut Removed>) -> Res<usize> {
-        let mut count = 0;
-        for entry in fs::read_dir(dir).map_err(err)? {
-            let path = entry.map_err(err)?.path();
-            let expected = members
-                .get(path.as_os_str())
-                .ok_or("New member after review")?;
-            let handle = if expected.link {
-                quarantine::link_handle(&path)?
-            } else if expected.directory {
-                quarantine::deletion_handle(&path, true, 0)?
-            } else {
-                let (probe, links) = quarantine::checked_member(&path, false)?;
-                drop(probe);
-                quarantine::deletion_handle(&path, false, links)?
-            };
-            let m = handle.metadata().map_err(err)?;
-            if locations::placeholder(&m) || Member::read(&m)? != *expected {
-                return Err("Folder member changed after review".into());
-            }
-            count += 1;
-            if expected.directory && !expected.link {
-                count += visit_unit(&path, members, removal.as_deref_mut())?;
-            }
-            if let Some(removed) = removal.as_deref_mut() {
-                let allocation = quarantine::dispose(handle)?;
-                if !expected.directory && !expected.link {
-                    removed.allocated += allocation;
-                    removed.logical += expected.size;
-                }
-                removed.members += 1;
+    /// A pinned member of a disposable folder, in deletion order.
+    struct Pinned {
+        handle: File,
+        size: u64,
+        file: bool,
+    }
+
+    /// Pin one member against the reviewed metadata on the handle that
+    /// will delete it. Opened without read access, so its contents are
+    /// never read or scanned (R6.35).
+    fn pin_member(path: &Path, members: &Members) -> Res<(Pinned, bool)> {
+        let expected = members
+            .get(path.as_os_str())
+            .ok_or("New member after review")?;
+        let handle = if expected.link {
+            quarantine::link_handle(path)?
+        } else {
+            quarantine::unit_handle(path, expected.directory)?
+        };
+        let m = handle.metadata().map_err(err)?;
+        if locations::placeholder(&m) || Member::read(&m)? != *expected {
+            return Err("Folder member changed after review".into());
+        }
+        let folder = expected.directory && !expected.link;
+        Ok((
+            Pinned {
+                handle,
+                size: expected.size,
+                file: !expected.directory && !expected.link,
+            },
+            folder,
+        ))
+    }
+
+    /// Pin a member and everything below it, children before their folder.
+    fn pin_tree(path: &Path, members: &Members, pinned: &mut Vec<Pinned>) -> Res<usize> {
+        let (member, folder) = pin_member(path, members)?;
+        let mut count = 1;
+        if folder {
+            for entry in fs::read_dir(path).map_err(err)? {
+                count += pin_tree(&entry.map_err(err)?.path(), members, pinned)?;
             }
         }
+        pinned.push(member);
         Ok(count)
+    }
+
+    fn children(dir: &Path) -> Res<Vec<PathBuf>> {
+        fs::read_dir(dir)
+            .map_err(err)?
+            .map(|e| e.map(|e| e.path()).map_err(err))
+            .collect()
+    }
+
+    /// Every member of a disposable folder, pinned. The top few levels are
+    /// pinned first (`spine`), then the subtrees below them in parallel, so
+    /// pinning and deleting a large folder use several threads. Nothing is
+    /// deleted until every member is pinned.
+    struct UnitPins {
+        spine: Vec<Pinned>,
+        groups: Vec<Vec<Pinned>>,
+        count: usize,
+    }
+
+    fn pin_unit(dir: &Path, members: &Members) -> Res<UnitPins> {
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 8);
+        let mut spine = vec![];
+        let mut level = children(dir)?;
+        for _ in 0..3 {
+            if level.len() >= threads * 8 {
+                break;
+            }
+            let mut next = vec![];
+            let mut opened = false;
+            for path in level {
+                let folder = members
+                    .get(path.as_os_str())
+                    .is_some_and(|m| m.directory && !m.link);
+                if folder {
+                    spine.push(pin_member(&path, members)?.0);
+                    next.extend(children(&path)?);
+                    opened = true;
+                } else {
+                    next.push(path);
+                }
+            }
+            level = next;
+            if !opened {
+                break;
+            }
+        }
+        let mut parts: Vec<Vec<PathBuf>> = vec![vec![]; threads];
+        for (n, path) in level.into_iter().enumerate() {
+            parts[n % threads].push(path);
+        }
+        let results: Vec<Res<(Vec<Pinned>, usize)>> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = parts
+                .into_iter()
+                .map(|part| {
+                    scope.spawn(move || {
+                        let mut pinned = vec![];
+                        let mut count = 0;
+                        for path in part {
+                            count += pin_tree(&path, members, &mut pinned)?;
+                        }
+                        Ok((pinned, count))
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|j| j.join().unwrap_or_else(|_| Err("Pinning stopped".into())))
+                .collect()
+        });
+        let mut groups = vec![];
+        let mut count = spine.len();
+        for result in results {
+            let (pinned, n) = result?;
+            count += n;
+            groups.push(pinned);
+        }
+        Ok(UnitPins {
+            spine,
+            groups,
+            count,
+        })
     }
 
     pub(super) fn delete_environment(
@@ -713,29 +805,68 @@ mod windows {
         let dir = root.join(relative);
         let _parents = quarantine::archive_directory(dir.parent().ok_or("Missing output parent")?)?;
         let top = quarantine::deletion_handle(&dir, true, 0)?;
-        if identity(&dir)? != expected.id
-            || super::environment_tree(root, relative, false)? != *expected
-        {
+        if identity(&dir)? != expected.id {
             return Err("Environment changed after review".into());
         }
-        // Git, rule and location checks run once, after the preflight walk
-        // below and immediately before the first removal (PA-I58). Nothing
-        // is changed before then.
+        // Git, rule and location checks run once, after every member is
+        // pinned and immediately before the first removal (PA-I58). Pinning
+        // proves the folder holds exactly the reviewed members, so a new
+        // keep marker or repository stops it.
         actions::check_keep(&dir)?;
         let members = expected
             .environment
             .as_deref()
             .ok_or("Missing reviewed members")?;
-        if visit_unit(&dir, members, None)
-            .map_err(|e| format!("Folder in use or protected: {e}"))?
-            != members.len()
-        {
+        let pins =
+            pin_unit(&dir, members).map_err(|e| format!("Folder in use or protected: {e}"))?;
+        if pins.count != members.len() {
             return Err("Folder changed before deletion".into());
         }
         check()?;
-        if visit_unit(&dir, members, Some(removed))? != members.len() {
-            return Err("Folder changed during deletion".into());
+        let dispose = |pinned: Vec<Pinned>| -> (Removed, Res<()>) {
+            let mut done = Removed::default();
+            for p in pinned {
+                match quarantine::dispose(p.handle) {
+                    Ok(allocation) => {
+                        if p.file {
+                            done.allocated += allocation;
+                            done.logical += p.size;
+                        }
+                        done.members += 1;
+                    }
+                    Err(e) => return (done, Err(e)),
+                }
+            }
+            (done, Ok(()))
+        };
+        let outcomes: Vec<(Removed, Res<()>)> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = pins
+                .groups
+                .into_iter()
+                .map(|group| scope.spawn(move || dispose(group)))
+                .collect();
+            jobs.into_iter()
+                .map(|j| {
+                    j.join()
+                        .unwrap_or_else(|_| (Removed::default(), Err("Deletion stopped".into())))
+                })
+                .collect()
+        });
+        let mut failed = None;
+        for (done, result) in outcomes {
+            removed.allocated += done.allocated;
+            removed.logical += done.logical;
+            removed.members += done.members;
+            if let Err(e) = result {
+                failed.get_or_insert(e);
+            }
         }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let (done, result) = dispose(pins.spine.into_iter().rev().collect());
+        removed.members += done.members;
+        result?;
         quarantine::dispose(top).map(|_| ())
     }
 

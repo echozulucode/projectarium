@@ -13,9 +13,9 @@ mod actions;
 mod analysis;
 mod dirty;
 mod journal;
-pub use analysis::{AnalysisMetrics, KindMetrics, TriggerMetrics};
+pub use analysis::{AnalysisMetrics, Foreground, KindMetrics, TriggerMetrics};
 mod recycle;
-pub use actions::CHANGED;
+pub use actions::{AcceptedCleanup, CHANGED};
 mod history;
 pub use history::{CleanupDeletion, CleanupHistory, CleanupMove};
 mod archive;
@@ -210,6 +210,27 @@ impl Catalog {
                 return Ok(file);
             }
             if start.elapsed() > std::time::Duration::from_secs(120) {
+                return Err("Another cleanup is still running. Try again when it finishes.".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    /// Running a confirmed cleanup. Separate from `action_lock`, so a
+    /// review can open while a queued cleanup runs (R6.36); runs still
+    /// never overlap, across processes too. Waits for a running one.
+    fn run_lock(&self) -> Res<File> {
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.home.join("runs.lock"))
+            .map_err(err)?;
+        let start = std::time::Instant::now();
+        loop {
+            if file.try_lock().is_ok() {
+                return Ok(file);
+            }
+            if start.elapsed() > std::time::Duration::from_secs(600) {
                 return Err("Another cleanup is still running. Try again when it finishes.".into());
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -842,6 +863,7 @@ impl Catalog {
         std::thread::scope(|threads| {
             for _ in 0..todo.len().min(8) {
                 threads.spawn(|| loop {
+                    self.yield_to_foreground();
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((candidate, stamps)) = todo.get(i) else {
                         break;

@@ -4,6 +4,7 @@ use catalog::{ArchivePlan, ArchiveReceipt, Catalog};
 use model::*;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
+mod jobs;
 mod space;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +35,7 @@ async fn output_bytes(
     let current = state.0.clone();
     blocking(move || {
         let canceled = || current.load(Ordering::SeqCst) != run;
+        cat.yield_to_foreground();
         if canceled() {
             return Err("Size check canceled".into());
         }
@@ -72,10 +74,21 @@ async fn clear_keeper(cat: State<'_, Catalog>, id: CheckoutId) -> Res<()> {
 }
 
 static WORK_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+/// Set once the person chose to install an update: new work is refused
+/// while running work finishes or is canceled.
+static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 async fn blocking<T: Send + 'static>(task: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
     tauri::async_runtime::spawn_blocking(move || {
+        if UPDATING.load(Ordering::SeqCst) {
+            return Err("An update is starting.".into());
+        }
         let _guard = WORK_GATE.try_read().map_err(|_| "An update is starting.")?;
+        // The updater may have closed admission between the first check
+        // and taking this guard; don't accept work after that boundary.
+        if UPDATING.load(Ordering::SeqCst) {
+            return Err("An update is starting.".into());
+        }
         task()
     })
     .await
@@ -180,6 +193,7 @@ async fn root_options(
 async fn archive_plan(cat: State<'_, Catalog>, app: AppHandle, id: CheckoutId) -> Res<ArchivePlan> {
     let cat = cat.inner().clone();
     blocking(move || {
+        let _first = cat.foreground();
         cat.archive_plan(&id, &|msg| {
             let _ = app.emit("archive-progress", msg);
         })
@@ -356,7 +370,11 @@ async fn observe(
     force: Option<bool>,
 ) -> Res<Observation> {
     let cat = cat.inner().clone();
-    blocking(move || cat.observe_with(&id, months, force.unwrap_or(false))).await
+    blocking(move || {
+        cat.yield_to_foreground();
+        cat.observe_with(&id, months, force.unwrap_or(false))
+    })
+    .await
 }
 
 /// Forget saved sizes and hints for one project or every project of a root.
@@ -391,6 +409,7 @@ async fn preview(
 ) -> Res<PreviewPlan> {
     let cat = cat.inner().clone();
     blocking(move || {
+        let _first = cat.foreground();
         cat.preview_with_progress(ids, mode, |ordinal, total, id| {
             let _ = app.emit("inspecting", (ordinal, total, id));
         })
@@ -409,7 +428,11 @@ struct CleanupInspection {
 #[tauri::command]
 async fn warm_cleanup(cat: State<'_, Catalog>, id: CheckoutId, mode: PreviewMode) -> Res<()> {
     let cat = cat.inner().clone();
-    blocking(move || cat.warm_cleanup(vec![id], mode)).await
+    blocking(move || {
+        cat.yield_to_foreground();
+        cat.warm_cleanup(vec![id], mode)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -422,6 +445,8 @@ async fn cleanup_options(
 ) -> Res<CleanupInspection> {
     let cat = cat.inner().clone();
     blocking(move || {
+        // The user waits for this review: background checks pause.
+        let _first = cat.foreground();
         let progress = |ordinal: usize, total: usize, id: &str| {
             let _ = app.emit("inspecting", (ordinal, total, id));
         };
@@ -508,8 +533,6 @@ async fn confirm_cleanup(
         })
     })
     .await?;
-    // Measure the cleaned projects again right away, so their sizes and
-    // saved lists match what is left (PA-I72).
     let mut ids: Vec<String> = receipt
         .items
         .iter()
@@ -518,18 +541,42 @@ async fn confirm_cleanup(
     ids.sort();
     ids.dedup();
     if !ids.is_empty() {
-        std::thread::spawn(move || {
-            for mode in [PreviewMode::Artifacts, PreviewMode::Squeaky] {
-                let _ = after.remeasure_cleanup(ids.clone(), mode);
-            }
-            // The deletions above were ours and are now measured: let the
-            // watcher's debounce settle, then drop the marks they caused.
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            let _ = after.settle_own_changes(&ids);
-            let _ = notify.emit("analysis-changed", ids);
-        });
+        jobs::remeasure(&notify, &after, ids);
     }
     Ok(receipt)
+}
+
+/// Confirm a review and run it in the background (R6.36). Returns once the
+/// accepted items are bound to a live check; the review's slot is free for
+/// the next one. Progress and results arrive as `cleanup-jobs` events.
+#[tauri::command]
+async fn queue_cleanup(
+    app: AppHandle,
+    cat: State<'_, Catalog>,
+    queue: State<'_, jobs::Queue>,
+    operation_id: String,
+    selected: Vec<String>,
+    risky: Vec<String>,
+) -> Res<jobs::CleanupJob> {
+    let cat = cat.inner().clone();
+    let queue = queue.inner().clone();
+    blocking(move || {
+        let _first = cat.foreground();
+        let accepted = cat.accept_cleanup(operation_id, selected, risky)?;
+        Ok(queue.push(&app, &cat, accepted))
+    })
+    .await
+}
+
+#[tauri::command]
+fn cleanup_jobs(queue: State<'_, jobs::Queue>) -> Vec<jobs::CleanupJob> {
+    queue.list()
+}
+
+/// Forget one finished job, or every finished job when `id` is absent.
+#[tauri::command]
+fn dismiss_cleanup_job(app: AppHandle, queue: State<'_, jobs::Queue>, id: Option<String>) {
+    queue.dismiss(&app, id)
 }
 
 #[tauri::command]
@@ -539,7 +586,11 @@ async fn review_cleanup(
     selected: Vec<String>,
 ) -> Res<CleanupReview> {
     let cat = cat.inner().clone();
-    blocking(move || cat.review_cleanup(operation_id, selected)).await
+    blocking(move || {
+        let _first = cat.foreground();
+        cat.review_cleanup(operation_id, selected)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -741,6 +792,7 @@ fn main() {
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     builder
         .manage(SizeCheck::default())
+        .manage(jobs::Queue::default())
         .setup(|app| {
             app.manage(Catalog::open().map_err(std::io::Error::other)?);
             // PA-I73: archives made before PA-I72 take the dated ZIP name.
@@ -815,6 +867,9 @@ fn main() {
             warm_cleanup,
             confirm_artifacts,
             confirm_cleanup,
+            queue_cleanup,
+            cleanup_jobs,
+            dismiss_cleanup_job,
             review_deletion,
             delete_artifacts,
             review_cleanup,
@@ -850,19 +905,31 @@ fn projectarium_updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::
     install_directory.push(location);
     app.updater_builder()
         .installer_arg(install_directory)
-        .restart_after_install(false)
+        .restart_after_install(true)
         .build()
         .map_err(|_| "Could not initialize the updater.".into())
 }
 
+/// A newer release: its version and what is new in it.
+#[derive(serde::Serialize)]
+struct Available {
+    version: String,
+    notes: String,
+}
+
 #[tauri::command]
-async fn check_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
+async fn check_update(app: tauri::AppHandle) -> Result<Option<Available>, String> {
     #[cfg(windows)]
     {
         projectarium_updater(&app)?
             .check()
             .await
-            .map(|update| update.map(|update| update.version))
+            .map(|update| {
+                update.map(|update| Available {
+                    version: update.version,
+                    notes: update.body.unwrap_or_default(),
+                })
+            })
             .map_err(|_| "Could not check for updates. Try again later.".into())
     }
     #[cfg(not(windows))]
@@ -873,7 +940,13 @@ async fn check_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-async fn install_update(app: tauri::AppHandle, version: String) -> Result<(), String> {
+async fn install_update(
+    app: tauri::AppHandle,
+    cat: State<'_, Catalog>,
+    sizes: State<'_, SizeCheck>,
+    queue: State<'_, jobs::Queue>,
+    version: String,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         let update = projectarium_updater(&app)?
@@ -882,20 +955,70 @@ async fn install_update(app: tauri::AppHandle, version: String) -> Result<(), St
             .map_err(|_| "Could not check for updates. Try again later.")?
             .filter(|update| update.version == version)
             .ok_or("The update changed. Check again before installing.")?;
+        // Bytes so far and the size, for the window's progress bar.
+        let progress = app.clone();
+        let mut received = 0u64;
         let bytes = update
-            .download(|_, _| {}, || {})
+            .download(
+                move |chunk, total| {
+                    received += chunk as u64;
+                    let _ = progress.emit("update-progress", (received, total));
+                },
+                || {},
+            )
             .await
             .map_err(|_| "Could not download or verify the update.")?;
-        let _guard = WORK_GATE
-            .try_write()
-            .map_err(|_| "Projectarium is busy. Wait for active work and try again.")?;
-        update
-            .install(bytes)
-            .map_err(|_| "Could not start setup.".into())
+        // Close admission before draining, not after observing an empty
+        // queue: an already-running confirmation may still enqueue work.
+        if UPDATING.swap(true, Ordering::SeqCst) {
+            return Err("An update is already starting.".into());
+        }
+        let cat = cat.inner().clone();
+        let sizes = sizes.0.clone();
+        let queue = queue.inner().clone();
+        let notify = app.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let left = queue.active();
+                if left > 0 {
+                    let _ = notify.emit("update-status", format!(
+                        "Installing after {left} cleanup{} finish",
+                        if left == 1 { "" } else { "s" },
+                    ));
+                    deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                } else {
+                    let _ = notify.emit("update-status", "Stopping background checks");
+                    cat.cancel();
+                    sizes.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(_guard) = WORK_GATE.try_write() {
+                        // All in-flight confirmations have now released
+                        // their read locks. Recheck with admission exclusive.
+                        // Drop the writer if they enqueued a cleanup, allowing
+                        // that worker to get its read lock and finish.
+                        if queue.active() == 0 {
+                            let _ = notify.emit("update-status", "Starting setup");
+                            return update.install(bytes).map_err(|_| "Could not start setup.".to_string());
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err("An archive or review is still running. Install again when it finishes.".to_string());
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        if result.is_err() {
+            UPDATING.store(false, Ordering::SeqCst);
+        }
+        result
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, version);
+        let _ = (app, cat, sizes, queue, version);
         Err("Automatic updates are available on Windows only.".into())
     }
 }

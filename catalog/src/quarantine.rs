@@ -87,6 +87,11 @@ pub(super) fn deletion_handle(path: &Path, directory: bool, links: u32) -> Res<s
 pub(super) fn dispose(file: std::fs::File) -> Res<u64> {
     nt::dispose(file)
 }
+/// Pin a member of a recognized disposable folder for deletion (R6.35).
+#[cfg(windows)]
+pub(super) fn unit_handle(path: &Path, directory: bool) -> Res<std::fs::File> {
+    nt::unit_handle(path, directory)
+}
 /// Open a junction or symbolic link itself (never its target) for deletion.
 /// Refuses cloud placeholders and any other kind of reparse point.
 #[cfg(windows)]
@@ -196,6 +201,39 @@ mod nt {
         Ok(file)
     }
 
+    /// A member of a recognized disposable folder: opened for deletion and
+    /// attributes only, never its data, so it is not read or scanned, and
+    /// pinned against writers and renames until it is deleted (R6.35).
+    pub(super) fn unit_handle(path: &Path, directory: bool) -> Res<File> {
+        let access =
+            DELETE | FILE_READ_ATTRIBUTES | if directory { FILE_LIST_DIRECTORY } else { 0 };
+        let file = File::options()
+            .access_mode(access)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| format!("Cannot pin local path ({e})"))?;
+        verify(&file, directory)?;
+        // Preserve the old disposable-tree preflight's protection of
+        // alternate streams and unsupported members on this same handle.
+        // FileStreamInfo only queries metadata, not file contents.
+        let status = info!(&file, FileStandardInfo, FILE_STANDARD_INFO);
+        let basic = info!(&file, FileBasicInfo, FILE_BASIC_INFO);
+        if (!directory && status.NumberOfLinks == 0)
+            || basic.FileAttributes
+                & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_COMPRESSED)
+                != 0
+        {
+            return Err("Shared or unsupported archive file".into());
+        }
+        if directory {
+            directory_streams(&file)?;
+        } else {
+            streams(&file)?;
+        }
+        Ok(file)
+    }
+
     pub(super) fn dispose(file: File) -> Res<u64> {
         let status = info!(file, FileStandardInfo, FILE_STANDARD_INFO);
         // Count only file data allocation on the final link. Directory
@@ -205,18 +243,46 @@ mod nt {
         } else {
             0
         };
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // Read-only files (packages and tools ship them) are deleted like
+        // any other reviewed member, and the name goes at once even while a
+        // scanner still holds the file, so its folder can follow (R6.35).
+        let extended = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_DELETE
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        };
         // SAFETY: live handle and matching Windows SDK type and length.
         // Windows refuses disposition of a nonempty directory.
-        check(unsafe {
+        let done = unsafe {
             SetFileInformationByHandle(
                 file.as_raw_handle(),
-                FileDispositionInfo,
-                ptr::from_ref(&disposition).cast(),
-                size_of::<FILE_DISPOSITION_INFO>() as u32,
+                FileDispositionInfoEx,
+                ptr::from_ref(&extended).cast(),
+                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
             )
-        })
-        .map_err(|e| format!("Cannot delete verified output: {e}"))?;
+        } != 0;
+        // Older Windows releases lack the extended form.
+        let unsupported = || {
+            matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(1 | 50 | 87) // invalid function, not supported, invalid parameter
+            )
+        };
+        if !done && unsupported() {
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: as above, with the original SDK type.
+            check(unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfo,
+                    ptr::from_ref(&disposition).cast(),
+                    size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            })
+            .map_err(|e| format!("Cannot delete verified output: {e}"))?;
+        } else if !done {
+            check(0).map_err(|e| format!("Cannot delete verified output: {e}"))?;
+        }
         Ok(allocation)
     }
 

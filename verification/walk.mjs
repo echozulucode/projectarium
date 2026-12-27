@@ -26,6 +26,7 @@ import {
   scheduleWalk,
   setupFixtures,
   spaceFilterWalk,
+  updateNoticeWalk,
 } from "./desktop-checks.mjs";
 import { shelfWalk } from "./shelf-walk.mjs";
 
@@ -175,6 +176,7 @@ const pa810 = [
   ["--space-filter", "space"],
   ["--context-menu", "menu"],
   ["--schedule", "schedule"],
+  ["--update-notice", "update"],
 ].find(([flag]) => process.argv.includes(flag))?.[1];
 const reviewSpeed = process.argv.includes("--review-speed");
 const alreadyAbsent = process.argv.includes("--already-absent");
@@ -738,6 +740,22 @@ async function desktop(rows, assessment, reopened = false) {
       (await command("Runtime.evaluate", { expression, returnByValue: true }))
         .result.value;
     const until = (expr) => wait(() => evaluate(expr), expr);
+    // R6.36: a confirmed cleanup runs in the background and the review
+    // closes at once. Wait for the newest job to finish, then open its
+    // receipt in the corner notice.
+    const finishCleanup = async () => {
+      await until("!document.querySelector('[data-testid=preview-report]')");
+      const newest =
+        "[...document.querySelectorAll('[data-testid=cleanup-job]')].pop()";
+      await until(
+        "['done','failed'].includes(" + newest + "?.dataset.state) && !!" +
+          newest + ".querySelector('[data-testid=cleanup-job-details]')",
+      );
+      await evaluate(
+        newest + ".querySelector('[data-testid=cleanup-job-details]').click()",
+      );
+      await until("!!document.querySelector('[data-testid=cleanup-receipt]')");
+    };
     const click = (label) =>
       evaluate(
         "[...document.querySelectorAll('button')].find(b=>b.offsetWidth&&b.innerText.trim()===" +
@@ -787,6 +805,7 @@ async function desktop(rows, assessment, reopened = false) {
         space: spaceFilterWalk,
         menu: contextMenuWalk,
         schedule: scheduleWalk,
+        update: updateNoticeWalk,
       };
       await walks[pa810](context);
       return;
@@ -982,6 +1001,7 @@ async function desktop(rows, assessment, reopened = false) {
         assert(!(await evaluate("!!" + el("keep-output-copy"))));
         await until(el("cleanup-apply") + ".innerText.startsWith('Clean ')");
         await press("cleanup-apply");
+        await finishCleanup();
         await count("cleanup-receipt", 1);
         await press("cleanup-close");
         assert(!existsSync(join(twins[0], "target")));
@@ -1123,7 +1143,7 @@ async function desktop(rows, assessment, reopened = false) {
       assert.match(label, /^Clean 35 projects · /);
       console.log("35 fresh choices in one review, preparation (ms)", Math.round(performance.now() - started));
       await press("cleanup-apply");
-      await until("!!" + el("cleanup-receipt"));
+      await finishCleanup();
       assert.match(
         await evaluate(el("cleanup-summary") + ".innerText"),
         /^Cleaned 35 projects · .* reclaimed$/,
@@ -1406,12 +1426,10 @@ async function desktop(rows, assessment, reopened = false) {
         // PA-I72: the accepted list runs item by item. The replaced folder
         // is not the one reviewed, so it alone is kept and reported; the
         // run still finishes and shows its result.
-        await until(
-          "!!" + el("cleanup-success") + " || !!" + el("cleanup-failure"),
-        );
+        await finishCleanup();
         assert(existsSync(changed));
         const summary = await evaluate(
-          "document.querySelector('dialog[open]').innerText",
+          "document.querySelector('[data-testid=cleanup-notice]').innerText",
         );
         assert.match(summary, /node_modules/);
         console.log(
@@ -1434,6 +1452,7 @@ async function desktop(rows, assessment, reopened = false) {
       }
       if (alreadyAbsent) renameSync(join(repo,dependencyFolder),join(dir,"moved-by-tool"));
       await press("cleanup-apply");
+      await finishCleanup();
       await until("!!" + el("cleanup-success"));
       if (alreadyAbsent) {
         assert.match(await evaluate(el("cleanup-summary")+".textContent"), /1 folder already gone/);
@@ -2188,7 +2207,7 @@ async function desktop(rows, assessment, reopened = false) {
         );
         await ready("cleanup-apply");
         await button("cleanup-apply");
-        await ready("cleanup-receipt");
+        await finishCleanup();
         // PA-8.4: what only .gitignore names goes to the Recycle Bin.
         if (mode === "artifacts") await checkSpace(true);
         assert(
@@ -2589,7 +2608,7 @@ try {
     // Saved activity and sizes, as after an earlier session.
     if (pa810 !== "pane") run("index");
     await desktop(run("search"));
-    if (pa810 === "pane" || pa810 === "menu") assert.equal(digest(), before);
+    if (pa810 === "pane" || pa810 === "menu" || pa810 === "update") assert.equal(digest(), before);
     console.log("PA-8.10 " + pa810 + " walk and disposable fixtures OK");
   } else if (outputSizes) {
     mkdirSync(b, { recursive: true });

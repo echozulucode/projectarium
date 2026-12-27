@@ -1,6 +1,6 @@
 # Projectarium
 
-Find every development project on your drives and put each one in the right state: cleaned, deep cleaned, or archived and out of the way. A local Windows desktop app with a command line and an MCP server. Catalog and cleanup operations work offline and have no telemetry. The updater contacts GitHub only when you check for updates.
+Find every development project on your drives and put each one in the right state: cleaned, deep cleaned, or archived and out of the way. A local Windows desktop app with a command line and an MCP server. Catalog and cleanup operations work offline and have no telemetry. The updater checks GitHub quietly at startup and when you request an update check. It does not download or install updates without your choice.
 
 - **Clean** frees space without losing anything you made. It deletes what tools recreate (`node_modules`, Cargo `target`, Python environments, `.next`, build and cache folders) and keeps source, logs, local data and private files.
 - **Deep clean** also removes everything the project's own `.gitignore` matches. Tracked files, private files (`.env*`, keys, certificates), databases and nested repositories stay. Ignored files that are not build output go to the Recycle Bin.
@@ -9,7 +9,7 @@ Find every development project on your drives and put each one in the right stat
 
 [Download for Windows x64](https://github.com/echozulucode/projectarium/releases/latest) · [Installation](#install) · [Changelog](CHANGELOG.md)
 
-Every action opens one review with its size, and runs on one confirmation.
+Every action opens one review with its size, and runs on one confirmation. Confirmed cleanups run in the background; check progress and receipts in the cleanup panel.
 
 ## Screenshots
 
@@ -33,7 +33,7 @@ You need Windows 10 or 11 (x64), [Git for Windows](https://git-scm.com/download/
 
 Download `Projectarium-<version>-x64-setup.exe` from [Releases](https://github.com/echozulucode/projectarium/releases/latest) and run it. It installs for the current user, without an administrator prompt, and adds a Start menu shortcut. The installer does not have a Windows code-signing certificate. If SmartScreen warns, confirm the installer came from this GitHub release and compare its SHA-256 with the accompanying checksum before continuing.
 
-**To upgrade**, open **Settings → Check for updates** in v0.3.0 or newer. Choose **Install** when ready, then reopen Projectarium after setup finishes. Updates do not download or install in the background. If the in-app update is unavailable, close Projectarium and run the new installer over the old one. Your catalog, archives, and settings live outside the program folder.
+**To upgrade**, open **Settings → Check for updates** in v0.3.0 or newer. Choose **Install** when ready. In v0.4.0 and newer, the update waits for confirmed cleanups, closes Projectarium, and starts passive setup; it reopens after setup. If updating from an older version, reopen manually if needed. Updates do not download or install without your choice. If the in-app update is unavailable, close Projectarium and run the new installer over the old one. Your catalog, archives, and settings live outside the program folder.
 
 **To uninstall**, use Windows Settings → Apps. Your project list, archives and settings stay.
 

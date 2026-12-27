@@ -41,6 +41,7 @@ export const reviewCommands = [
   "preview",
   "warm_cleanup",
   "confirm_cleanup",
+  "queue_cleanup",
 ];
 
 // Old fixture dates: older than any inactivity threshold.
@@ -106,7 +107,7 @@ export function setupFixtures(kind, h) {
     const older = new Date(old.getTime() - 86400000 * 100);
     for (const file of ["README.md", "Cargo.toml", ".gitignore"])
       utimesSync(join(h.a, "Tie B", file), older, older);
-  } else if (kind === "menu") {
+  } else if (kind === "menu" || kind === "update") {
     for (const name of ["Menu one", "Menu two", "Menu three", "Menu four"])
       cargoProject(h, join(h.a, name), 128 * 1024);
   } else if (kind === "schedule") {
@@ -454,6 +455,7 @@ export async function spaceFilterWalk({ command, evaluate, a, log }) {
     await poll("!document.querySelector('dialog[open]')", "closed");
   }
   assert.equal(await evaluate("window.__pa.count('confirm_cleanup')"), 0);
+  assert.equal(await evaluate("window.__pa.count('queue_cleanup')"), 0);
   // Let speculative and warming work finish before counting.
   await delay(3000);
   // An edit after the estimates were saved: the estimate is out of date.
@@ -591,7 +593,7 @@ export async function contextMenuWalk({ command, evaluate, log }) {
   await poll("!" + menu + " && " + card(1) + "===document.activeElement", "escape after ContextMenu");
   assert.deepEqual((await checked()).sort(), [cards[0], cards[1]].sort());
   const calls = await evaluate("window.__pa.calls");
-  assert(!calls.confirm_cleanup, "Nothing is cleaned");
+  assert(!calls.confirm_cleanup && !calls.queue_cleanup, "Nothing is cleaned");
   log("Keyboard invocation, Escape focus return, single versus batch scope OK");
 }
 
@@ -603,7 +605,8 @@ export async function scheduleWalk({ command, evaluate, a, log }) {
   await settled(poll, 3);
   await evaluate(hookSource([]));
   const watched = cardFor("Watched");
-  const signal = () => evaluate(watched + ".querySelector('.signal').innerText");
+  // Compact marks (PA-I72) show icons; the full state is the hover label.
+  const signal = () => evaluate(watched + ".querySelector('.signal').title");
   // The reading itself, whether shown as current or saved.
   const sizeLabel = () =>
     evaluate(watched + ".querySelector('.output-size')?.innerText.replace(/^\\S+ · /, '')");
@@ -672,4 +675,41 @@ export async function scheduleWalk({ command, evaluate, a, log }) {
       ? "Edit burst marked changed; quiet period NOT met; Check now re-measured only the changed project OK"
       : "Edit burst marked changed with no checks for " + quiet + " ms; Check now re-measured OK",
   );
+}
+
+// R6.38: a quiet update check at startup shows what is new and the install
+// progress, after One-Page. The update commands are answered by the walk's
+// hook in its disposable WebView; nothing is downloaded or installed.
+export async function updateNoticeWalk({ command, evaluate, log }) {
+  const { poll } = tools(command, evaluate);
+  await poll("location.host.startsWith('tauri.localhost') && document.querySelectorAll('.results .card').length===4", "4 projects", 60000);
+  const home = await evaluate("location.origin + '/'");
+  await command("Page.enable", {});
+  await command("Page.addScriptToEvaluateOnNewDocument", {
+    source: `window.__updateCalls = [];
+      window.__paInvokeHook = (cmd, args, next) => {
+        if (cmd === "check_update") {
+          window.__updateCalls.push(cmd);
+          return Promise.resolve({ version: "9.9.9", notes: "Synthetic release notes." });
+        }
+        if (cmd === "install_update") {
+          window.__updateCalls.push(cmd + ":" + args.version);
+          return new Promise(() => {});
+        }
+        return next(cmd, args);
+      };`,
+  });
+  await command("Page.navigate", { url: home });
+  const notice = "document.querySelector('[data-testid=update-notice]')";
+  await poll("!!" + notice + " && " + notice + ".innerText.includes('9.9.9')", "update notice", 20000);
+  assert.equal(await evaluate("window.__updateCalls.join()"), "check_update");
+  assert.match(await evaluate(notice + ".innerText"), /What's new/);
+  await evaluate(notice + ".querySelector('details').open = true");
+  assert.match(await evaluate(notice + ".innerText"), /Synthetic release notes/);
+  await evaluate("document.querySelector('[data-testid=update-install]').click()");
+  await poll("document.querySelector('[data-testid=update-stage]')?.innerText.startsWith('Downloading')", "download stage");
+  assert.equal(await evaluate("window.__updateCalls.join()"), "check_update,install_update:9.9.9");
+  // The list stays usable while the update downloads.
+  assert.equal(await evaluate("document.querySelectorAll('.results .card').length"), 4);
+  log("Startup update check, release notes and download stage OK");
 }

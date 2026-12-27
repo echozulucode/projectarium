@@ -7,6 +7,7 @@ import { useReadingPosition } from "./useReadingPosition";
 import { FolderMenu } from "./FolderMenu";
 import { Removal } from "./Removal";
 import { SettingsDialog, loadPreferences } from "./SettingsDialog";
+import { UpdateNotice } from "./updates";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "./ipc";
@@ -39,6 +40,7 @@ import {
   FilePen,
   Moon,
   Zap,
+  Eraser,
 } from "lucide-react";
 import "./style.css";
 import { KeeperDialog, KeeperButton, type KeeperChoice } from "./Keeper";
@@ -186,6 +188,19 @@ export type Assessment = {
   notes: string[];
 };
 type Mode = "artifacts" | "squeaky";
+/** A confirmed cleanup running in the background (R6.36). */
+type CleanupJob = {
+  id: string;
+  mode: Mode;
+  projects: [string, string][];
+  bytes: number;
+  items: number;
+  state: "queued" | "running" | "done" | "failed";
+  progress: [number, number] | null;
+  receipt: ActionReceipt | null;
+  space: Readings | null;
+  error: string | null;
+};
 type InspectionItem = {
   path: string;
   group: string;
@@ -916,6 +931,86 @@ function CleanupLoading({
   );
 }
 
+/** Confirmed cleanups running in the background, newest last (R6.36). */
+function CleanupQueue({
+  jobs,
+  details,
+  dismiss,
+}: {
+  jobs: CleanupJob[];
+  details: (job: CleanupJob) => void;
+  dismiss: (id?: string) => void;
+}) {
+  if (!jobs.length) return null;
+  const finished = jobs.filter((j) => j.state === "done" || j.state === "failed");
+  return (
+    <div className="cleanup-queue" data-testid="cleanup-queue" aria-live="polite">
+      {jobs.map((job) => {
+        const label =
+          (job.mode === "squeaky" ? "Deep clean " : "Clean ") +
+          (job.projects.length === 1
+            ? name(job.projects[0][1]) || "project"
+            : job.projects.length + " projects");
+        const reclaimed = job.receipt?.items.reduce(
+          (n, i) => n + (i.status === "recycled" ? 0 : i.reclaimed_bytes),
+          0,
+        );
+        const problems = job.receipt?.items.filter((i) => !cleanupSucceeded(i.status)) ?? [];
+        const status =
+          job.state === "queued"
+            ? "Waiting · " + size(job.bytes)
+            : job.state === "running"
+              ? job.progress
+                ? "Cleaning " + job.progress[0] + " of " + job.progress[1]
+                : "Starting"
+              : job.error
+                ? job.error
+                : problems.length
+                  ? size(reclaimed ?? 0) + " reclaimed · " + problems.length + " not cleaned"
+                  : size(reclaimed ?? 0) + " reclaimed";
+        return (
+          <div
+            key={job.id}
+            className="queue-row"
+            data-testid="cleanup-job"
+            data-state={job.state}
+          >
+            <div>
+              <strong>{label}</strong>
+              <small data-testid="cleanup-job-status">{status}</small>
+              {job.state === "running" && (
+                <progress
+                  value={job.progress?.[0] ? job.progress[0] - 1 : undefined}
+                  max={job.progress?.[1]}
+                />
+              )}
+            </div>
+            {job.receipt && (
+              <button data-testid="cleanup-job-details" onClick={() => details(job)}>
+                Details
+              </button>
+            )}
+            {(job.state === "done" || job.state === "failed") && (
+              <button
+                aria-label="Dismiss"
+                data-testid="cleanup-job-dismiss"
+                onClick={() => dismiss(job.id)}
+              >
+                <X />
+              </button>
+            )}
+          </div>
+        );
+      })}
+      {finished.length > 1 && (
+        <button className="queue-clear" data-testid="cleanup-jobs-clear" onClick={() => dismiss()}>
+          Clear finished
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** The main window's notice after a cleanup without problems. */
 function CleanupNotice({
   receipt,
@@ -959,7 +1054,10 @@ function Cleanup({
   other,
   done,
   idle,
+  queued,
 }: {
+  /** The review was confirmed and runs in the background (R6.36). */
+  queued: (job: CleanupJob) => void;
   /** The other scope's list, to mark what only Deep clean removes. */
   other?: CleanupEntry[];
   /** Resolves once no inspection for this review is still running. */
@@ -1068,28 +1166,19 @@ function Cleanup({
     chosen.length > 0 && !stage && !invalid && !receipt && !!plan;
   async function apply() {
     if (!canApply || !plan) return;
-    setStage("Cleaning…");
+    setStage("Starting…");
     dialog.current?.scrollTo(0, 0);
     try {
       await idle();
-      const before = await sampleSpace();
-      const result = await invoke<ActionReceipt>("confirm_cleanup", {
+      // Confirming binds the selection to a live check and queues it; the
+      // cleanup itself runs in the background (R6.36).
+      const job = await invoke<CleanupJob>("queue_cleanup", {
         operationId: plan.operation_id,
         selected,
         risky: risky.map((e) => e.id),
       });
-      const readings = { before, after: await sampleSpace() };
-      completed(completedProjects(plan.entries, result.items));
       setStage("");
-      refresh();
-      if (
-        result.items.every((i) => cleanupSucceeded(i.status))
-      ) {
-        done(result, readings);
-        return;
-      }
-      setSpace(readings);
-      setReceipt(result);
+      queued(job);
     } catch (e) {
       if (String(e).startsWith(CHANGED)) {
         // Inspect again for the same projects, keep the user's choices and
@@ -2628,6 +2717,8 @@ function App() {
   // Projects changed since their last check (PA-I66). Shown as changed and
   // checked at the next scheduled scan; earlier results stay visible.
   const [pendingIds, setPendingIds] = useState<Set<string>>(new Set());
+  const [cleanupJobs, setCleanupJobs] = useState<CleanupJob[]>([]);
+  const settledJobs = useRef(new Set<string>());
   const [pendingSync, syncPending] = useState(0);
   const [checkingPending, setCheckingPending] = useState(false);
   // Saved cleanup estimates (PA-I68). Reading them starts no review.
@@ -2843,6 +2934,8 @@ function App() {
   function cardStates(row: Project) {
     const report = reports[row.candidate.id];
     const states: { key: string; label: string; Icon: typeof Moon }[] = [];
+    if (cleaningIds.has(row.candidate.id))
+      states.push({ key: "cleaning", label: "Cleanup queued or running", Icon: Eraser });
     if (matches(row, "changes"))
       states.push({ key: "changes", label: "Possible local changes", Icon: FilePen });
     if (pendingIds.has(row.candidate.id))
@@ -3164,6 +3257,40 @@ function App() {
       .catch(() => undefined);
     syncPending((n) => n + 1);
   }
+  useEffect(() => {
+    invoke<CleanupJob[]>("cleanup_jobs").then(setCleanupJobs).catch(() => undefined);
+    const stop = listen<CleanupJob[]>("cleanup-jobs", ({ payload }) =>
+      setCleanupJobs(payload),
+    );
+    return () => {
+      void stop.then((s) => s());
+    };
+  }, []);
+  // A finished cleanup refreshes its projects once, and leaves the batch.
+  useEffect(() => {
+    for (const job of cleanupJobs) {
+      if (job.state !== "done" && job.state !== "failed") continue;
+      if (settledJobs.current.has(job.id)) continue;
+      settledJobs.current.add(job.id);
+      afterCleanup(job.projects.map(([id]) => id));
+      const items = job.receipt?.items ?? [];
+      const done = completedProjects(
+        items.map((i) => i.entry),
+        items,
+      );
+      if (done.size)
+        updateBatch((current) =>
+          Object.fromEntries(
+            Object.entries(current).filter(([key]) => !done.has(key)),
+          ),
+        );
+    }
+  }, [cleanupJobs]);
+  const cleaningIds = new Set(
+    cleanupJobs
+      .filter((j) => j.state === "queued" || j.state === "running")
+      .flatMap((j) => j.projects.map(([id]) => id)),
+  );
   async function reindex(id: string | null) {
     try {
       for (const r of id ? [id] : roots.map((s) => s.root.id))
@@ -4182,19 +4309,31 @@ function App() {
                     setCleanup(undefined);
                     setCleanupNotice({ receipt, space });
                   }}
+                  queued={() => setCleanup(undefined)}
                   stale={cleanup.token !== epoch.current}
                   close={close}
                   refresh={() => afterCleanup(cleanup.targets)}
                 />
               );
             })()}
-          {cleanupNotice && (
-            <CleanupNotice
-              receipt={cleanupNotice.receipt}
-              space={cleanupNotice.space}
-              dismiss={() => setCleanupNotice(undefined)}
+          <div className="corner">
+            <UpdateNotice />
+            <CleanupQueue
+              jobs={cleanupJobs}
+              details={(job) =>
+                job.receipt &&
+                setCleanupNotice({ receipt: job.receipt, space: job.space ?? undefined })
+              }
+              dismiss={(id) => void invoke("dismiss_cleanup_job", { id: id ?? null })}
             />
-          )}
+            {cleanupNotice && (
+              <CleanupNotice
+                receipt={cleanupNotice.receipt}
+                space={cleanupNotice.space}
+                dismiss={() => setCleanupNotice(undefined)}
+              />
+            )}
+          </div>
           {error && (
             <div role="alert">
               {error}
